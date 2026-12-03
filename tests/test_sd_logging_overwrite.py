@@ -55,7 +55,8 @@ class _ErrorQueueStream(_fakes._ScriptedSerialStream):
     """
 
     def __init__(self, refuse=None, stale=(), err_delay_after=None,
-                 err_delay_s=0.0, mute_after=None, noise_after_start=None) -> None:
+                 err_delay_s=0.0, mute_after=None, noise_after_start=None,
+                 prefix_after=None, prefix=b"") -> None:
         super().__init__({})
         self.response_map = {}
         self.refuse = dict(refuse or {})
@@ -67,6 +68,11 @@ class _ErrorQueueStream(_fakes._ScriptedSerialStream):
         self._muted = False
         self.noise_after_start = noise_after_start
         self._noise_armed = False
+        # ``prefix`` is glued in front of the first error reply after the
+        # command ``prefix_after``: a protobuf frame still arriving.
+        self.prefix_after = prefix_after
+        self.prefix = prefix
+        self._prefix_armed = False
 
     def write(self, data: bytes) -> int:
         b = bytes(data)
@@ -75,6 +81,9 @@ class _ErrorQueueStream(_fakes._ScriptedSerialStream):
             if self._muted:
                 return len(b)
             reply = self.queue.pop(0) if self.queue else NO_ERROR
+            if self._prefix_armed:
+                self._prefix_armed = False
+                reply = self.prefix + reply
             if self._noise_armed:
                 self._noise_armed = False
                 threading.Timer(0.05, self.feed, args=(self.noise_after_start,)).start()
@@ -93,6 +102,8 @@ class _ErrorQueueStream(_fakes._ScriptedSerialStream):
             self._muted = True
         if self.noise_after_start is not None and b"STReam:START" in b:
             self._noise_armed = True
+        if self.prefix_after is not None and self.prefix_after in b:
+            self._prefix_armed = True
         return len(b)
 
 
@@ -489,3 +500,50 @@ def test_a_drain_failure_after_stopping_a_recording_rolls_back(monkeypatch) -> N
         assert sd.is_streaming is False
     finally:
         sd.disconnect()
+
+
+# ---- audit r5 -----------------------------------------------------------------
+
+# A valid protobuf frame, as the r5 audit used.
+_FRAME = b"\x07\x88\x01\x02\xa8\x04\xd2\t"
+
+
+def test_a_frame_glued_to_the_first_drain_reply_is_asked_again() -> None:
+    """r5 MEDIUM (steered): the last frame after STOP lands on the reply's
+    line. The drain recognises the reply's shape at the line end and asks
+    again instead of reading a clean queue as inconclusive."""
+    sd = _device(prefix_after=b"STReam:STOP", prefix=_FRAME)
+    try:
+        sd.start_streaming()
+        assert sd.start_sd_card_logging(file_name="run.bin") == "run.bin"
+        assert sd.is_logging_to_sd_card is True
+    finally:
+        sd.disconnect()
+
+
+def test_a_glued_reply_in_a_step_check_is_unconfirmed_not_refused() -> None:
+    """No stream runs after the configuration starts, so a mangled reply
+    there is unexpected; its entry may have been an error, so it is not
+    taken as clean either."""
+    sd = _device(prefix_after=b"SD:FILE", prefix=_FRAME)
+    try:
+        with pytest.raises(SdCardOperationException, match="could not be confirmed") as ei:
+            sd.start_sd_card_logging(file_name="run.bin")
+        assert not isinstance(ei.value, SdCardLoggingRefusedException)
+        assert not any("STReam:START" in line for line in _written(sd))
+    finally:
+        sd.disconnect()
+
+
+def test_a_full_firmware_error_queue_is_drained() -> None:
+    """r5 MEDIUM (blind): the firmware queue holds 17 entries
+    (SCPI_ERROR_QUEUE_SIZE); 16 pops gave up one short of 0,"No error"."""
+    sd = _device(stale=[b'-113,"Undefined header"\r\n'] * 17)
+    try:
+        assert sd.start_sd_card_logging(file_name="run.bin") == "run.bin"
+    finally:
+        sd.disconnect()
+
+
+def test_the_pop_limit_covers_the_firmware_queue() -> None:
+    assert devices_mod._SD_START_MAX_ERROR_POPS >= 17 + 1

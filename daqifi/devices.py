@@ -271,9 +271,16 @@ _SD_START_ERROR_REPLY_TIMEOUT_MS = 10_000
 # The same check after the configuration steps, which do no card I/O, and
 # for each further entry once the device has answered.
 _SD_FILE_ERROR_REPLY_TIMEOUT_MS = 500
-# Most error-queue entries one step's check pops before it gives up on
-# seeing 0,"No error" (the queue is 10 deep on the device).
-_SD_START_MAX_ERROR_POPS = 16
+# Most error-queue replies one check pops before it gives up on seeing
+# 0,"No error": the firmware queue holds 17 entries (SCPI_ERROR_QUEUE_SIZE,
+# SCPIInterface.h), plus the empty reply that ends it.
+_SD_START_MAX_ERROR_POPS = 18
+# A line that ENDS in a SYSTem:ERRor? reply but carries other bytes before
+# it. Right after a STOP, the last protobuf frame can still be arriving when
+# the text capture starts, and lands on the same line as the reply.
+_ERROR_REPLY_AT_LINE_END = re.compile(r'[+-]?\d+\s*,\s*"[^"\r\n]*"\s*$')
+# How often the initial drain asks again after such a mangled reply.
+_SD_DRAIN_MANGLED_RETRIES = 3
 # The initial drain's first wait. A STOP may still be running when a start
 # begins -- sent by this call, by an explicit stop_sd_card_logging() just
 # before, or by anything else -- and STOP waits up to 500 x 10 ms for the SD
@@ -3671,7 +3678,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         old error be blamed on the start, or hidden."""
         from .exceptions import SdCardOperationException
 
-        popped, confirmed = self._pop_error_queue(first_reply_timeout_ms)
+        popped, confirmed = self._pop_error_queue(
+            first_reply_timeout_ms, mangled_retries=_SD_DRAIN_MANGLED_RETRIES
+        )
         if not confirmed:
             raise SdCardOperationException(
                 "The device's error queue could not be emptied before the SD "
@@ -3680,37 +3689,62 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 popped[-1] if popped else None,
             )
 
-    def _pop_error_reply(self, response_timeout_ms: int) -> Optional[str]:
-        """Send one ``SYSTem:ERRor?`` and return its reply, or ``None`` if
-        none arrived within ``response_timeout_ms``. Waits for the reply's
-        shape, so an echo or a prompt arriving first doesn't end the wait."""
+    def _pop_error_reply(self, response_timeout_ms: int) -> Tuple[Optional[str], bool]:
+        """Send one ``SYSTem:ERRor?``; return ``(reply, mangled)``.
+
+        ``reply`` is ``None`` when no clean reply arrived within
+        ``response_timeout_ms``; ``mangled`` then says whether a line ending
+        in a reply's shape arrived with other bytes in front of it (see
+        ``_ERROR_REPLY_AT_LINE_END``). Waits for either shape, so an echo or
+        a prompt arriving first doesn't end the wait.
+        """
         from ._internal import scpi as _scpi
+
+        def _answered(captured: List[str]) -> bool:
+            return (_scpi.find_system_error_reply(captured) is not None
+                    or any(_ERROR_REPLY_AT_LINE_END.search(line) for line in captured))
 
         lines = self.execute_text_command(
             lambda: self.send(scpi_commands.get_last_error()),
             response_timeout_ms=response_timeout_ms,
             completion_timeout_ms=200,
-            until=lambda captured: _scpi.find_system_error_reply(captured) is not None,
+            until=_answered,
         )
-        return _scpi.find_system_error_reply(lines)
+        reply = _scpi.find_system_error_reply(lines)
+        if reply is not None:
+            return reply, False
+        return None, any(_ERROR_REPLY_AT_LINE_END.search(line) for line in lines)
 
-    def _pop_error_queue(self, first_reply_timeout_ms: int) -> Tuple[List[str], bool]:
+    def _pop_error_queue(
+        self, first_reply_timeout_ms: int, mangled_retries: int = 0
+    ) -> Tuple[List[str], bool]:
         """Pop ``SYSTem:ERRor?`` entries until ``0,"No error"``.
 
         Returns ``(errors, confirmed_empty)``. The first reply gets
         ``first_reply_timeout_ms``; later ones, once the device has
-        answered, get the short budget. Each pop waits for the reply's
-        shape (see :meth:`_pop_error_reply`). ``confirmed_empty`` is False
-        when a reply never came or the queue never reported empty.
+        answered, get the short budget. ``confirmed_empty`` is False when a
+        reply never came or the queue never reported empty.
+
+        A mangled reply (see :meth:`_pop_error_reply`) is asked again up to
+        ``mangled_retries`` times. Only the initial drain allows that: it
+        discards what it pops anyway, and a mangled reply is expected only
+        right after a STOP. Its entry is lost, which the drain can afford and
+        a step check cannot, so for a step check it is unconfirmed.
         """
         from ._internal import scpi as _scpi
 
         errors: List[str] = []
         timeout_ms = first_reply_timeout_ms
-        for _ in range(_SD_START_MAX_ERROR_POPS):
-            reply = self._pop_error_reply(timeout_ms)
+        pops = 0
+        while pops < _SD_START_MAX_ERROR_POPS:
+            reply, mangled = self._pop_error_reply(timeout_ms)
             if reply is None:
+                if mangled and mangled_retries > 0:
+                    mangled_retries -= 1
+                    timeout_ms = _SD_FILE_ERROR_REPLY_TIMEOUT_MS
+                    continue
                 return errors, False
+            pops += 1
             if _scpi.parse_system_error(reply)[0] == 0:
                 return errors, True
             errors.append(reply)
