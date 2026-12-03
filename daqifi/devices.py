@@ -274,9 +274,12 @@ _SD_FILE_ERROR_REPLY_TIMEOUT_MS = 500
 # Most error-queue entries one step's check pops before it gives up on
 # seeing 0,"No error" (the queue is 10 deep on the device).
 _SD_START_MAX_ERROR_POPS = 16
-# The initial drain's first wait when this call has just stopped a stream:
-# STOP waits up to 500 x 10 ms for the SD manager to drain and close the
-# file (firmware SCPI_PerformStreamingStop) before the SCPI task answers.
+# The initial drain's first wait. A STOP may still be running when a start
+# begins -- sent by this call, by an explicit stop_sd_card_logging() just
+# before, or by anything else -- and STOP waits up to 500 x 10 ms for the SD
+# manager to drain and close the file (firmware SCPI_PerformStreamingStop)
+# before the SCPI task answers. A healthy device answers in milliseconds, so
+# the long wait costs time only when the device is silent.
 _SD_STOP_ERROR_REPLY_TIMEOUT_MS = 10_000
 
 # Firmware that ends every SD listing with __END_OF_LIST__ (#794).
@@ -3222,7 +3225,6 @@ class DaqifiStreamingDevice(DaqifiDevice):
         file_command = scpi_commands.set_sd_logging_file_name(log_file_name, overwrite)
 
         start_sent = False
-        stopped_stream = False
 
         # Wrap the configure-then-start sequence in try/except so a
         # partial failure (e.g. set_sd_logging_file_name times out
@@ -3237,16 +3239,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
             # try: once a recording has been stopped, any failure must reach
             # the rollback (LAN back, session not marked as logging).
             if self._is_streaming:
-                stopped_stream = True
                 self._stop_streaming_for_sd("start_sd_card_logging")
 
             # Empty the error queue first, so what the checks below read
-            # belongs to this start. After a STOP the first answer can take
-            # as long as STOP's SD close.
-            self._empty_error_queue_for_sd_start(
-                _SD_STOP_ERROR_REPLY_TIMEOUT_MS if stopped_stream
-                else _SD_FILE_ERROR_REPLY_TIMEOUT_MS
-            )
+            # belongs to this start. Its first answer can take as long as a
+            # pending STOP's SD close, whoever sent the STOP.
+            self._empty_error_queue_for_sd_start(_SD_STOP_ERROR_REPLY_TIMEOUT_MS)
 
             self.send(scpi_commands.disable_network_lan())
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)

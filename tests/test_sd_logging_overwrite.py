@@ -449,6 +449,23 @@ def test_the_drain_after_a_stop_outlasts_the_sd_close(monkeypatch) -> None:
         sd.disconnect()
 
 
+def test_the_drain_after_an_explicit_stop_outlasts_the_sd_close(monkeypatch) -> None:
+    """r4 MEDIUM: stop_sd_card_logging() returns without waiting for the
+    firmware, so a start right after it meets a STOP that is still closing
+    the file. The drain's long first wait does not depend on who stopped."""
+    monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 2000)
+    sd = _device()
+    try:
+        sd.start_sd_card_logging(file_name="first.bin")
+        st = sd._transport.stream
+        st.err_delay_after, st.err_delay_s = b"STReam:STOP", 1.0
+        sd.stop_sd_card_logging()
+        assert sd.start_sd_card_logging(file_name="second.bin") == "second.bin"
+        assert sd.is_logging_to_sd_card is True
+    finally:
+        sd.disconnect()
+
+
 def test_the_drain_wait_after_a_stop_covers_the_firmware_bound() -> None:
     # SCPI_PerformStreamingStop waits up to 500 x 10 ms for SD idle.
     assert devices_mod._SD_STOP_ERROR_REPLY_TIMEOUT_MS >= 10_000
