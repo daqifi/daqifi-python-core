@@ -1369,9 +1369,10 @@ class NyquistDevice:
             filename: Name of file to log data to
             overwrite: Grant the device permission to replace a file of the
                 same name already on the card. Firmware with
-                daqifi/daqifi-nyquist-firmware#1124 refuses that by default;
-                older firmware refuses ``overwrite=True`` outright. The
-                default sends the same command as before.
+                daqifi/daqifi-nyquist-firmware#1124 refuses that by default.
+                Older firmware answers the grant with -108 (it still stages
+                the name), which raises here. The default sends the same
+                command as before.
 
         Example:
             device.sd_enable(True)

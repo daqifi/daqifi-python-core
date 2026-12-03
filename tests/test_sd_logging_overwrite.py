@@ -202,8 +202,9 @@ def test_a_refused_start_raises_and_is_not_logging() -> None:
 
 
 def test_a_refused_file_name_never_reaches_start() -> None:
-    """A refused SD:FILE leaves the previous name staged; starting anyway
-    would record into that file."""
+    """After a refused SD:FILE the staged name may be the wrong one or lack
+    the grant, so START must not follow. The -108 is what pre-#1124
+    firmware answers to the grant (hardware, 3.9.1)."""
     sd = _device(refuse={b"SD:FILE": b'-108,"Parameter not allowed"\r\n'})
     try:
         with pytest.raises(SdCardLoggingRefusedException) as ei:

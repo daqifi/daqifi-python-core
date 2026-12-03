@@ -3117,17 +3117,19 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
         ``overwrite=True`` grants the device permission to replace a log
         file of the same name that is already on the card. Firmware with
-        daqifi/daqifi-nyquist-firmware#1124 refuses that by default; older
-        firmware has no grant and refuses ``overwrite=True`` outright. The
-        default sends the same commands as before.
+        daqifi/daqifi-nyquist-firmware#1124 refuses that by default. Older
+        firmware has no grant and answers it with -108, so ``overwrite=True``
+        raises there at ``SD:FILE`` without starting. The default sends the
+        same commands as before.
 
         The device's error queue is read after ``SD:FILE`` and after
         ``START``, so a refused start raises
         :class:`~daqifi.exceptions.SdCardLoggingRefusedException` (naming the
         refused step) instead of reporting a recording that isn't happening.
-        A refused ``SD:FILE`` stops the sequence before ``START``: the device
-        keeps the previously staged name, and would otherwise record into
-        that file. When the device doesn't answer the check at all, the
+        A refused ``SD:FILE`` stops the sequence before ``START``: the name
+        then staged may not be the one asked for (#1124 firmware keeps the
+        previous one) or may lack the grant, and starting anyway could
+        record into the wrong file. When the device doesn't answer the check at all, the
         start can't be confirmed and
         :class:`~daqifi.exceptions.SdCardOperationException` is raised. In
         every case the LAN interface is restored and the session isn't

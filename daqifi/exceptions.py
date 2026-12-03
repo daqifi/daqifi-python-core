@@ -390,8 +390,10 @@ class SdCardLoggingRefusedException(SdCardOperationException):
     right after the step that was refused, so ``step`` names it:
 
     - ``"SD:FILE"``: the file-name command was refused, so the stream was
-      never started. A refused ``SD:FILE`` leaves the previously staged name
-      in place, and starting anyway would record into that other file.
+      never started. After a refused ``SD:FILE`` the staged name may not be
+      the one asked for (#1124 firmware keeps the previous one), or may lack
+      the grant (older firmware stages the name, then refuses the grant with
+      -108), so starting anyway could record into the wrong file.
     - ``"START"``: the stream start was refused, so nothing is recording.
       With firmware that refuses to overwrite an existing log by default
       (daqifi/daqifi-nyquist-firmware#1124), this is what a start whose file

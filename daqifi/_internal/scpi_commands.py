@@ -138,8 +138,10 @@ def set_sd_logging_file_name(file_name: str, overwrite: bool = False) -> ScpiMes
     firmware with daqifi/daqifi-nyquist-firmware#1124 requires before a log
     may replace a file that is already on the card; without it that firmware
     refuses the start. The grant is bound to the name in the same command.
-    Firmware without #1124 takes no second argument and refuses the whole
-    command, so ask for the grant only from firmware that has it.
+    Firmware without #1124 has no second argument: libscpi runs the setter
+    (so the name IS staged) and then queues -108 "Parameter not allowed" for
+    the unread grant. :meth:`DaqifiDevice.start_sd_card_logging` reports that
+    as a refusal at ``SD:FILE`` and starts nothing.
     """
     if not file_name or not file_name.strip():
         raise ValueError("Filename cannot be null or empty.")
