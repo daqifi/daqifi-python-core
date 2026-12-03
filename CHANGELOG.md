@@ -6,6 +6,27 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Behaviour changes
+- `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
+  refuses the start, instead of returning as if logging had begun. It empties
+  the error queue first, then reads `SYSTem:ERRor?` after `SD:FILE` and after
+  `START` (a 10 s wait, `_SD_START_ERROR_REPLY_TIMEOUT_MS`, which outlasts the
+  manifest scan firmware daqifi/daqifi-nyquist-firmware#1124 runs before it
+  answers START). A queued error raises `SdCardLoggingRefusedException` naming
+  the step; a refused `SD:FILE` never reaches `START`. No answer at all raises
+  `SdCardOperationException` (start unconfirmed). Either way LAN is restored
+  and the session is not marked as logging. The commands it sends are
+  otherwise unchanged.
+
+### Added
+- `overwrite=False` on `start_sd_card_logging`, `set_sd_logging_file_name`
+  and `NyquistDevice.sd_set_logging`. `True` sends
+  `SYSTem:STORage:SD:FILE "<name>",1`, the overwrite grant that firmware #1124
+  requires before a log may replace a file already on the card. Firmware
+  without #1124 answers the grant with -108, which raises at `SD:FILE`.
+  The .NET counterpart is daqifi/daqifi-core#1086.
+- `SdCardLoggingRefusedException` (a `SdCardOperationException`), with `step`.
+
 ## [0.2.0] - 2026-11-19
 
 The first tagged release. Everything since the 0.1.0 development version,
