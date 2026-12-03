@@ -384,3 +384,58 @@ def test_a_refused_file_name_tells_the_caller_the_name_may_be_staged() -> None:
             sd.start_sd_card_logging(file_name="run.bin", overwrite=True)
     finally:
         sd.disconnect()
+
+
+# ---- audit r2 -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt, code", [("CSV", 2), ("JSON", 1)])
+def test_a_refused_start_puts_the_live_stream_settings_back(fmt, code) -> None:
+    """r2 HIGH (both legs): a refused START left FORmat on CSV/JSON and the
+    interface on SD, so a later start_streaming() reported success while the
+    protobuf parser got text, or nothing. The rollback now restores both, as
+    stop_sd_card_logging does."""
+    from daqifi.devices import SdCardLogFormat
+
+    sd = _device(refuse={b"STReam:START": b'-200,"Execution error"\r\n'})
+    try:
+        with pytest.raises(SdCardLoggingRefusedException):
+            sd.start_sd_card_logging(file_name="run.csv", format=getattr(SdCardLogFormat, fmt))
+        lines = _written(sd)
+        after = lines[_index(lines, "STReam:START"):]
+        assert f"SYSTem:STReam:FORmat {code}" in lines
+        assert "SYSTem:STReam:FORmat 0" in after
+        assert any(line.startswith("SYSTem:STReam:INTerface 0") for line in after)
+    finally:
+        sd.disconnect()
+
+
+def test_a_failure_before_any_configuration_restores_nothing_it_did_not_change() -> None:
+    """A refused SD:FILE comes before FORmat, so FORmat is not sent back."""
+    sd = _device(refuse={b"SD:FILE": b'-108,"Parameter not allowed"\r\n'})
+    try:
+        with pytest.raises(SdCardLoggingRefusedException):
+            sd.start_sd_card_logging(file_name="run.bin", overwrite=True)
+        assert not any("STReam:FORmat" in line for line in _written(sd))
+    finally:
+        sd.disconnect()
+
+
+def test_a_drain_failure_after_stopping_a_recording_rolls_back(monkeypatch) -> None:
+    """r2 MEDIUM (both legs): a second start stops the first recording, then
+    the initial drain gets no answer. That failure now reaches the rollback:
+    LAN back on, and the session no longer reads as logging."""
+    sd = _device()
+    try:
+        sd.start_sd_card_logging(file_name="first.bin")
+        assert sd.is_logging_to_sd_card is True
+        sd._transport.stream._muted = True
+        sd._transport.stream.written.clear()
+        with pytest.raises(SdCardOperationException):
+            sd.start_sd_card_logging(file_name="second.bin")
+        lines = _written(sd)
+        assert _index(lines, "STReam:STOP") < _index(lines, "LAN:ENAbled 1")
+        assert sd.is_logging_to_sd_card is False
+        assert sd.is_streaming is False
+    finally:
+        sd.disconnect()

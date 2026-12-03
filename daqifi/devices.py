@@ -3176,8 +3176,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         confirmed and :class:`~daqifi.exceptions.SdCardOperationException`
         is raised; if ``START`` had been sent, ``STOP`` is sent before the
         rollback, since the recording may be running. In every failure case
-        the LAN interface is restored and the session isn't marked as
-        logging.
+        the LAN interface is restored, the stream interface and protobuf
+        format are put back as :meth:`stop_sd_card_logging` does (when they
+        had been changed), and the session isn't marked as logging.
 
         Mirrors the canonical C# ``StartSdCardLoggingAsync`` flow
         (``Daqifi.Core/Device/DaqifiStreamingDevice.cs``). LAN is
@@ -3216,16 +3217,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # the device untouched.
         file_command = scpi_commands.set_sd_logging_file_name(log_file_name, overwrite)
 
-        # The error-queue reads below are text exchanges, which a binary
-        # stream on the same port would corrupt. Only when this session is
-        # streaming, so an idle start sends nothing extra.
-        if self._is_streaming:
-            self._stop_streaming_for_sd("start_sd_card_logging")
-
-        # Empty the error queue first, so what the checks below read belongs
-        # to this start. Nothing has been sent yet, so no rollback is needed.
-        self._empty_error_queue_for_sd_start()
         start_sent = False
+        interface_sent = False
+        format_sent = False
 
         # Wrap the configure-then-start sequence in try/except so a
         # partial failure (e.g. set_sd_logging_file_name times out
@@ -3234,12 +3228,27 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # LAN intentionally disabled — that's the steady state for
         # SD logging and matches the C# impl's post-condition.
         try:
+            # The error-queue reads below are text exchanges, which a binary
+            # stream on the same port would corrupt. Only when this session
+            # is streaming, so an idle start sends nothing extra. Inside the
+            # try: once a recording has been stopped, any failure must reach
+            # the rollback (LAN back, session not marked as logging).
+            if self._is_streaming:
+                self._stop_streaming_for_sd("start_sd_card_logging")
+
+            # Empty the error queue first, so what the checks below read
+            # belongs to this start.
+            self._empty_error_queue_for_sd_start()
+
             self.send(scpi_commands.disable_network_lan())
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
             self.send(scpi_commands.enable_storage_sd())
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
+            # Flagged before the send: one that fails part-way may still
+            # have reached the device.
+            interface_sent = True
             self.send(scpi_commands.set_stream_interface(StreamInterface.SdCard))
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
@@ -3250,6 +3259,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
             )
 
             # SdCardLogFormat integer values map 1:1 to SYSTem:STReam:FORmat
+            format_sent = True
             self.send(ScpiMessage(f"SYSTem:STReam:FORmat {int(format)}"))
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
@@ -3290,6 +3300,19 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     self.prepare_lan_interface()
                 except Exception:
                     # Best-effort recovery; surface the original error.
+                    pass
+                # Undo the rest of the configuration the way
+                # stop_sd_card_logging does: the interface and the stream
+                # format are global device settings shared with the live
+                # stream, and the live path decodes protobuf only (#163). Left
+                # on SD/CSV, a later start_streaming() would report success
+                # while the samples went elsewhere or could not be parsed.
+                try:
+                    if interface_sent and self.is_usb_connection:
+                        self.send(scpi_commands.set_stream_interface(StreamInterface.Usb))
+                    if format_sent:
+                        self.send(scpi_commands.set_protobuf_stream_format())
+                except Exception:
                     pass
             raise
 
