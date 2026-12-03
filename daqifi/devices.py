@@ -274,6 +274,10 @@ _SD_FILE_ERROR_REPLY_TIMEOUT_MS = 500
 # Most error-queue entries one step's check pops before it gives up on
 # seeing 0,"No error" (the queue is 10 deep on the device).
 _SD_START_MAX_ERROR_POPS = 16
+# The initial drain's first wait when this call has just stopped a stream:
+# STOP waits up to 500 x 10 ms for the SD manager to drain and close the
+# file (firmware SCPI_PerformStreamingStop) before the SCPI task answers.
+_SD_STOP_ERROR_REPLY_TIMEOUT_MS = 10_000
 
 # Firmware that ends every SD listing with __END_OF_LIST__ (#794).
 _SD_LIST_MARKER_SINCE = FirmwareVersion(3, 8, 0)
@@ -3176,9 +3180,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         confirmed and :class:`~daqifi.exceptions.SdCardOperationException`
         is raised; if ``START`` had been sent, ``STOP`` is sent before the
         rollback, since the recording may be running. In every failure case
-        the LAN interface is restored, the stream interface and protobuf
-        format are put back as :meth:`stop_sd_card_logging` does (when they
-        had been changed), and the session isn't marked as logging.
+        the LAN interface is restored, the stream interface (USB) and the
+        protobuf format are set as :meth:`stop_sd_card_logging` leaves them,
+        and the session isn't marked as logging.
 
         Mirrors the canonical C# ``StartSdCardLoggingAsync`` flow
         (``Daqifi.Core/Device/DaqifiStreamingDevice.cs``). LAN is
@@ -3218,8 +3222,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         file_command = scpi_commands.set_sd_logging_file_name(log_file_name, overwrite)
 
         start_sent = False
-        interface_sent = False
-        format_sent = False
+        stopped_stream = False
 
         # Wrap the configure-then-start sequence in try/except so a
         # partial failure (e.g. set_sd_logging_file_name times out
@@ -3234,11 +3237,16 @@ class DaqifiStreamingDevice(DaqifiDevice):
             # try: once a recording has been stopped, any failure must reach
             # the rollback (LAN back, session not marked as logging).
             if self._is_streaming:
+                stopped_stream = True
                 self._stop_streaming_for_sd("start_sd_card_logging")
 
             # Empty the error queue first, so what the checks below read
-            # belongs to this start.
-            self._empty_error_queue_for_sd_start()
+            # belongs to this start. After a STOP the first answer can take
+            # as long as STOP's SD close.
+            self._empty_error_queue_for_sd_start(
+                _SD_STOP_ERROR_REPLY_TIMEOUT_MS if stopped_stream
+                else _SD_FILE_ERROR_REPLY_TIMEOUT_MS
+            )
 
             self.send(scpi_commands.disable_network_lan())
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
@@ -3246,9 +3254,6 @@ class DaqifiStreamingDevice(DaqifiDevice):
             self.send(scpi_commands.enable_storage_sd())
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
-            # Flagged before the send: one that fails part-way may still
-            # have reached the device.
-            interface_sent = True
             self.send(scpi_commands.set_stream_interface(StreamInterface.SdCard))
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
@@ -3259,7 +3264,6 @@ class DaqifiStreamingDevice(DaqifiDevice):
             )
 
             # SdCardLogFormat integer values map 1:1 to SYSTem:STReam:FORmat
-            format_sent = True
             self.send(ScpiMessage(f"SYSTem:STReam:FORmat {int(format)}"))
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
@@ -3301,17 +3305,17 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 except Exception:
                     # Best-effort recovery; surface the original error.
                     pass
-                # Undo the rest of the configuration the way
-                # stop_sd_card_logging does: the interface and the stream
-                # format are global device settings shared with the live
-                # stream, and the live path decodes protobuf only (#163). Left
-                # on SD/CSV, a later start_streaming() would report success
-                # while the samples went elsewhere or could not be parsed.
+                # Leave the live-stream settings as stop_sd_card_logging does:
+                # the interface and the stream format are global device
+                # settings, and the live path decodes protobuf only (#163).
+                # Unconditionally, like prepare_lan_interface above: they may
+                # have been changed by THIS call or by a recording it stopped,
+                # and left on SD/CSV a later start_streaming() reports success
+                # while the samples go elsewhere or cannot be parsed.
                 try:
-                    if interface_sent and self.is_usb_connection:
+                    if self.is_usb_connection:
                         self.send(scpi_commands.set_stream_interface(StreamInterface.Usb))
-                    if format_sent:
-                        self.send(scpi_commands.set_protobuf_stream_format())
+                    self.send(scpi_commands.set_protobuf_stream_format())
                 except Exception:
                     pass
             raise
@@ -3662,20 +3666,20 @@ class DaqifiStreamingDevice(DaqifiDevice):
             scpi_commands.get_last_error(),
         ]
 
-    def _empty_error_queue_for_sd_start(self) -> None:
+    def _empty_error_queue_for_sd_start(self, first_reply_timeout_ms: int) -> None:
         """Drain the error queue before an SD log start, so a refusal read
-        after it is the start's own. An inconclusive drain raises rather
-        than letting an old error be blamed on the start, or hidden."""
-        from ._internal import scpi as _scpi
+        after it is the start's own. What is popped is discarded. A drain
+        that cannot confirm the queue empty raises rather than letting an
+        old error be blamed on the start, or hidden."""
         from .exceptions import SdCardOperationException
 
-        popped = self.drain_errors(empty_budget=1)
-        if popped and _scpi.parse_system_error(popped[-1])[0] == _DRAIN_INCONCLUSIVE_CODE:
+        popped, confirmed = self._pop_error_queue(first_reply_timeout_ms)
+        if not confirmed:
             raise SdCardOperationException(
                 "The device's error queue could not be emptied before the SD "
                 "log start, so a refusal could not be told from an old error.",
                 popped,
-                popped[-1],
+                popped[-1] if popped else None,
             )
 
     def _pop_error_reply(self, response_timeout_ms: int) -> Optional[str]:
@@ -3692,33 +3696,42 @@ class DaqifiStreamingDevice(DaqifiDevice):
         )
         return _scpi.find_system_error_reply(lines)
 
-    def _raise_if_sd_start_step_refused(self, step: str, response_timeout_ms: int) -> None:
-        """Read the error queue after one step of an SD log start.
+    def _pop_error_queue(self, first_reply_timeout_ms: int) -> Tuple[List[str], bool]:
+        """Pop ``SYSTem:ERRor?`` entries until ``0,"No error"``.
 
-        Pops entries until ``0,"No error"``. Any other entry is a refusal of
-        ``step``. The first reply gets ``response_timeout_ms``; later ones,
-        once the device has answered, get the short budget. No answer, or a
-        queue that never reports empty, is not a success: the step's outcome
-        is unknown, and that raises too.
+        Returns ``(errors, confirmed_empty)``. The first reply gets
+        ``first_reply_timeout_ms``; later ones, once the device has
+        answered, get the short budget. Each pop waits for the reply's
+        shape (see :meth:`_pop_error_reply`). ``confirmed_empty`` is False
+        when a reply never came or the queue never reported empty.
         """
         from ._internal import scpi as _scpi
-        from .exceptions import SdCardLoggingRefusedException, SdCardOperationException
 
         errors: List[str] = []
-        timeout_ms = response_timeout_ms
-        confirmed_empty = False
+        timeout_ms = first_reply_timeout_ms
         for _ in range(_SD_START_MAX_ERROR_POPS):
             reply = self._pop_error_reply(timeout_ms)
             if reply is None:
-                break
+                return errors, False
             if _scpi.parse_system_error(reply)[0] == 0:
-                confirmed_empty = True
-                break
+                return errors, True
             errors.append(reply)
             timeout_ms = _SD_FILE_ERROR_REPLY_TIMEOUT_MS
+        return errors, False
+
+    def _raise_if_sd_start_step_refused(self, step: str, response_timeout_ms: int) -> None:
+        """Read the error queue after one step of an SD log start.
+
+        Any entry other than ``0,"No error"`` is a refusal of ``step``. No
+        answer, or a queue that never reports empty, is not a success: the
+        step's outcome is unknown, and that raises too.
+        """
+        from .exceptions import SdCardLoggingRefusedException, SdCardOperationException
+
+        errors, confirmed = self._pop_error_queue(response_timeout_ms)
         if errors:
             raise SdCardLoggingRefusedException(step, errors, errors[-1])
-        if not confirmed_empty:
+        if not confirmed:
             raise SdCardOperationException(
                 f"The device did not answer SYSTem:ERRor? after {step} within "
                 f"{response_timeout_ms} ms, so the SD log start could not be "

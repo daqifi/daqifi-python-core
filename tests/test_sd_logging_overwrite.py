@@ -410,15 +410,48 @@ def test_a_refused_start_puts_the_live_stream_settings_back(fmt, code) -> None:
         sd.disconnect()
 
 
-def test_a_failure_before_any_configuration_restores_nothing_it_did_not_change() -> None:
-    """A refused SD:FILE comes before FORmat, so FORmat is not sent back."""
-    sd = _device(refuse={b"SD:FILE": b'-108,"Parameter not allowed"\r\n'})
+@pytest.mark.parametrize("fmt", ["CSV", "JSON"])
+def test_a_failed_second_start_restores_the_stopped_recordings_format(fmt) -> None:
+    """r3 HIGH (both legs): the second start stops a CSV/JSON recording and
+    fails at SD:FILE, before its own FORmat. The format to undo was set by
+    the recording it stopped, so the restore is unconditional."""
+    from daqifi.devices import SdCardLogFormat
+
+    sd = _device()
     try:
-        with pytest.raises(SdCardLoggingRefusedException):
-            sd.start_sd_card_logging(file_name="run.bin", overwrite=True)
-        assert not any("STReam:FORmat" in line for line in _written(sd))
+        sd.start_sd_card_logging(file_name="first.csv", format=getattr(SdCardLogFormat, fmt))
+        sd._transport.stream.refuse[b"SD:FILE"] = b'-108,"Parameter not allowed"\r\n'
+        sd._transport.stream.written.clear()
+        with pytest.raises(SdCardLoggingRefusedException) as ei:
+            sd.start_sd_card_logging(file_name="second.bin", overwrite=True)
+        assert ei.value.step == "SD:FILE"
+        lines = _written(sd)
+        after = lines[_index(lines, "SD:FILE"):]
+        assert "SYSTem:STReam:FORmat 0" in after
+        assert any(line.startswith("SYSTem:STReam:INTerface 0") for line in after)
     finally:
         sd.disconnect()
+
+
+def test_the_drain_after_a_stop_outlasts_the_sd_close(monkeypatch) -> None:
+    """r3 MEDIUM (both legs): STOP holds the SCPI task while it drains and
+    closes the file (up to 5 s), so the first drain reply after it is slow.
+    Scaled down: a 1 s close passes with a 2 s budget."""
+    monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 2000)
+    sd = _device()
+    try:
+        sd.start_sd_card_logging(file_name="first.bin")
+        st = sd._transport.stream
+        st.err_delay_after, st.err_delay_s = b"STReam:STOP", 1.0
+        assert sd.start_sd_card_logging(file_name="second.bin") == "second.bin"
+        assert sd.is_logging_to_sd_card is True
+    finally:
+        sd.disconnect()
+
+
+def test_the_drain_wait_after_a_stop_covers_the_firmware_bound() -> None:
+    # SCPI_PerformStreamingStop waits up to 500 x 10 ms for SD idle.
+    assert devices_mod._SD_STOP_ERROR_REPLY_TIMEOUT_MS >= 10_000
 
 
 def test_a_drain_failure_after_stopping_a_recording_rolls_back(monkeypatch) -> None:
