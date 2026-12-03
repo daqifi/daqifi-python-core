@@ -49,11 +49,13 @@ class _ErrorQueueStream(_fakes._ScriptedSerialStream):
     answers ``0,"No error"``. ``err_delay_after`` delays the FIRST error-query
     reply after the named command, the way #1124's START holds the SCPI task
     while it scans manifests; ``mute_after`` makes the device answer no error
-    query at all after the named command.
+    query at all after the named command. ``noise_after_start`` is fed 50 ms
+    after the first error query that follows START, ahead of a delayed reply:
+    an echo or prompt line that must not end the wait.
     """
 
     def __init__(self, refuse=None, stale=(), err_delay_after=None,
-                 err_delay_s=0.0, mute_after=None) -> None:
+                 err_delay_s=0.0, mute_after=None, noise_after_start=None) -> None:
         super().__init__({})
         self.response_map = {}
         self.refuse = dict(refuse or {})
@@ -63,6 +65,8 @@ class _ErrorQueueStream(_fakes._ScriptedSerialStream):
         self.mute_after = mute_after
         self._delay_armed = False
         self._muted = False
+        self.noise_after_start = noise_after_start
+        self._noise_armed = False
 
     def write(self, data: bytes) -> int:
         b = bytes(data)
@@ -71,6 +75,9 @@ class _ErrorQueueStream(_fakes._ScriptedSerialStream):
             if self._muted:
                 return len(b)
             reply = self.queue.pop(0) if self.queue else NO_ERROR
+            if self._noise_armed:
+                self._noise_armed = False
+                threading.Timer(0.05, self.feed, args=(self.noise_after_start,)).start()
             if self._delay_armed:
                 self._delay_armed = False
                 threading.Timer(self.err_delay_s, self.feed, args=(reply,)).start()
@@ -84,6 +91,8 @@ class _ErrorQueueStream(_fakes._ScriptedSerialStream):
             self._delay_armed = True
         if self.mute_after is not None and self.mute_after in b:
             self._muted = True
+        if self.noise_after_start is not None and b"STReam:START" in b:
+            self._noise_armed = True
         return len(b)
 
 
@@ -263,5 +272,115 @@ def test_a_slow_start_reply(monkeypatch, budget_ms, should_start) -> None:
             with pytest.raises(SdCardOperationException, match="could not be confirmed"):
                 sd.start_sd_card_logging(file_name="run.bin")
             assert sd.is_logging_to_sd_card is False
+    finally:
+        sd.disconnect()
+
+
+# ---- audit r1 -----------------------------------------------------------------
+
+
+def test_a_line_before_a_slow_reply_does_not_end_the_wait(monkeypatch) -> None:
+    """r1 HIGH: an echo 50 ms after the query, then the reply 1 s later. An
+    inactivity rule (200 ms) would stop at the echo and roll back a start
+    that succeeded; the wait is for the reply's shape."""
+    monkeypatch.setattr(devices_mod, "_SD_START_ERROR_REPLY_TIMEOUT_MS", 3000)
+    sd = _device(err_delay_after=b"STReam:START", err_delay_s=1.0,
+                 noise_after_start=b"SYSTem:STReam:START 1000\r\n")
+    try:
+        assert sd.start_sd_card_logging(file_name="run.bin") == "run.bin"
+        assert sd.is_logging_to_sd_card is True
+    finally:
+        sd.disconnect()
+
+
+def test_a_running_stream_is_stopped_before_the_queue_is_read() -> None:
+    """r1 MEDIUM: binary samples on the port would corrupt the text reads."""
+    sd = _device()
+    try:
+        sd.start_streaming()
+        sd._transport.stream.written.clear()
+        sd.start_sd_card_logging(file_name="run.bin")
+        lines = _written(sd)
+        assert _index(lines, "STReam:STOP") < _index(lines, "SYSTem:ERRor?")
+    finally:
+        sd.disconnect()
+
+
+def test_an_idle_start_sends_no_stop() -> None:
+    sd = _device()
+    try:
+        sd.start_sd_card_logging(file_name="run.bin")
+        assert not any("STReam:STOP" in line for line in _written(sd))
+    finally:
+        sd.disconnect()
+
+
+def test_a_refused_configuration_step_is_not_blamed_on_start() -> None:
+    """r1 blind HIGH: a refused FORmat with a START that would succeed. The
+    check before START catches it, and START is never sent."""
+    sd = _device(refuse={b"STReam:FORmat": b'-224,"Illegal parameter value"\r\n'})
+    try:
+        with pytest.raises(SdCardLoggingRefusedException) as ei:
+            sd.start_sd_card_logging(file_name="run.bin")
+        assert ei.value.step == "configuration"
+        assert not any("STReam:START" in line for line in _written(sd))
+        assert sd.is_logging_to_sd_card is False
+    finally:
+        sd.disconnect()
+
+
+def test_an_unconfirmed_start_is_stopped_before_the_rollback(monkeypatch) -> None:
+    """r1 blind HIGH: START may be running, and the device refuses the
+    rollback mid-stream, so STOP goes first."""
+    monkeypatch.setattr(devices_mod, "_SD_START_ERROR_REPLY_TIMEOUT_MS", 300)
+    sd = _device(mute_after=b"STReam:START")
+    try:
+        with pytest.raises(SdCardOperationException, match="could not be confirmed"):
+            sd.start_sd_card_logging(file_name="run.bin")
+        lines = _written(sd)
+        s, stop = _index(lines, "STReam:START"), _index(lines, "STReam:STOP")
+        assert s < stop < _index(lines, "LAN:ENAbled 1")
+        assert sd.is_streaming is False
+    finally:
+        sd.disconnect()
+
+
+def test_a_refused_start_sends_no_stop() -> None:
+    """A START the device refused started nothing; a STOP could end another
+    client's session."""
+    sd = _device(refuse={b"STReam:START": b'-200,"Execution error"\r\n'})
+    try:
+        with pytest.raises(SdCardLoggingRefusedException):
+            sd.start_sd_card_logging(file_name="run.bin")
+        lines = _written(sd)
+        assert not any("STReam:STOP" in line for line in lines[_index(lines, "STReam:START"):])
+    finally:
+        sd.disconnect()
+
+
+@pytest.mark.parametrize("outcome", ["unconfirmed", "refused"])
+def test_cached_sizes_are_forgotten_once_start_is_sent(monkeypatch, outcome) -> None:
+    """r1 MEDIUM (both legs): START may rewrite the file even when its check
+    fails, so a listed size must not survive to bound a later download."""
+    from daqifi.sdcard import SdCardFileInfo
+
+    monkeypatch.setattr(devices_mod, "_SD_START_ERROR_REPLY_TIMEOUT_MS", 300)
+    kwargs = ({"mute_after": b"STReam:START"} if outcome == "unconfirmed"
+              else {"refuse": {b"STReam:START": b'-200,"Execution error"\r\n'}})
+    sd = _device(**kwargs)
+    try:
+        sd._sd_card_files = [SdCardFileInfo(file_name="run.bin", size=3)]
+        with pytest.raises(SdCardOperationException):
+            sd.start_sd_card_logging(file_name="run.bin", overwrite=True)
+        assert [f.size for f in sd.sd_card_files] == [None]
+    finally:
+        sd.disconnect()
+
+
+def test_a_refused_file_name_tells_the_caller_the_name_may_be_staged() -> None:
+    sd = _device(refuse={b"SD:FILE": b'-108,"Parameter not allowed"\r\n'})
+    try:
+        with pytest.raises(SdCardLoggingRefusedException, match="set the name again"):
+            sd.start_sd_card_logging(file_name="run.bin", overwrite=True)
     finally:
         sd.disconnect()

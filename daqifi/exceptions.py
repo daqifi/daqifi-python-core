@@ -391,26 +391,35 @@ class SdCardLoggingRefusedException(SdCardOperationException):
 
     - ``"SD:FILE"``: the file-name command was refused, so the stream was
       never started. After a refused ``SD:FILE`` the staged name may not be
-      the one asked for (#1124 firmware keeps the previous one), or may lack
-      the grant (older firmware stages the name, then refuses the grant with
-      -108), so starting anyway could record into the wrong file.
+      the one asked for (#1124 firmware keeps the previous one), or it may
+      be the new one WITHOUT the grant: firmware without
+      daqifi/daqifi-nyquist-firmware#1124 stages the name and then refuses
+      the overwrite grant with -108. Either way a later stream on the SD
+      interface that does not set the name again could log to that file.
+    - ``"configuration"``: a later configuration command (stream format,
+      channels, interface) was refused, so the stream was never started.
     - ``"START"``: the stream start was refused, so nothing is recording.
-      With firmware that refuses to overwrite an existing log by default
-      (daqifi/daqifi-nyquist-firmware#1124), this is what a start whose file
-      name is already on the card gives, unless ``overwrite=True`` was passed.
+      With firmware #1124, this is what a start whose file name is already
+      on the card gives, unless ``overwrite=True`` was passed.
 
     ``raw_device_response`` holds the popped error-queue entries and
     ``last_scpi_error`` the last of them.
     """
 
-    #: The step the device refused: ``"SD:FILE"`` or ``"START"``.
+    #: The step the device refused: ``"SD:FILE"``, ``"configuration"`` or
+    #: ``"START"``.
     step: str
 
     def __init__(self, step: str, raw_device_response, last_scpi_error=None):
         self.step = step
-        super().__init__(
+        message = (
             f"The device refused to start SD-card logging at {step}: "
-            f"{last_scpi_error or 'an error was queued'}.",
-            raw_device_response,
-            last_scpi_error,
+            f"{last_scpi_error or 'an error was queued'}."
         )
+        if step == "SD:FILE":
+            message += (
+                " The device may still have staged the name (firmware "
+                "without the overwrite grant stages it, then refuses the "
+                "grant with -108); set the name again before any later start."
+            )
+        super().__init__(message, raw_device_response, last_scpi_error)

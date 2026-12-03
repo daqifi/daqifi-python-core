@@ -1370,9 +1370,12 @@ class NyquistDevice:
             overwrite: Grant the device permission to replace a file of the
                 same name already on the card. Firmware with
                 daqifi/daqifi-nyquist-firmware#1124 refuses that by default.
-                Older firmware answers the grant with -108 (it still stages
-                the name), which raises here. The default sends the same
-                command as before.
+                Older firmware answers the grant with -108, which raises
+                here, but it HAS staged the name: libscpi runs the setter
+                before rejecting the unread grant. A stream started after
+                that logs to this file without any overwrite permission, so
+                set the name again without ``overwrite`` before streaming.
+                The default sends the same command as before.
 
         Example:
             device.sd_enable(True)
