@@ -275,19 +275,13 @@ _SD_FILE_ERROR_REPLY_TIMEOUT_MS = 500
 # 0,"No error": the firmware queue holds 17 entries (SCPI_ERROR_QUEUE_SIZE,
 # SCPIInterface.h), plus the empty reply that ends it.
 _SD_START_MAX_ERROR_POPS = 18
-# How often the initial drain asks again after an answer it could not read
-# as a reply. Right after a STOP the last protobuf frame can still be
-# arriving when the text capture starts; it can land on the reply's line,
-# or split it at a frame byte that happens to be a newline, so no line is a
-# clean reply. The drain discards what it pops, so asking again is safe.
-_SD_DRAIN_UNREAD_RETRIES = 3
-
-# The initial drain's first wait. A STOP may still be running when a start
-# begins -- sent by this call, by an explicit stop_sd_card_logging() just
-# before, or by anything else -- and STOP waits up to 500 x 10 ms for the SD
-# manager to drain and close the file (firmware SCPI_PerformStreamingStop)
-# before the SCPI task answers. A healthy device answers in milliseconds, so
-# the long wait costs time only when the device is silent.
+# The first check's wait (after SD:FILE). The SCPI task answers commands in
+# order, and a STOP may still be running when a start begins -- sent by this
+# call, by an explicit stop_sd_card_logging() just before, or by anything
+# else. STOP waits up to 500 x 10 ms for the SD manager to drain and close
+# the file (firmware SCPI_PerformStreamingStop) before the task moves on. A
+# healthy device answers in milliseconds, so the long wait costs time only
+# when the device is silent.
 _SD_STOP_ERROR_REPLY_TIMEOUT_MS = 10_000
 
 # Firmware that ends every SD listing with __END_OF_LIST__ (#794).
@@ -3171,8 +3165,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
         A stream this session is running is stopped first (and not
         resumed), because the error-queue reads below are text exchanges.
-        The queue is emptied, then read after ``SD:FILE``, after the rest
-        of the configuration, and after ``START``, so a refused start raises
+        The queue is cleared (``*CLS``), then read after ``SD:FILE``, after
+        the rest of the configuration, and after ``START``, so a refused start raises
         :class:`~daqifi.exceptions.SdCardLoggingRefusedException` (naming the
         refused step) instead of reporting a recording that isn't happening.
         A refusal before ``START`` stops the sequence there: after a refused
@@ -3249,10 +3243,13 @@ class DaqifiStreamingDevice(DaqifiDevice):
             if self._is_streaming:
                 self._stop_streaming_for_sd("start_sd_card_logging")
 
-            # Empty the error queue first, so what the checks below read
-            # belongs to this start. Its first answer can take as long as a
-            # pending STOP's SD close, whoever sent the STOP.
-            self._empty_error_queue_for_sd_start(_SD_STOP_ERROR_REPLY_TIMEOUT_MS)
+            # Clear the error queue first, so what the checks below read
+            # belongs to this start. *CLS needs no reply, so nothing is read
+            # here: right after a STOP the last protobuf frame may still be
+            # arriving, and the protobuf reader, still running, takes it
+            # before the first check below captures text. (It also clears
+            # the event status registers, as *CLS does.)
+            self.send(ScpiMessage("*CLS"))
 
             self.send(scpi_commands.disable_network_lan())
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
@@ -3265,8 +3262,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
             self.send(file_command)
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
+            # The first reply after a pending STOP: see the constant.
             self._raise_if_sd_start_step_refused(
-                "SD:FILE", _SD_FILE_ERROR_REPLY_TIMEOUT_MS
+                "SD:FILE", _SD_STOP_ERROR_REPLY_TIMEOUT_MS
             )
 
             # SdCardLogFormat integer values map 1:1 to SYSTem:STReam:FORmat
@@ -3672,32 +3670,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
             scpi_commands.get_last_error(),
         ]
 
-    def _empty_error_queue_for_sd_start(self, first_reply_timeout_ms: int) -> None:
-        """Drain the error queue before an SD log start, so a refusal read
-        after it is the start's own. What is popped is discarded. A drain
-        that cannot confirm the queue empty raises rather than letting an
-        old error be blamed on the start, or hidden."""
-        from .exceptions import SdCardOperationException
+    def _pop_error_reply(self, response_timeout_ms: int) -> Optional[str]:
+        """Send one ``SYSTem:ERRor?`` and return its reply, or ``None``.
 
-        popped, confirmed = self._pop_error_queue(
-            first_reply_timeout_ms, unread_retries=_SD_DRAIN_UNREAD_RETRIES
-        )
-        if not confirmed:
-            raise SdCardOperationException(
-                "The device's error queue could not be emptied before the SD "
-                "log start, so a refusal could not be told from an old error.",
-                popped,
-                popped[-1] if popped else None,
-            )
-
-    def _pop_error_reply(self, response_timeout_ms: int) -> Tuple[Optional[str], bool]:
-        """Send one ``SYSTem:ERRor?``; return ``(reply, heard)``.
-
-        Waits up to ``response_timeout_ms`` for a clean reply and nothing
-        else, so an echo, a prompt or an unsolicited ``**ERROR``
-        notification arriving first doesn't end the wait. ``reply`` is
-        ``None`` when none came; ``heard`` then says whether any other text
-        arrived.
+        Waits up to ``response_timeout_ms`` for a reply and nothing else,
+        so an echo, a prompt or an unsolicited ``**ERROR`` notification
+        arriving first doesn't end the wait.
         """
         from ._internal import scpi as _scpi
 
@@ -3710,27 +3688,19 @@ class DaqifiStreamingDevice(DaqifiDevice):
             completion_timeout_ms=200,
             until=_answered,
         )
-        reply = _scpi.find_system_error_reply(lines)
-        if reply is not None:
-            return reply, False
-        return None, any(line.strip() for line in lines)
+        return _scpi.find_system_error_reply(lines)
 
     def _pop_error_queue(
-        self, first_reply_timeout_ms: int, unread_retries: int = 0
+        self, first_reply_timeout_ms: int
     ) -> Tuple[List[str], bool]:
         """Pop ``SYSTem:ERRor?`` entries until ``0,"No error"``.
 
         Returns ``(errors, confirmed_empty)``. The first reply gets
         ``first_reply_timeout_ms``; later ones, once the device has
         answered, get the short budget. ``confirmed_empty`` is False when a
-        reply never came or the queue never reported empty.
-
-        An answer that holds no clean reply is asked again up to
-        ``unread_retries`` times. Only the initial drain allows that: it
-        discards what it pops anyway, and an unreadable answer is expected
-        only right after a STOP. Its entry is lost, which the drain can
-        afford and a step check cannot, so for a step check it is
-        unconfirmed.
+        reply never came or the queue never reported empty. Code 0 means
+        empty only as ``0,"No error"``: any other text after it means the
+        line is not what the firmware sent, and its entry is unknown.
         """
         from ._internal import scpi as _scpi
 
@@ -3738,16 +3708,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
         timeout_ms = first_reply_timeout_ms
         pops = 0
         while pops < _SD_START_MAX_ERROR_POPS:
-            reply, heard = self._pop_error_reply(timeout_ms)
+            reply = self._pop_error_reply(timeout_ms)
             if reply is None:
-                if heard and unread_retries > 0:
-                    unread_retries -= 1
-                    timeout_ms = _SD_FILE_ERROR_REPLY_TIMEOUT_MS
-                    continue
                 return errors, False
             pops += 1
             if _scpi.parse_system_error(reply)[0] == 0:
-                return errors, True
+                return errors, reply == '0,"No error"'
             errors.append(reply)
             timeout_ms = _SD_FILE_ERROR_REPLY_TIMEOUT_MS
         return errors, False

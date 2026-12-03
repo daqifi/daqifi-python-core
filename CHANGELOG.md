@@ -8,8 +8,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Behaviour changes
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
-  refuses the start, instead of returning as if logging had begun. It empties
-  the error queue first, then reads `SYSTem:ERRor?` after `SD:FILE` and after
+  refuses the start, instead of returning as if logging had begun. It clears
+  the error queue first with `*CLS` (which also clears the event status
+  registers), then reads `SYSTem:ERRor?` after `SD:FILE` and after
   `START` (a 10 s wait, `_SD_START_ERROR_REPLY_TIMEOUT_MS`, which outlasts the
   manifest scan firmware daqifi/daqifi-nyquist-firmware#1124 runs before it
   answers START). A queued error raises `SdCardLoggingRefusedException` naming

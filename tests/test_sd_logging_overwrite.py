@@ -56,7 +56,7 @@ class _ErrorQueueStream(_fakes._ScriptedSerialStream):
 
     def __init__(self, refuse=None, stale=(), err_delay_after=None,
                  err_delay_s=0.0, mute_after=None, noise_after_start=None,
-                 prefix_after=None, prefix=b"") -> None:
+                 prefix_after=None, prefix=b"", feed_after=None, feed=b"") -> None:
         super().__init__({})
         self.response_map = {}
         self.refuse = dict(refuse or {})
@@ -73,6 +73,10 @@ class _ErrorQueueStream(_fakes._ScriptedSerialStream):
         self.prefix_after = prefix_after
         self.prefix = prefix
         self._prefix_armed = False
+        # ``feed`` arrives on the wire right after the command ``feed_after``:
+        # the last protobuf frame of a stream that command stopped.
+        self.feed_after = feed_after
+        self.feed_bytes = feed
 
     def write(self, data: bytes) -> int:
         b = bytes(data)
@@ -93,6 +97,10 @@ class _ErrorQueueStream(_fakes._ScriptedSerialStream):
             else:
                 self.feed(reply)
             return len(b)
+        if b"*CLS" in b:
+            self.queue.clear()
+        if self.feed_after is not None and self.feed_after in b:
+            self.feed(self.feed_bytes)
         for trigger, error in self.refuse.items():
             if trigger in b:
                 self.queue.append(error)
@@ -177,8 +185,8 @@ def test_default_start_sends_no_grant_and_checks_both_steps() -> None:
         f, s = _index(lines, "SD:FILE"), _index(lines, "STReam:START")
         assert "SYSTem:ERRor?" in lines[f + 1]
         assert "SYSTem:ERRor?" in lines[s + 1]
-        # And one before the sequence, emptying the queue.
-        assert "SYSTem:ERRor?" in lines[0]
+        # And *CLS before the sequence, clearing the queue.
+        assert lines[0] == "*CLS"
         assert sd.is_logging_to_sd_card is True
     finally:
         sd.disconnect()
@@ -238,11 +246,14 @@ def test_a_refused_file_name_never_reaches_start() -> None:
         sd.disconnect()
 
 
-def test_an_old_error_is_drained_not_blamed_on_the_start() -> None:
+def test_an_old_error_is_cleared_not_blamed_on_the_start() -> None:
     sd = _device(stale=[b'-113,"Undefined header"\r\n'])
     try:
         assert sd.start_sd_card_logging(file_name="run.bin") == "run.bin"
         assert sd.is_logging_to_sd_card is True
+        lines = _written(sd)
+        assert _index(lines, "*CLS") < _index(lines, "SD:FILE")
+        assert _index(lines, "SD:FILE") < _index(lines, "SYSTem:ERRor?")
     finally:
         sd.disconnect()
 
@@ -444,9 +455,9 @@ def test_a_failed_second_start_restores_the_stopped_recordings_format(fmt) -> No
         sd.disconnect()
 
 
-def test_the_drain_after_a_stop_outlasts_the_sd_close(monkeypatch) -> None:
+def test_the_first_check_after_a_stop_outlasts_the_sd_close(monkeypatch) -> None:
     """r3 MEDIUM (both legs): STOP holds the SCPI task while it drains and
-    closes the file (up to 5 s), so the first drain reply after it is slow.
+    closes the file (up to 5 s), so the first reply after it is slow.
     Scaled down: a 1 s close passes with a 2 s budget."""
     monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 2000)
     sd = _device()
@@ -460,10 +471,10 @@ def test_the_drain_after_a_stop_outlasts_the_sd_close(monkeypatch) -> None:
         sd.disconnect()
 
 
-def test_the_drain_after_an_explicit_stop_outlasts_the_sd_close(monkeypatch) -> None:
+def test_the_first_check_after_an_explicit_stop_outlasts_the_sd_close(monkeypatch) -> None:
     """r4 MEDIUM: stop_sd_card_logging() returns without waiting for the
     firmware, so a start right after it meets a STOP that is still closing
-    the file. The drain's long first wait does not depend on who stopped."""
+    the file. The first check's long wait does not depend on who stopped."""
     monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 2000)
     sd = _device()
     try:
@@ -477,15 +488,16 @@ def test_the_drain_after_an_explicit_stop_outlasts_the_sd_close(monkeypatch) -> 
         sd.disconnect()
 
 
-def test_the_drain_wait_after_a_stop_covers_the_firmware_bound() -> None:
+def test_the_first_check_after_a_stop_covers_the_firmware_bound() -> None:
     # SCPI_PerformStreamingStop waits up to 500 x 10 ms for SD idle.
     assert devices_mod._SD_STOP_ERROR_REPLY_TIMEOUT_MS >= 10_000
 
 
-def test_a_drain_failure_after_stopping_a_recording_rolls_back(monkeypatch) -> None:
+def test_no_answer_after_stopping_a_recording_rolls_back(monkeypatch) -> None:
     """r2 MEDIUM (both legs): a second start stops the first recording, then
-    the initial drain gets no answer. That failure now reaches the rollback:
-    LAN back on, and the session no longer reads as logging."""
+    its first check gets no answer. That failure reaches the rollback: LAN
+    back on, and the session no longer reads as logging."""
+    monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 300)
     sd = _device()
     try:
         sd.start_sd_card_logging(file_name="first.bin")
@@ -508,12 +520,22 @@ def test_a_drain_failure_after_stopping_a_recording_rolls_back(monkeypatch) -> N
 _FRAME = b"\x07\x88\x01\x02\xa8\x04\xd2\t"
 
 
-def test_a_frame_glued_to_the_first_drain_reply_is_asked_again(monkeypatch) -> None:
-    """r5 MEDIUM (steered): the last frame after STOP lands on the reply's
-    line. The drain asks again instead of reading a clean queue as
-    inconclusive. (The first wait is shortened; it runs its full budget.)"""
-    monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 1000)
-    sd = _device(prefix_after=b"STReam:STOP", prefix=_FRAME)
+@pytest.mark.parametrize("frame", [
+    _FRAME,
+    # r7, both legs: frames with an 0x0a byte that split the reply's line.
+    bytes.fromhex("07 08 d2 09 12 02 0a 40"),
+    bytes.fromhex("08 08 c0 a9 07 12 02 0a 40"),
+    # r8, both legs: splits it into 0,@-113,... -- read as code 0.
+    bytes.fromhex("09 08 d2 09 12 04 0a 30 2c 40"),
+])
+def test_a_frame_after_stop_never_reaches_a_check(frame) -> None:
+    """r5/r7/r8 MEDIUMs: the last frame after STOP corrupted the reads of a
+    drain that ran right after it; each round's fix to the reading missed
+    another frame. Nothing is read there now: *CLS clears the queue without
+    a reply, and the protobuf reader takes the frame before the first
+    check. Two stale errors must not be blamed on the start either."""
+    sd = _device(stale=[b'-113,"Undefined header"\r\n'] * 2,
+                 feed_after=b"STReam:STOP", feed=frame)
     try:
         sd.start_streaming()
         assert sd.start_sd_card_logging(file_name="run.bin") == "run.bin"
@@ -522,10 +544,11 @@ def test_a_frame_glued_to_the_first_drain_reply_is_asked_again(monkeypatch) -> N
         sd.disconnect()
 
 
-def test_a_glued_reply_in_a_step_check_is_unconfirmed_not_refused() -> None:
+def test_a_glued_reply_in_a_step_check_is_unconfirmed_not_refused(monkeypatch) -> None:
     """No stream runs after the configuration starts, so an unreadable reply
     there is unexpected; its entry may have been an error, so it is not
     taken as clean either."""
+    monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 1000)
     sd = _device(prefix_after=b"SD:FILE", prefix=_FRAME)
     try:
         with pytest.raises(SdCardOperationException, match="could not be confirmed") as ei:
@@ -536,7 +559,7 @@ def test_a_glued_reply_in_a_step_check_is_unconfirmed_not_refused() -> None:
         sd.disconnect()
 
 
-def test_a_full_firmware_error_queue_is_drained() -> None:
+def test_a_full_firmware_error_queue_is_cleared() -> None:
     """r5 MEDIUM (blind): the firmware queue holds 17 entries
     (SCPI_ERROR_QUEUE_SIZE); 16 pops gave up one short of 0,"No error"."""
     sd = _device(stale=[b'-113,"Undefined header"\r\n'] * 17)
@@ -576,40 +599,36 @@ def test_an_error_notification_before_a_refused_start_reply_does_not_end_the_wai
         sd.disconnect()
 
 
-# ---- audit r7 -----------------------------------------------------------------
+# ---- audit r8 -----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("frame", [
-    # Both legs' frames: valid DaqifiOutMessages whose bytes include 0x0a, so
-    # the parser splits the frame and a PRINTABLE '@' leads the reply's line.
-    bytes.fromhex("0708d20912020a40"),
-    bytes.fromhex("0808c0a90712020a40"),
-])
-def test_a_frame_that_splits_the_reply_line_is_asked_again(monkeypatch, frame) -> None:
-    """r7 MEDIUM (both legs): r6 counted a reply as mangled only behind
-    binary bytes, and these frames leave a printable '@' in front of it.
-    The drain no longer reads the line's shape: any answer that holds no
-    clean reply is asked again."""
-    monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 1000)
-    sd = _device(prefix_after=b"STReam:STOP", prefix=frame)
+def test_a_code_zero_reply_with_other_text_is_unconfirmed() -> None:
+    """r8 MEDIUM (both legs): a frame split at its 0x0a byte left
+    ``0,@-113,"Undefined header"``, which parses as code 0 and read as an
+    empty queue. Code 0 means empty only as ``0,"No error"``."""
+    sd = _device(refuse={b"SD:FILE": b'-113,"Undefined header"\r\n'},
+                 prefix_after=b"SD:FILE", prefix=bytes.fromhex("09 08 d2 09 12 04 0a 30 2c 40"))
     try:
-        sd.start_streaming()
-        assert sd.start_sd_card_logging(file_name="run.bin") == "run.bin"
-        assert sd.is_logging_to_sd_card is True
+        with pytest.raises(SdCardOperationException, match="could not be confirmed") as ei:
+            sd.start_sd_card_logging(file_name="run.bin")
+        assert not isinstance(ei.value, SdCardLoggingRefusedException)
+        assert not any("STReam:START" in line for line in _written(sd))
     finally:
         sd.disconnect()
 
 
-def test_a_silent_drain_is_not_asked_again(monkeypatch) -> None:
-    """The retry is for an answer that could not be read, not for silence:
-    a device that says nothing still fails the start after one wait."""
+def test_no_answer_after_a_stop_fails_at_the_first_check(monkeypatch) -> None:
+    """Silence is not asked again: the first check waits once and the start
+    is unconfirmed."""
     monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 300)
     sd = _device(mute_after=b"STReam:STOP")
     try:
         sd.start_streaming()
         sd._transport.stream.written.clear()
-        with pytest.raises(SdCardOperationException, match="could not be emptied"):
+        with pytest.raises(SdCardOperationException, match="after SD:FILE"):
             sd.start_sd_card_logging(file_name="run.bin")
-        assert sum("SYSTem:ERRor?" in line for line in _written(sd)) == 1
+        lines = _written(sd)
+        assert sum("SYSTem:ERRor?" in line for line in lines) == 1
+        assert not any("STReam:START" in line for line in lines)
     finally:
         sd.disconnect()
