@@ -1361,12 +1361,17 @@ class NyquistDevice:
         )
         check_setter_response(success, error_response, "format SD card")
 
-    def sd_set_logging(self, filename: str):
+    def sd_set_logging(self, filename: str, overwrite: bool = False):
         """
         Set filename for SD card logging.
 
         Args:
             filename: Name of file to log data to
+            overwrite: Grant the device permission to replace a file of the
+                same name already on the card. Firmware with
+                daqifi/daqifi-nyquist-firmware#1124 refuses that by default;
+                older firmware refuses ``overwrite=True`` outright. The
+                default sends the same command as before.
 
         Example:
             device.sd_enable(True)
@@ -1379,7 +1384,7 @@ class NyquistDevice:
         # download (see _forget_sd_file_sizes).
         self._forget_sd_file_sizes()
         success, error_response = self._comm.send_command_with_error(
-            scpi_commands.set_sd_logging_file_name(filename).data
+            scpi_commands.set_sd_logging_file_name(filename, overwrite).data
         )
         check_setter_response(success, error_response, f"set SD logging file {filename!r}")
 

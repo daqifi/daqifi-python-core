@@ -381,3 +381,34 @@ class SdCardNotPresentException(SdCardOperationException):
             raw_device_response,
             last_scpi_error,
         )
+
+
+class SdCardLoggingRefusedException(SdCardOperationException):
+    """Raised when the device refuses to start an SD-card log.
+
+    The refusal is read from the device's error queue (``SYSTem:ERRor?``)
+    right after the step that was refused, so ``step`` names it:
+
+    - ``"SD:FILE"``: the file-name command was refused, so the stream was
+      never started. A refused ``SD:FILE`` leaves the previously staged name
+      in place, and starting anyway would record into that other file.
+    - ``"START"``: the stream start was refused, so nothing is recording.
+      With firmware that refuses to overwrite an existing log by default
+      (daqifi/daqifi-nyquist-firmware#1124), this is what a start whose file
+      name is already on the card gives, unless ``overwrite=True`` was passed.
+
+    ``raw_device_response`` holds the popped error-queue entries and
+    ``last_scpi_error`` the last of them.
+    """
+
+    #: The step the device refused: ``"SD:FILE"`` or ``"START"``.
+    step: str
+
+    def __init__(self, step: str, raw_device_response, last_scpi_error=None):
+        self.step = step
+        super().__init__(
+            f"The device refused to start SD-card logging at {step}: "
+            f"{last_scpi_error or 'an error was queued'}.",
+            raw_device_response,
+            last_scpi_error,
+        )

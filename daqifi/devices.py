@@ -262,6 +262,15 @@ def _strip_prompt_prefixes(lines: Sequence[str]) -> List[str]:
 # drain_errors' sentinel code for "queue not confirmed clean".
 _DRAIN_INCONCLUSIVE_CODE = 99999
 
+# How long start_sd_card_logging waits for the device to answer the
+# SYSTem:ERRor? it sends right after START. With firmware #1124 START scans
+# the card's log manifests before it answers; that scan is capped at about
+# 5 s and can overrun, and the SCPI task answers nothing while it runs. A
+# shorter wait would read a slow but successful start as unconfirmed.
+_SD_START_ERROR_REPLY_TIMEOUT_MS = 10_000
+# The same check after SD:FILE, which does no card I/O.
+_SD_FILE_ERROR_REPLY_TIMEOUT_MS = 500
+
 # Firmware that ends every SD listing with __END_OF_LIST__ (#794).
 _SD_LIST_MARKER_SINCE = FirmwareVersion(3, 8, 0)
 # SD file operations over WiFi/TCP (firmware #598/#599).
@@ -3001,8 +3010,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
             self._forget_sd_card_sizes()
         self._is_logging_to_sd = False
 
-    def set_sd_logging_file_name(self, file_name: str) -> None:
-        self.send(scpi_commands.set_sd_logging_file_name(file_name))
+    def set_sd_logging_file_name(self, file_name: str, overwrite: bool = False) -> None:
+        """Low-level helper: send ``SD:FILE`` only, without reading the
+        reply. ``overwrite`` is as in :meth:`start_sd_card_logging`."""
+        self.send(scpi_commands.set_sd_logging_file_name(file_name, overwrite))
 
     @_exclusive_sd_operation
     def request_sd_card_file_list(self) -> None:
@@ -3099,9 +3110,28 @@ class DaqifiStreamingDevice(DaqifiDevice):
         file_name: Optional[str] = None,
         channel_mask: Optional[str] = None,
         format: SdCardLogFormat = SdCardLogFormat.PROTOBUF,
+        overwrite: bool = False,
     ) -> str:
         """Begin logging to the SD card, and return the log file's name
         (the generated one when ``file_name`` isn't given).
+
+        ``overwrite=True`` grants the device permission to replace a log
+        file of the same name that is already on the card. Firmware with
+        daqifi/daqifi-nyquist-firmware#1124 refuses that by default; older
+        firmware has no grant and refuses ``overwrite=True`` outright. The
+        default sends the same commands as before.
+
+        The device's error queue is read after ``SD:FILE`` and after
+        ``START``, so a refused start raises
+        :class:`~daqifi.exceptions.SdCardLoggingRefusedException` (naming the
+        refused step) instead of reporting a recording that isn't happening.
+        A refused ``SD:FILE`` stops the sequence before ``START``: the device
+        keeps the previously staged name, and would otherwise record into
+        that file. When the device doesn't answer the check at all, the
+        start can't be confirmed and
+        :class:`~daqifi.exceptions.SdCardOperationException` is raised. In
+        every case the LAN interface is restored and the session isn't
+        marked as logging.
 
         Mirrors the canonical C# ``StartSdCardLoggingAsync`` flow
         (``Daqifi.Core/Device/DaqifiStreamingDevice.cs``). LAN is
@@ -3136,6 +3166,13 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 f"{ext_by_format.get(format, '.bin')}"
             )
         _validate_sd_card_file_name(log_file_name)
+        # Built before anything is sent, so a bad ``overwrite`` raises with
+        # the device untouched.
+        file_command = scpi_commands.set_sd_logging_file_name(log_file_name, overwrite)
+
+        # Empty the error queue first, so what the checks below read belongs
+        # to this start. Nothing has been sent yet, so no rollback is needed.
+        self._empty_error_queue_for_sd_start()
 
         # Wrap the configure-then-start sequence in try/except so a
         # partial failure (e.g. set_sd_logging_file_name times out
@@ -3153,8 +3190,11 @@ class DaqifiStreamingDevice(DaqifiDevice):
             self.send(scpi_commands.set_stream_interface(StreamInterface.SdCard))
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
-            self.send(scpi_commands.set_sd_logging_file_name(log_file_name))
+            self.send(file_command)
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
+            self._raise_if_sd_start_step_refused(
+                "SD:FILE", _SD_FILE_ERROR_REPLY_TIMEOUT_MS
+            )
 
             # SdCardLogFormat integer values map 1:1 to SYSTem:STReam:FORmat
             self.send(ScpiMessage(f"SYSTem:STReam:FORmat {int(format)}"))
@@ -3165,6 +3205,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
             self.send(scpi_commands.start_streaming(self._streaming_frequency))
+            self._raise_if_sd_start_step_refused(
+                "START", _SD_START_ERROR_REPLY_TIMEOUT_MS
+            )
         except Exception:
             if self.is_connected:
                 try:
@@ -3519,6 +3562,49 @@ class DaqifiStreamingDevice(DaqifiDevice):
             scpi_commands.get_sd_file_list(),
             scpi_commands.get_last_error(),
         ]
+
+    def _empty_error_queue_for_sd_start(self) -> None:
+        """Drain the error queue before an SD log start, so a refusal read
+        after it is the start's own. An inconclusive drain raises rather
+        than letting an old error be blamed on the start, or hidden."""
+        from ._internal import scpi as _scpi
+        from .exceptions import SdCardOperationException
+
+        popped = self.drain_errors(empty_budget=1)
+        if popped and _scpi.parse_system_error(popped[-1])[0] == _DRAIN_INCONCLUSIVE_CODE:
+            raise SdCardOperationException(
+                "The device's error queue could not be emptied before the SD "
+                "log start, so a refusal could not be told from an old error.",
+                popped,
+                popped[-1],
+            )
+
+    def _raise_if_sd_start_step_refused(self, step: str, response_timeout_ms: int) -> None:
+        """Read the error queue after one step of an SD log start.
+
+        Any queued error is a refusal of ``step``. No answer at all is not a
+        success: the step's outcome is unknown, and that raises too.
+        """
+        from ._internal import scpi as _scpi
+        from .exceptions import SdCardLoggingRefusedException, SdCardOperationException
+
+        popped = self.drain_errors(
+            empty_budget=1, response_timeout_ms=response_timeout_ms
+        )
+        inconclusive = bool(popped) and (
+            _scpi.parse_system_error(popped[-1])[0] == _DRAIN_INCONCLUSIVE_CODE
+        )
+        errors = popped[:-1] if inconclusive else popped
+        if errors:
+            raise SdCardLoggingRefusedException(step, errors, errors[-1])
+        if inconclusive:
+            raise SdCardOperationException(
+                f"The device did not answer SYSTem:ERRor? after {step} within "
+                f"{response_timeout_ms} ms, so the SD log start could not be "
+                "confirmed. If it did start, stop_sd_card_logging() ends it.",
+                popped,
+                popped[-1],
+            )
 
     def _empty_error_queue_for_listing(self) -> None:
         """Drain the error queue before a listing, so the listing's

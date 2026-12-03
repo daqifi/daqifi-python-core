@@ -130,14 +130,32 @@ def get_sd_file(file_name: str) -> ScpiMessage:
     return ScpiMessage(f"SYSTem:STORage:SD:GET {_scpi_quote(file_name)}")
 
 
-def set_sd_logging_file_name(file_name: str) -> ScpiMessage:
-    """Set the logging file name (creates or appends)."""
+def set_sd_logging_file_name(file_name: str, overwrite: bool = False) -> ScpiMessage:
+    """Set the logging file name.
+
+    ``overwrite=False`` (the default) sends the name alone, exactly as before.
+    ``overwrite=True`` appends the firmware's overwrite grant (``,1``), which
+    firmware with daqifi/daqifi-nyquist-firmware#1124 requires before a log
+    may replace a file that is already on the card; without it that firmware
+    refuses the start. The grant is bound to the name in the same command.
+    Firmware without #1124 takes no second argument and refuses the whole
+    command, so ask for the grant only from firmware that has it.
+    """
     if not file_name or not file_name.strip():
         raise ValueError("Filename cannot be null or empty.")
+    # A destructive grant must be asked for explicitly: a truthy non-bool
+    # (a string "no", a 1 from a config file) is refused, not coerced.
+    if not isinstance(overwrite, bool):
+        raise TypeError("overwrite must be a bool.")
     # Firmware #311 rename: SCPI command was renamed from
     # ``SYSTem:STORage:SD:LOGging`` to ``SYSTem:STORage:SD:FILE``
     # (PR #5 on main). There was never a query form (#187).
-    return ScpiMessage(f"SYSTem:STORage:SD:FILE {_scpi_quote(file_name)}")
+    command = f"SYSTem:STORage:SD:FILE {_scpi_quote(file_name)}"
+    if overwrite:
+        # fw#1124: SCPI_StorageSDLoggingSet reads an optional Int32 after
+        # the name, 0 when omitted; 1 grants the overwrite.
+        command += ",1"
+    return ScpiMessage(command)
 
 
 def delete_sd_file(file_name: str) -> ScpiMessage:
