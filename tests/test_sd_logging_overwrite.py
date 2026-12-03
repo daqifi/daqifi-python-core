@@ -547,3 +547,41 @@ def test_a_full_firmware_error_queue_is_drained() -> None:
 
 def test_the_pop_limit_covers_the_firmware_queue() -> None:
     assert devices_mod._SD_START_MAX_ERROR_POPS >= 17 + 1
+
+
+# ---- audit r6 -----------------------------------------------------------------
+
+
+def test_an_error_notification_before_a_refused_start_reply_does_not_end_the_wait(
+    monkeypatch,
+) -> None:
+    """r6 MEDIUM: the firmware prints ``**ERROR: -200, "..."`` when START
+    fails, ahead of the SYSTem:ERRor? reply. That line ends in a reply's
+    shape; taking it as a mangled reply ended the wait early, so a refusal
+    read as "unconfirmed" and the start sent STOP."""
+    monkeypatch.setattr(devices_mod, "_SD_START_ERROR_REPLY_TIMEOUT_MS", 3000)
+    sd = _device(refuse={b"STReam:START": b'-200,"Execution error"\r\n'},
+                 err_delay_after=b"STReam:START", err_delay_s=1.0,
+                 noise_after_start=b'**ERROR: -200, "Execution error"\r\n')
+    try:
+        with pytest.raises(SdCardLoggingRefusedException) as ei:
+            sd.start_sd_card_logging(file_name="existing.bin")
+        assert ei.value.step == "START"
+        lines = _written(sd)
+        start = _index(lines, "STReam:START")
+        assert not any("STReam:STOP" in line for line in lines[start + 1:])
+        assert sd.is_logging_to_sd_card is False
+    finally:
+        sd.disconnect()
+
+
+@pytest.mark.parametrize("line, mangled", [
+    ('\x07�\x01\x02�\x04�\t0,"No error"', True),
+    ('**ERROR: -200, "Execution error"', False),
+    ('SYSTem:ERRor? -200,"Execution error"', False),
+    ('DAQIFI> -200,"Execution error"', False),
+    ('0,"No error"', False),
+    ('\x07� garbage', False),
+])
+def test_only_a_binary_prefix_makes_a_reply_mangled(line, mangled) -> None:
+    assert devices_mod._is_mangled_error_reply(line) is mangled

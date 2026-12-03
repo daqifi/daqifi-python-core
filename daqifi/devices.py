@@ -277,10 +277,29 @@ _SD_FILE_ERROR_REPLY_TIMEOUT_MS = 500
 _SD_START_MAX_ERROR_POPS = 18
 # A line that ENDS in a SYSTem:ERRor? reply but carries other bytes before
 # it. Right after a STOP, the last protobuf frame can still be arriving when
-# the text capture starts, and lands on the same line as the reply.
+# the text capture starts, and lands on the same line as the reply. Only a
+# BINARY prefix makes the line mangled (see _is_mangled_error_reply): an
+# unsolicited ``**ERROR: -200, "..."`` notification or an echo also ends in
+# this shape, and is printable text, not a reply.
 _ERROR_REPLY_AT_LINE_END = re.compile(r'[+-]?\d+\s*,\s*"[^"\r\n]*"\s*$')
 # How often the initial drain asks again after such a mangled reply.
 _SD_DRAIN_MANGLED_RETRIES = 3
+
+
+def _is_mangled_error_reply(line: str) -> bool:
+    """Whether ``line`` is a reply with protobuf bytes glued in front of it.
+
+    The line must end in a reply's shape AND carry at least one character
+    outside printable ASCII before it. The line parser decodes UTF-8 with
+    ``errors="replace"``, so a frame's control and high bytes arrive as
+    control characters or U+FFFD.
+    """
+    match = _ERROR_REPLY_AT_LINE_END.search(line)
+    return match is not None and any(
+        not (" " <= ch <= "~") for ch in line[:match.start()]
+    )
+
+
 # The initial drain's first wait. A STOP may still be running when a start
 # begins -- sent by this call, by an explicit stop_sd_card_logging() just
 # before, or by anything else -- and STOP waits up to 500 x 10 ms for the SD
@@ -3694,15 +3713,16 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
         ``reply`` is ``None`` when no clean reply arrived within
         ``response_timeout_ms``; ``mangled`` then says whether a line ending
-        in a reply's shape arrived with other bytes in front of it (see
-        ``_ERROR_REPLY_AT_LINE_END``). Waits for either shape, so an echo or
-        a prompt arriving first doesn't end the wait.
+        in a reply's shape arrived with binary bytes in front of it (see
+        :func:`_is_mangled_error_reply`). Waits for either, so an echo, a
+        prompt or an unsolicited ``**ERROR`` notification arriving first
+        doesn't end the wait.
         """
         from ._internal import scpi as _scpi
 
         def _answered(captured: List[str]) -> bool:
             return (_scpi.find_system_error_reply(captured) is not None
-                    or any(_ERROR_REPLY_AT_LINE_END.search(line) for line in captured))
+                    or any(_is_mangled_error_reply(line) for line in captured))
 
         lines = self.execute_text_command(
             lambda: self.send(scpi_commands.get_last_error()),
@@ -3713,7 +3733,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         reply = _scpi.find_system_error_reply(lines)
         if reply is not None:
             return reply, False
-        return None, any(_ERROR_REPLY_AT_LINE_END.search(line) for line in lines)
+        return None, any(_is_mangled_error_reply(line) for line in lines)
 
     def _pop_error_queue(
         self, first_reply_timeout_ms: int, mangled_retries: int = 0
