@@ -508,10 +508,11 @@ def test_a_drain_failure_after_stopping_a_recording_rolls_back(monkeypatch) -> N
 _FRAME = b"\x07\x88\x01\x02\xa8\x04\xd2\t"
 
 
-def test_a_frame_glued_to_the_first_drain_reply_is_asked_again() -> None:
+def test_a_frame_glued_to_the_first_drain_reply_is_asked_again(monkeypatch) -> None:
     """r5 MEDIUM (steered): the last frame after STOP lands on the reply's
-    line. The drain recognises the reply's shape at the line end and asks
-    again instead of reading a clean queue as inconclusive."""
+    line. The drain asks again instead of reading a clean queue as
+    inconclusive. (The first wait is shortened; it runs its full budget.)"""
+    monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 1000)
     sd = _device(prefix_after=b"STReam:STOP", prefix=_FRAME)
     try:
         sd.start_streaming()
@@ -522,7 +523,7 @@ def test_a_frame_glued_to_the_first_drain_reply_is_asked_again() -> None:
 
 
 def test_a_glued_reply_in_a_step_check_is_unconfirmed_not_refused() -> None:
-    """No stream runs after the configuration starts, so a mangled reply
+    """No stream runs after the configuration starts, so an unreadable reply
     there is unexpected; its entry may have been an error, so it is not
     taken as clean either."""
     sd = _device(prefix_after=b"SD:FILE", prefix=_FRAME)
@@ -575,13 +576,40 @@ def test_an_error_notification_before_a_refused_start_reply_does_not_end_the_wai
         sd.disconnect()
 
 
-@pytest.mark.parametrize("line, mangled", [
-    ('\x07�\x01\x02�\x04�\t0,"No error"', True),
-    ('**ERROR: -200, "Execution error"', False),
-    ('SYSTem:ERRor? -200,"Execution error"', False),
-    ('DAQIFI> -200,"Execution error"', False),
-    ('0,"No error"', False),
-    ('\x07� garbage', False),
+# ---- audit r7 -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("frame", [
+    # Both legs' frames: valid DaqifiOutMessages whose bytes include 0x0a, so
+    # the parser splits the frame and a PRINTABLE '@' leads the reply's line.
+    bytes.fromhex("0708d20912020a40"),
+    bytes.fromhex("0808c0a90712020a40"),
 ])
-def test_only_a_binary_prefix_makes_a_reply_mangled(line, mangled) -> None:
-    assert devices_mod._is_mangled_error_reply(line) is mangled
+def test_a_frame_that_splits_the_reply_line_is_asked_again(monkeypatch, frame) -> None:
+    """r7 MEDIUM (both legs): r6 counted a reply as mangled only behind
+    binary bytes, and these frames leave a printable '@' in front of it.
+    The drain no longer reads the line's shape: any answer that holds no
+    clean reply is asked again."""
+    monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 1000)
+    sd = _device(prefix_after=b"STReam:STOP", prefix=frame)
+    try:
+        sd.start_streaming()
+        assert sd.start_sd_card_logging(file_name="run.bin") == "run.bin"
+        assert sd.is_logging_to_sd_card is True
+    finally:
+        sd.disconnect()
+
+
+def test_a_silent_drain_is_not_asked_again(monkeypatch) -> None:
+    """The retry is for an answer that could not be read, not for silence:
+    a device that says nothing still fails the start after one wait."""
+    monkeypatch.setattr(devices_mod, "_SD_STOP_ERROR_REPLY_TIMEOUT_MS", 300)
+    sd = _device(mute_after=b"STReam:STOP")
+    try:
+        sd.start_streaming()
+        sd._transport.stream.written.clear()
+        with pytest.raises(SdCardOperationException, match="could not be emptied"):
+            sd.start_sd_card_logging(file_name="run.bin")
+        assert sum("SYSTem:ERRor?" in line for line in _written(sd)) == 1
+    finally:
+        sd.disconnect()

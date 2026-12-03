@@ -275,30 +275,12 @@ _SD_FILE_ERROR_REPLY_TIMEOUT_MS = 500
 # 0,"No error": the firmware queue holds 17 entries (SCPI_ERROR_QUEUE_SIZE,
 # SCPIInterface.h), plus the empty reply that ends it.
 _SD_START_MAX_ERROR_POPS = 18
-# A line that ENDS in a SYSTem:ERRor? reply but carries other bytes before
-# it. Right after a STOP, the last protobuf frame can still be arriving when
-# the text capture starts, and lands on the same line as the reply. Only a
-# BINARY prefix makes the line mangled (see _is_mangled_error_reply): an
-# unsolicited ``**ERROR: -200, "..."`` notification or an echo also ends in
-# this shape, and is printable text, not a reply.
-_ERROR_REPLY_AT_LINE_END = re.compile(r'[+-]?\d+\s*,\s*"[^"\r\n]*"\s*$')
-# How often the initial drain asks again after such a mangled reply.
-_SD_DRAIN_MANGLED_RETRIES = 3
-
-
-def _is_mangled_error_reply(line: str) -> bool:
-    """Whether ``line`` is a reply with protobuf bytes glued in front of it.
-
-    The line must end in a reply's shape AND carry at least one character
-    outside printable ASCII before it. The line parser decodes UTF-8 with
-    ``errors="replace"``, so a frame's control and high bytes arrive as
-    control characters or U+FFFD.
-    """
-    match = _ERROR_REPLY_AT_LINE_END.search(line)
-    return match is not None and any(
-        not (" " <= ch <= "~") for ch in line[:match.start()]
-    )
-
+# How often the initial drain asks again after an answer it could not read
+# as a reply. Right after a STOP the last protobuf frame can still be
+# arriving when the text capture starts; it can land on the reply's line,
+# or split it at a frame byte that happens to be a newline, so no line is a
+# clean reply. The drain discards what it pops, so asking again is safe.
+_SD_DRAIN_UNREAD_RETRIES = 3
 
 # The initial drain's first wait. A STOP may still be running when a start
 # begins -- sent by this call, by an explicit stop_sd_card_logging() just
@@ -3698,7 +3680,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         from .exceptions import SdCardOperationException
 
         popped, confirmed = self._pop_error_queue(
-            first_reply_timeout_ms, mangled_retries=_SD_DRAIN_MANGLED_RETRIES
+            first_reply_timeout_ms, unread_retries=_SD_DRAIN_UNREAD_RETRIES
         )
         if not confirmed:
             raise SdCardOperationException(
@@ -3709,20 +3691,18 @@ class DaqifiStreamingDevice(DaqifiDevice):
             )
 
     def _pop_error_reply(self, response_timeout_ms: int) -> Tuple[Optional[str], bool]:
-        """Send one ``SYSTem:ERRor?``; return ``(reply, mangled)``.
+        """Send one ``SYSTem:ERRor?``; return ``(reply, heard)``.
 
-        ``reply`` is ``None`` when no clean reply arrived within
-        ``response_timeout_ms``; ``mangled`` then says whether a line ending
-        in a reply's shape arrived with binary bytes in front of it (see
-        :func:`_is_mangled_error_reply`). Waits for either, so an echo, a
-        prompt or an unsolicited ``**ERROR`` notification arriving first
-        doesn't end the wait.
+        Waits up to ``response_timeout_ms`` for a clean reply and nothing
+        else, so an echo, a prompt or an unsolicited ``**ERROR``
+        notification arriving first doesn't end the wait. ``reply`` is
+        ``None`` when none came; ``heard`` then says whether any other text
+        arrived.
         """
         from ._internal import scpi as _scpi
 
         def _answered(captured: List[str]) -> bool:
-            return (_scpi.find_system_error_reply(captured) is not None
-                    or any(_is_mangled_error_reply(line) for line in captured))
+            return _scpi.find_system_error_reply(captured) is not None
 
         lines = self.execute_text_command(
             lambda: self.send(scpi_commands.get_last_error()),
@@ -3733,10 +3713,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
         reply = _scpi.find_system_error_reply(lines)
         if reply is not None:
             return reply, False
-        return None, any(_is_mangled_error_reply(line) for line in lines)
+        return None, any(line.strip() for line in lines)
 
     def _pop_error_queue(
-        self, first_reply_timeout_ms: int, mangled_retries: int = 0
+        self, first_reply_timeout_ms: int, unread_retries: int = 0
     ) -> Tuple[List[str], bool]:
         """Pop ``SYSTem:ERRor?`` entries until ``0,"No error"``.
 
@@ -3745,11 +3725,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
         answered, get the short budget. ``confirmed_empty`` is False when a
         reply never came or the queue never reported empty.
 
-        A mangled reply (see :meth:`_pop_error_reply`) is asked again up to
-        ``mangled_retries`` times. Only the initial drain allows that: it
-        discards what it pops anyway, and a mangled reply is expected only
-        right after a STOP. Its entry is lost, which the drain can afford and
-        a step check cannot, so for a step check it is unconfirmed.
+        An answer that holds no clean reply is asked again up to
+        ``unread_retries`` times. Only the initial drain allows that: it
+        discards what it pops anyway, and an unreadable answer is expected
+        only right after a STOP. Its entry is lost, which the drain can
+        afford and a step check cannot, so for a step check it is
+        unconfirmed.
         """
         from ._internal import scpi as _scpi
 
@@ -3757,10 +3738,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
         timeout_ms = first_reply_timeout_ms
         pops = 0
         while pops < _SD_START_MAX_ERROR_POPS:
-            reply, mangled = self._pop_error_reply(timeout_ms)
+            reply, heard = self._pop_error_reply(timeout_ms)
             if reply is None:
-                if mangled and mangled_retries > 0:
-                    mangled_retries -= 1
+                if heard and unread_retries > 0:
+                    unread_retries -= 1
                     timeout_ms = _SD_FILE_ERROR_REPLY_TIMEOUT_MS
                     continue
                 return errors, False
