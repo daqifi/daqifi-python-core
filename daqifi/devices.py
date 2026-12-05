@@ -262,6 +262,28 @@ def _strip_prompt_prefixes(lines: Sequence[str]) -> List[str]:
 # drain_errors' sentinel code for "queue not confirmed clean".
 _DRAIN_INCONCLUSIVE_CODE = 99999
 
+# How long start_sd_card_logging waits for the device to answer the
+# SYSTem:ERRor? it sends right after START. With firmware #1124 START scans
+# the card's log manifests before it answers; that scan is capped at about
+# 5 s and can overrun, and the SCPI task answers nothing while it runs. A
+# shorter wait would read a slow but successful start as unconfirmed.
+_SD_START_ERROR_REPLY_TIMEOUT_MS = 10_000
+# The same check after the configuration steps, which do no card I/O, and
+# for each further entry once the device has answered.
+_SD_FILE_ERROR_REPLY_TIMEOUT_MS = 500
+# Most error-queue replies one check pops before it gives up on seeing
+# 0,"No error": the firmware queue holds 17 entries (SCPI_ERROR_QUEUE_SIZE,
+# SCPIInterface.h), plus the empty reply that ends it.
+_SD_START_MAX_ERROR_POPS = 18
+# The first check's wait (after SD:FILE). The SCPI task answers commands in
+# order, and a STOP may still be running when a start begins -- sent by this
+# call, by an explicit stop_sd_card_logging() just before, or by anything
+# else. STOP waits up to 500 x 10 ms for the SD manager to drain and close
+# the file (firmware SCPI_PerformStreamingStop) before the task moves on. A
+# healthy device answers in milliseconds, so the long wait costs time only
+# when the device is silent.
+_SD_STOP_ERROR_REPLY_TIMEOUT_MS = 10_000
+
 # Firmware that ends every SD listing with __END_OF_LIST__ (#794).
 _SD_LIST_MARKER_SINCE = FirmwareVersion(3, 8, 0)
 # SD file operations over WiFi/TCP (firmware #598/#599).
@@ -1542,6 +1564,8 @@ class DaqifiDevice:
         response_timeout_ms: int = 5000,
         completion_timeout_ms: int = 1000,
         max_total_ms: Optional[int] = None,
+        *,
+        until: Optional[Callable[[List[str]], bool]] = None,
     ) -> List[str]:
         """Run a SCPI command that expects a TEXT-mode reply, capturing
         the lines the device returns.
@@ -1579,6 +1603,12 @@ class DaqifiDevice:
                 ``setup_action()``, so a device that keeps sending lines
                 can't keep phase 2 going. ``None`` (the default) is five
                 times ``response_timeout_ms``, upstream's ceiling.
+            until: when given, replaces the inactivity rule. The capture
+                returns as soon as ``until(lines)`` is true for the lines
+                captured so far, and otherwise keeps waiting until
+                ``response_timeout_ms`` (from ``setup_action()``) runs out,
+                however quiet the gaps. For a reply that is known by its
+                shape and may follow other lines after a long pause.
 
         Lines may end in CRLF or a bare LF. A blank line is an answer (it
         ends phase 1: the firmware ends an empty ``SYSTem:LOG?`` with one)
@@ -1597,7 +1627,7 @@ class DaqifiDevice:
             # nested inside a capture, which is the case that corrupts.
             return self._run_text_capture(
                 setup_action, response_timeout_ms, completion_timeout_ms,
-                max_total_ms,
+                max_total_ms, until,
             )
         # All validation happens INSIDE the lock to close the TOCTOU
         # window: a competing thread can call disconnect() (which clears
@@ -1608,7 +1638,7 @@ class DaqifiDevice:
         with self._exchange_lock("execute_text_command"):
             return self._run_text_capture(
                 setup_action, response_timeout_ms, completion_timeout_ms,
-                max_total_ms,
+                max_total_ms, until,
             )
 
     def _run_text_capture(
@@ -1617,6 +1647,7 @@ class DaqifiDevice:
         response_timeout_ms: int,
         completion_timeout_ms: int,
         max_total_ms: Optional[int],
+        until: Optional[Callable[[List[str]], bool]] = None,
     ) -> List[str]:
         """Run one text capture, refusing a capture nested inside a capture.
 
@@ -1639,7 +1670,7 @@ class DaqifiDevice:
         ):
             return self._execute_text_command_locked(
                 setup_action, response_timeout_ms, completion_timeout_ms,
-                max_total_ms,
+                max_total_ms, until,
             )
 
     def _execute_text_command_locked(
@@ -1648,6 +1679,7 @@ class DaqifiDevice:
         response_timeout_ms: int,
         completion_timeout_ms: int,
         max_total_ms: Optional[int] = None,
+        until: Optional[Callable[[List[str]], bool]] = None,
     ) -> List[str]:
         # Catch teardown that's in flight but hasn't yet cleared
         # self._consumer / self._transport — same TOCTOU class as
@@ -1784,33 +1816,51 @@ class DaqifiDevice:
                 # Phase 1: block up to response_timeout_ms for the first
                 # line. Returns immediately as soon as a line arrives,
                 # so we don't waste cycles polling.
-                first_wait = max(
-                    0.0,
-                    min(response_timeout_ms / 1000.0, total_deadline - time.monotonic()),
-                )
-                try:
-                    captured.append(line_queue.get(timeout=first_wait))
-                except queue.Empty:
-                    # No data within phase-1 budget — skip phase-2
-                    # entirely (nothing to wait inactivity ON).
-                    return []
-
-                # Phase 2: drain remaining lines until inactivity
-                # exceeds the completion threshold. Each get blocks
-                # until the next line OR the timeout — when get raises
-                # queue.Empty, we've hit the inactivity gap.
-                inactivity_threshold = completion_timeout_ms / 1000.0
-                while True:
-                    remaining = total_deadline - time.monotonic()
-                    if remaining <= 0:
-                        # Cap reached: keep what has already arrived.
-                        _drain_queued()
-                        break
-                    wait = min(inactivity_threshold, remaining)
+                if until is not None:
+                    # No inactivity rule: wait for the reply's SHAPE until
+                    # the response budget runs out. A line that is not the
+                    # reply (an echo, a prompt) must not end the wait.
+                    reply_deadline = min(
+                        total_deadline,
+                        time.monotonic() + response_timeout_ms / 1000.0,
+                    )
+                    while not until(captured):
+                        remaining = reply_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        try:
+                            captured.append(line_queue.get(timeout=remaining))
+                        except queue.Empty:
+                            break
+                    _drain_queued()
+                else:
+                    first_wait = max(
+                        0.0,
+                        min(response_timeout_ms / 1000.0, total_deadline - time.monotonic()),
+                    )
                     try:
-                        captured.append(line_queue.get(timeout=wait))
+                        captured.append(line_queue.get(timeout=first_wait))
                     except queue.Empty:
-                        break
+                        # No data within phase-1 budget — skip phase-2
+                        # entirely (nothing to wait inactivity ON).
+                        return []
+
+                    # Phase 2: drain remaining lines until inactivity
+                    # exceeds the completion threshold. Each get blocks
+                    # until the next line OR the timeout — when get raises
+                    # queue.Empty, we've hit the inactivity gap.
+                    inactivity_threshold = completion_timeout_ms / 1000.0
+                    while True:
+                        remaining = total_deadline - time.monotonic()
+                        if remaining <= 0:
+                            # Cap reached: keep what has already arrived.
+                            _drain_queued()
+                            break
+                        wait = min(inactivity_threshold, remaining)
+                        try:
+                            captured.append(line_queue.get(timeout=wait))
+                        except queue.Empty:
+                            break
             finally:
                 # Always tear down the text consumer.
                 try:
@@ -3001,8 +3051,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
             self._forget_sd_card_sizes()
         self._is_logging_to_sd = False
 
-    def set_sd_logging_file_name(self, file_name: str) -> None:
-        self.send(scpi_commands.set_sd_logging_file_name(file_name))
+    def set_sd_logging_file_name(self, file_name: str, overwrite: bool = False) -> None:
+        """Low-level helper: send ``SD:FILE`` only, without reading the
+        reply. ``overwrite`` is as in :meth:`start_sd_card_logging`."""
+        self.send(scpi_commands.set_sd_logging_file_name(file_name, overwrite))
 
     @_exclusive_sd_operation
     def request_sd_card_file_list(self) -> None:
@@ -3099,9 +3151,43 @@ class DaqifiStreamingDevice(DaqifiDevice):
         file_name: Optional[str] = None,
         channel_mask: Optional[str] = None,
         format: SdCardLogFormat = SdCardLogFormat.PROTOBUF,
+        overwrite: bool = False,
     ) -> str:
         """Begin logging to the SD card, and return the log file's name
         (the generated one when ``file_name`` isn't given).
+
+        ``overwrite=True`` grants the device permission to replace a log
+        file of the same name that is already on the card. Firmware with
+        daqifi/daqifi-nyquist-firmware#1124 refuses that by default. Older
+        firmware has no grant and answers it with -108, so ``overwrite=True``
+        raises there at ``SD:FILE`` without starting. The default sends the
+        same commands as before.
+
+        A stream this session is running is stopped first (and not
+        resumed), because the error-queue reads below are text exchanges.
+        The queue is cleared (``*CLS``), then read after ``SD:FILE``, after
+        the rest of the configuration, and after ``START``, so a refused start raises
+        :class:`~daqifi.exceptions.SdCardLoggingRefusedException` (naming the
+        refused step) instead of reporting a recording that isn't happening.
+        A refusal before ``START`` stops the sequence there: after a refused
+        ``SD:FILE`` the staged name may not be the one asked for (#1124
+        firmware keeps the previous one) or may lack the grant, and starting
+        anyway could record into the wrong file.
+
+        ⚠ On firmware without #1124, ``overwrite=True`` raises at
+        ``SD:FILE`` but the device HAS staged the new name: libscpi runs the
+        setter before it rejects the unread grant with -108. A later stream
+        on the SD interface that does not set the name again logs to that
+        file, without any overwrite permission. Set the name again (or call
+        this method without ``overwrite``) before starting again.
+
+        When the device doesn't answer a check at all, the start can't be
+        confirmed and :class:`~daqifi.exceptions.SdCardOperationException`
+        is raised; if ``START`` had been sent, ``STOP`` is sent before the
+        rollback, since the recording may be running. In every failure case
+        the LAN interface is restored, the stream interface (USB) and the
+        protobuf format are set as :meth:`stop_sd_card_logging` leaves them,
+        and the session isn't marked as logging.
 
         Mirrors the canonical C# ``StartSdCardLoggingAsync`` flow
         (``Daqifi.Core/Device/DaqifiStreamingDevice.cs``). LAN is
@@ -3136,6 +3222,11 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 f"{ext_by_format.get(format, '.bin')}"
             )
         _validate_sd_card_file_name(log_file_name)
+        # Built before anything is sent, so a bad ``overwrite`` raises with
+        # the device untouched.
+        file_command = scpi_commands.set_sd_logging_file_name(log_file_name, overwrite)
+
+        start_sent = False
 
         # Wrap the configure-then-start sequence in try/except so a
         # partial failure (e.g. set_sd_logging_file_name times out
@@ -3144,6 +3235,22 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # LAN intentionally disabled — that's the steady state for
         # SD logging and matches the C# impl's post-condition.
         try:
+            # The error-queue reads below are text exchanges, which a binary
+            # stream on the same port would corrupt. Only when this session
+            # is streaming, so an idle start sends nothing extra. Inside the
+            # try: once a recording has been stopped, any failure must reach
+            # the rollback (LAN back, session not marked as logging).
+            if self._is_streaming:
+                self._stop_streaming_for_sd("start_sd_card_logging")
+
+            # Clear the error queue first, so what the checks below read
+            # belongs to this start. *CLS needs no reply, so nothing is read
+            # here: right after a STOP the last protobuf frame may still be
+            # arriving, and the protobuf reader, still running, takes it
+            # before the first check below captures text. (It also clears
+            # the event status registers, as *CLS does.)
+            self.send(ScpiMessage("*CLS"))
+
             self.send(scpi_commands.disable_network_lan())
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
@@ -3153,8 +3260,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
             self.send(scpi_commands.set_stream_interface(StreamInterface.SdCard))
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
-            self.send(scpi_commands.set_sd_logging_file_name(log_file_name))
+            self.send(file_command)
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
+            # The first reply after a pending STOP: see the constant.
+            self._raise_if_sd_start_step_refused(
+                "SD:FILE", _SD_STOP_ERROR_REPLY_TIMEOUT_MS
+            )
 
             # SdCardLogFormat integer values map 1:1 to SYSTem:STReam:FORmat
             self.send(ScpiMessage(f"SYSTem:STReam:FORmat {int(format)}"))
@@ -3164,13 +3275,52 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 self.send(scpi_commands.enable_adc_channels(channel_mask))
                 time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
+            # Everything before START is checked here, so an error read
+            # after START is START's own (a refused FORmat would otherwise
+            # be blamed on a START that succeeded).
+            self._raise_if_sd_start_step_refused(
+                "configuration", _SD_FILE_ERROR_REPLY_TIMEOUT_MS
+            )
+
+            # START may write the card, so a listed size is no longer safe
+            # from here on, whatever the check below says.
+            self._forget_sd_card_sizes()
+            start_sent = True
             self.send(scpi_commands.start_streaming(self._streaming_frequency))
-        except Exception:
+            self._raise_if_sd_start_step_refused(
+                "START", _SD_START_ERROR_REPLY_TIMEOUT_MS
+            )
+        except Exception as exc:
+            from .exceptions import SdCardLoggingRefusedException
+
+            if (start_sent and self.is_connected
+                    and not isinstance(exc, SdCardLoggingRefusedException)):
+                # START went out and was not refused: the recording may be
+                # running, and the device refuses the rollback below
+                # mid-stream. A START the device refused started nothing,
+                # and a STOP then could end another client's session.
+                try:
+                    self.send(scpi_commands.stop_streaming())
+                except Exception:
+                    pass
             if self.is_connected:
                 try:
                     self.prepare_lan_interface()
                 except Exception:
                     # Best-effort recovery; surface the original error.
+                    pass
+                # Leave the live-stream settings as stop_sd_card_logging does:
+                # the interface and the stream format are global device
+                # settings, and the live path decodes protobuf only (#163).
+                # Unconditionally, like prepare_lan_interface above: they may
+                # have been changed by THIS call or by a recording it stopped,
+                # and left on SD/CSV a later start_streaming() reports success
+                # while the samples go elsewhere or cannot be parsed.
+                try:
+                    if self.is_usb_connection:
+                        self.send(scpi_commands.set_stream_interface(StreamInterface.Usb))
+                    self.send(scpi_commands.set_protobuf_stream_format())
+                except Exception:
                     pass
             raise
 
@@ -3519,6 +3669,75 @@ class DaqifiStreamingDevice(DaqifiDevice):
             scpi_commands.get_sd_file_list(),
             scpi_commands.get_last_error(),
         ]
+
+    def _pop_error_reply(self, response_timeout_ms: int) -> Optional[str]:
+        """Send one ``SYSTem:ERRor?`` and return its reply, or ``None``.
+
+        Waits up to ``response_timeout_ms`` for a reply and nothing else,
+        so an echo, a prompt or an unsolicited ``**ERROR`` notification
+        arriving first doesn't end the wait.
+        """
+        from ._internal import scpi as _scpi
+
+        def _answered(captured: List[str]) -> bool:
+            return _scpi.find_system_error_reply(captured) is not None
+
+        lines = self.execute_text_command(
+            lambda: self.send(scpi_commands.get_last_error()),
+            response_timeout_ms=response_timeout_ms,
+            completion_timeout_ms=200,
+            until=_answered,
+        )
+        return _scpi.find_system_error_reply(lines)
+
+    def _pop_error_queue(
+        self, first_reply_timeout_ms: int
+    ) -> Tuple[List[str], bool]:
+        """Pop ``SYSTem:ERRor?`` entries until ``0,"No error"``.
+
+        Returns ``(errors, confirmed_empty)``. The first reply gets
+        ``first_reply_timeout_ms``; later ones, once the device has
+        answered, get the short budget. ``confirmed_empty`` is False when a
+        reply never came or the queue never reported empty. Code 0 means
+        empty only as ``0,"No error"``: any other text after it means the
+        line is not what the firmware sent, and its entry is unknown.
+        """
+        from ._internal import scpi as _scpi
+
+        errors: List[str] = []
+        timeout_ms = first_reply_timeout_ms
+        pops = 0
+        while pops < _SD_START_MAX_ERROR_POPS:
+            reply = self._pop_error_reply(timeout_ms)
+            if reply is None:
+                return errors, False
+            pops += 1
+            if _scpi.parse_system_error(reply)[0] == 0:
+                return errors, reply == '0,"No error"'
+            errors.append(reply)
+            timeout_ms = _SD_FILE_ERROR_REPLY_TIMEOUT_MS
+        return errors, False
+
+    def _raise_if_sd_start_step_refused(self, step: str, response_timeout_ms: int) -> None:
+        """Read the error queue after one step of an SD log start.
+
+        Any entry other than ``0,"No error"`` is a refusal of ``step``. No
+        answer, or a queue that never reports empty, is not a success: the
+        step's outcome is unknown, and that raises too.
+        """
+        from .exceptions import SdCardLoggingRefusedException, SdCardOperationException
+
+        errors, confirmed = self._pop_error_queue(response_timeout_ms)
+        if errors:
+            raise SdCardLoggingRefusedException(step, errors, errors[-1])
+        if not confirmed:
+            raise SdCardOperationException(
+                f"The device did not answer SYSTem:ERRor? after {step} within "
+                f"{response_timeout_ms} ms, so the SD log start could not be "
+                "confirmed.",
+                errors,
+                None,
+            )
 
     def _empty_error_queue_for_listing(self) -> None:
         """Drain the error queue before a listing, so the listing's

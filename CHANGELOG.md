@@ -6,6 +6,38 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Behaviour changes
+- `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
+  refuses the start, instead of returning as if logging had begun. It clears
+  the error queue first with `*CLS` (which also clears the event status
+  registers), then reads `SYSTem:ERRor?` after `SD:FILE` and after
+  `START` (a 10 s wait, `_SD_START_ERROR_REPLY_TIMEOUT_MS`, which outlasts the
+  manifest scan firmware daqifi/daqifi-nyquist-firmware#1124 runs before it
+  answers START). A queued error raises `SdCardLoggingRefusedException` naming
+  the step; a refused `SD:FILE` never reaches `START`. No answer at all raises
+  `SdCardOperationException` (start unconfirmed). Either way LAN is restored
+  and the session is not marked as logging. It also checks the queue after
+  the remaining configuration (before `START`), so an error read after
+  `START` is `START`'s own. After `START` has gone out, a failure other than
+  a device refusal sends `STOP` before the rollback (the recording may be
+  running). On any failure the stream interface and protobuf format are put
+  back, as `stop_sd_card_logging` does, and cached SD file sizes are dropped
+  once `START` is sent. If this session is streaming when it is called, the
+  stream is stopped first. An idle start's commands are otherwise unchanged.
+
+### Added
+- `overwrite=False` on `start_sd_card_logging`, `set_sd_logging_file_name`
+  and `NyquistDevice.sd_set_logging`. `True` sends
+  `SYSTem:STORage:SD:FILE "<name>",1`, the overwrite grant that firmware #1124
+  requires before a log may replace a file already on the card. Firmware
+  without #1124 answers the grant with -108, which raises at `SD:FILE`.
+  The .NET counterpart is daqifi/daqifi-core#1086.
+- `SdCardLoggingRefusedException` (a `SdCardOperationException`), with `step`
+  (`"SD:FILE"`, `"configuration"` or `"START"`).
+- `execute_text_command(..., *, until=None)`: when given, the capture returns
+  as soon as `until(lines)` is true, otherwise when `response_timeout_ms` runs
+  out, regardless of quiet gaps. The default is unchanged.
+
 ## [0.2.0] - 2026-11-19
 
 The first tagged release. Everything since the 0.1.0 development version,
