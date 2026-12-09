@@ -1545,6 +1545,11 @@ class SerialInterface:
 
         Returns:
             True if connection successful, False otherwise.
+
+        Raises:
+            Any ``BaseException`` that is not a port-open failure -- above all
+            an interrupt (``KeyboardInterrupt``, ``SystemExit``) -- unchanged,
+            after the port is released without writing (#289).
         """
         # Pick a finite POSITIVE write_timeout — the open-time echo-
         # disable write must NEVER block forever on a flaky USB CDC
