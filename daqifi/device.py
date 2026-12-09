@@ -274,7 +274,31 @@ class NyquistDevice:
         return device
 
     def _connect(self):
-        """Internal connection and initialization"""
+        """Internal connection and initialization.
+
+        #289: a port opened here is released on ANY exception, BaseException
+        included, and the exception is re-raised unchanged. An ordinary
+        failure keeps its existing path (close() and DAQiFiConnectionError,
+        in _open_and_initialize). Anything else -- an interrupt during the
+        echo-disable, the `*IDN?`, channel setup or the metadata query --
+        used to pass straight through with the port still open: connect()
+        never returned a device, so the caller had nothing to close, and the
+        exclusive open meant nothing could reopen the path either.
+
+        The guard wraps the open() call itself, not only what follows it, so
+        there is no statement between the port opening and the guard taking
+        effect. release() writes nothing and is idempotent, so on the
+        ordinary path, where close() has already run, it does nothing.
+        """
+        try:
+            self._open_and_initialize()
+        except BaseException:
+            self._connected = False
+            self._comm.release()
+            raise
+
+    def _open_and_initialize(self):
+        """open(), then identify and set up the session (see _connect)."""
         # Open serial connection
         if not self._comm.open():
             cause = getattr(self._comm, "last_open_error", None)
