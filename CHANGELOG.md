@@ -24,8 +24,16 @@ aims to follow [Semantic Versioning](https://semver.org/).
   back, as `stop_sd_card_logging` does, and cached SD file sizes are dropped
   once `START` is sent. If this session is streaming when it is called, the
   stream is stopped first. An idle start's commands are otherwise unchanged.
+- `NyquistDevice.connect()` releases its port on ANY exception, interrupts
+  included (`KeyboardInterrupt`, `SystemExit`), and re-raises it unchanged
+  (#289). An interrupt in the echo-disable, the `*IDN?`, channel setup or the
+  metadata query used to leave the port open and exclusively held, with no
+  device returned to close it. On an interrupt the port is closed without
+  writing `SYSTem:ECHO 1`. `SerialInterface.open()` releases the same way.
+  Ordinary failures are unchanged: `close()`, then `ConnectionError`.
 
 ### Added
+- `SerialInterface.release()`: close the port without writing to it.
 - `overwrite=False` on `start_sd_card_logging`, `set_sd_logging_file_name`
   and `NyquistDevice.sd_set_logging`. `True` sends
   `SYSTem:STORage:SD:FILE "<name>",1`, the overwrite grant that firmware #1124

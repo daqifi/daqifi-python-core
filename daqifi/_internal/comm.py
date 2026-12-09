@@ -1497,6 +1497,31 @@ class SerialInterface:
         self.last_open_error = error
         return False
 
+    def release(self) -> None:
+        """Close the underlying port and WRITE NOTHING. Idempotent.
+
+        The release for a session that is being abandoned rather than ended
+        -- an interrupt (``KeyboardInterrupt``, ``SystemExit``, ...) inside
+        open() or during connect()'s initialisation (#289). close() is the
+        wrong tool there: it writes ``SYSTem:ECHO 1`` and waits up to
+        ``close_drain_timeout`` for it to drain, which is device I/O after
+        the caller has asked to stop, and a second interrupt during that wait
+        would leave the handle held again. This only closes the handle.
+
+        A failure to close is swallowed: the caller is already propagating
+        the exception that brought it here, and that exception is the one
+        that must reach the user.
+        """
+        port = self._serial
+        # Already closed (connect()'s ordinary-failure path ran close() first):
+        # nothing to do, so a close is never issued twice.
+        if port is None or not getattr(port, "is_open", True):
+            return
+        try:
+            port.close()
+        except (serial.SerialException, OSError):
+            pass
+
     def open(self) -> bool:
         """
         Open serial connection.
@@ -1641,6 +1666,18 @@ class SerialInterface:
                     pass
                 self._serial = None
             return False
+        except BaseException:
+            # #289: anything else -- above all an interrupt (KeyboardInterrupt
+            # is not an Exception) -- in the settle, the buffer resets, the
+            # SYSTem:ECHO -1 write or its drain. The port was opened with
+            # exclusive=True and open() has not returned it to anyone, so
+            # unless it is released HERE nothing can release it, and nothing
+            # can reopen the path while this frame holds it. Release without
+            # writing, then re-raise the exception unchanged: an interrupt is
+            # not a port-open failure and is not translated into one.
+            self.release()
+            self._serial = None
+            raise
 
     def _send_disable_echo(self) -> None:
         """Send ``SYSTem:ECHO -1`` raw, bypassing send_command's
