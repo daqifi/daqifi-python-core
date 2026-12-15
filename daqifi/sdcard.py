@@ -1570,11 +1570,13 @@ class SdCardOperations(Protocol):
         ...
 
     def format_sd_card(self) -> None:
-        """Erase the entire SD card.
+        """Erase the entire SD card. Returns once the device has finished.
 
         Raises:
             RuntimeError: if the device is not connected or is currently
                 logging.
+            SdCardOperationException: if the format was refused, failed or
+                didn't finish in time.
         """
         ...
 

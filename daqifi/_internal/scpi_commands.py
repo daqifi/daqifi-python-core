@@ -176,6 +176,12 @@ def format_sd_card() -> ScpiMessage:
     return ScpiMessage("SYSTem:STORage:SD:FORmat")
 
 
+def get_sd_format_status() -> ScpiMessage:
+    """Query the format: ``<status>,<percent>``, status 0 idle, 1 running,
+    2 done, -1 failed. The device forgets a 2 or -1 once it has been read."""
+    return ScpiMessage("SYSTem:STORage:SD:FORmat?")
+
+
 def set_sd_max_file_size(num_bytes: int) -> ScpiMessage:
     """Set max file size before auto-split. ``num_bytes=0`` means default (3.9 GB).
 

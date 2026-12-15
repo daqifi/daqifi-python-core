@@ -101,17 +101,6 @@ def test_an_sd_operation_with_no_stream_running_says_nothing(op, caplog) -> None
         device.disconnect()
 
 
-def test_a_format_doesnt_poll_the_format_status() -> None:
-    device = _device()
-    try:
-        device.format_sd_card()
-        commands = _written(device)
-        assert any(c.startswith("SYSTem:STORage:SD:FORmat") for c in commands)
-        assert not any("FORmat?" in c for c in commands)
-    finally:
-        device.disconnect()
-
-
 # ---- 1: a delete's outcome ------------------------------------------------------
 
 

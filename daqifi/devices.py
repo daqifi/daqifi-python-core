@@ -284,6 +284,23 @@ _SD_START_MAX_ERROR_POPS = 18
 # when the device is silent.
 _SD_STOP_ERROR_REPLY_TIMEOUT_MS = 10_000
 
+# How long format_sd_card waits for the device to finish and turn SD off. The
+# time grows with the card: about 13 s for 32 GB and 94 s for 256 GB (firmware
+# wiki, SD:FORmat), so this covers about 1.5 TB.
+_SD_FORMAT_TIMEOUT_S = 600.0
+# How long the device may leave SD:FORmat? unanswered meanwhile.
+_SD_FORMAT_SILENCE_S = 60.0
+# The pause between two questions meanwhile, and the wait for each reply.
+_SD_FORMAT_POLL_INTERVAL_S = 0.5
+_SD_FORMAT_REPLY_TIMEOUT_S = 2.0
+# The wait for the device's answer to SD:FORmat itself. Firmware before v3.5.0
+# formats before it answers, for up to 30 s (SCPI_SD_FORMAT_TIMEOUT_MS).
+_SD_FORMAT_ACCEPT_TIMEOUT_MS = 35_000
+# A reply to SD:FORmat?: status and percent, after an optional prompt.
+_SD_FORMAT_STATUS_REPLY = re.compile(
+    r"^\s*(?:DAQIFI>\s*)?(-1|[012])\s*,\s*\d+\s*$", re.IGNORECASE
+)
+
 # Firmware that ends every SD listing with __END_OF_LIST__ (#794).
 _SD_LIST_MARKER_SINCE = FirmwareVersion(3, 8, 0)
 # SD file operations over WiFi/TCP (firmware #598/#599).
@@ -3455,15 +3472,28 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
     @_exclusive_sd_operation
     def format_sd_card(self) -> None:
-        """Erase the entire SD card.
+        """Erase the entire SD card, and return once the device has finished
+        and SD storage is off again (#237).
+
+        The device formats in the background and refuses ``SD:ENAble 0``
+        until it's done, so this waits for that: about 13 s for a 32 GB card
+        and 94 s for 256 GB, at most ``_SD_FORMAT_TIMEOUT_S``. Other exchanges
+        with this device wait meanwhile. SD storage left on would make firmware with
+        daqifi/daqifi-nyquist-firmware#1529 refuse a stream over WiFi.
 
         Routes through ``prepare_sd_interface`` so the LAN-disable
         precondition documented on ``enable_storage_sd`` is honored
         (LAN must be off before SD takes the SPI bus).
 
         Stops any stream and doesn't resume it (see
-        :meth:`_stop_streaming_for_sd`). The erase runs on after this
-        returns, so start streaming again once it's done.
+        :meth:`_stop_streaming_for_sd`).
+
+        Raises:
+            SdCardNotPresentException: no card is fitted.
+            SdCardOperationException: the device refused the format, reported
+                that it failed, was still formatting at the time limit, did
+                not answer, or didn't turn SD storage off afterwards. The
+                message says which.
         """
         if not self.is_connected:
             raise DeviceNotConnectedError()
@@ -3475,12 +3505,17 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
         try:
             self.prepare_sd_interface()
+            has_status = self._clear_sd_format_status()
+            # An older error must not be read as a refusal of the format.
+            self.send(ScpiMessage("*CLS"))
             self.send(scpi_commands.format_sd_card())
+            self._raise_if_sd_format_refused()
+            deadline = time.monotonic() + _SD_FORMAT_TIMEOUT_S
+            if has_status:
+                self._wait_for_sd_format(deadline)
+            self._disable_sd_after_format(deadline)
         finally:
             # Restore LAN — same finally pattern as get/delete/download.
-            # The format command continues asynchronously on the device,
-            # but we don't need to hold the SPI bus for it (firmware
-            # finishes the erase whether or not LAN is back on).
             if self.is_connected:
                 try:
                     self.prepare_lan_interface()
@@ -3738,6 +3773,138 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 errors,
                 None,
             )
+
+    def _query_sd_format_status(
+        self, timeout_s: float, until_undefined: bool = False
+    ) -> Tuple[Optional[int], List[str]]:
+        """Ask ``SD:FORmat?`` once. Returns the status, or ``None`` without
+        one, and the lines read. ``timeout_s`` holds even if the device keeps
+        sending other text. ``until_undefined`` also ends the wait on the
+        error line of a device that doesn't know the query."""
+
+        def _status(lines: Sequence[str]) -> Optional[int]:
+            for line in lines:
+                match = _SD_FORMAT_STATUS_REPLY.match(line)
+                if match:
+                    return int(match.group(1))
+            return None
+
+        def _done(lines: List[str]) -> bool:
+            return _status(lines) is not None or (
+                until_undefined and any("-113" in line for line in lines)
+            )
+
+        window_ms = max(1, int(timeout_s * 1000))
+        lines = self.execute_text_command(
+            lambda: self.send(scpi_commands.get_sd_format_status()),
+            response_timeout_ms=window_ms,
+            until=_done,
+        )
+        return _status(lines), lines
+
+    def _clear_sd_format_status(self) -> bool:
+        """Read ``SD:FORmat?`` before the format, so the result of an earlier
+        one that nobody read (the device keeps it until then) isn't taken for
+        this one's. Returns whether the device knows the query: firmware
+        before v3.5.0 doesn't, and formats before it answers ``SD:FORmat``.
+        A device that says neither gets no format."""
+        from .exceptions import SdCardOperationException
+
+        # The first reply after a STOP: see the constant.
+        status, lines = self._query_sd_format_status(
+            _SD_STOP_ERROR_REPLY_TIMEOUT_MS / 1000.0, until_undefined=True
+        )
+        if status is None and not any("-113" in line for line in lines):
+            raise SdCardOperationException(
+                "The device did not answer SD:FORmat?, so the SD card was not "
+                "formatted.",
+                lines,
+            )
+        return status is not None
+
+    def _raise_if_sd_format_refused(self) -> None:
+        """Read the error queue after ``SD:FORmat``, for a refusal (no card,
+        card busy, SD suspended) or, before v3.5.0, a failure."""
+        from ._internal import scpi as _scpi
+        from .exceptions import SdCardNotPresentException, SdCardOperationException
+
+        errors, confirmed = self._pop_error_queue(_SD_FORMAT_ACCEPT_TIMEOUT_MS)
+        if any(_scpi.parse_system_error(error)[0] == -241 for error in errors):
+            raise SdCardNotPresentException(errors, errors[-1])
+        if errors:
+            raise SdCardOperationException(
+                f"The device refused to format the SD card, or failed to: "
+                f"{errors[-1]}",
+                errors,
+                errors[-1],
+            )
+        if not confirmed:
+            raise SdCardOperationException(
+                "The device did not answer SYSTem:ERRor? after SD:FORmat, so "
+                "the format could not be confirmed. It may be running.",
+                (),
+            )
+
+    def _wait_for_sd_format(self, deadline: float) -> None:
+        """Poll ``SD:FORmat?`` until the format is over.
+
+        A poll without an answer isn't a verdict (the device can be slow
+        while it formats); ``_SD_FORMAT_SILENCE_S`` without any is. Status 0
+        is the end of it too: the device accepted this format, so something
+        else has read its result.
+        """
+        from .exceptions import SdCardOperationException
+
+        last_answer = time.monotonic()
+        while True:
+            status, lines = self._query_sd_format_status(_SD_FORMAT_REPLY_TIMEOUT_S)
+            if status == -1:
+                raise SdCardOperationException(
+                    "The device reported that the SD card format failed.", lines
+                )
+            if status in (0, 2):
+                return
+            now = time.monotonic()
+            if status is not None:
+                last_answer = now
+            elif now - last_answer >= _SD_FORMAT_SILENCE_S:
+                raise SdCardOperationException(
+                    "The device accepted the SD card format but then did not "
+                    f"answer SD:FORmat? for {_SD_FORMAT_SILENCE_S:.0f} s, so "
+                    "its outcome is unknown. SD storage may still be on.",
+                    lines,
+                )
+            if now >= deadline:
+                raise SdCardOperationException(
+                    "The device was still formatting the SD card after "
+                    f"{_SD_FORMAT_TIMEOUT_S:.0f} s. SD storage stays on.",
+                    lines,
+                )
+            time.sleep(_SD_FORMAT_POLL_INTERVAL_S)
+
+    def _disable_sd_after_format(self, deadline: float) -> None:
+        """Turn SD storage off and check that the device did it, trying again
+        until ``deadline`` while the device refuses because it is busy."""
+        from .exceptions import SdCardOperationException
+
+        while True:
+            self.send(ScpiMessage("*CLS"))
+            self.send(scpi_commands.disable_storage_sd())
+            errors, confirmed = self._pop_error_queue(
+                int(_SD_FORMAT_REPLY_TIMEOUT_S * 1000)
+            )
+            if confirmed and not errors:
+                return
+            if time.monotonic() + _SD_FORMAT_POLL_INTERVAL_S >= deadline:
+                break
+            time.sleep(_SD_FORMAT_POLL_INTERVAL_S)
+        raise SdCardOperationException(
+            "The SD card format was accepted, but the device did not confirm "
+            f"within {_SD_FORMAT_TIMEOUT_S:.0f} s that SD storage is off "
+            "again. Until it is, streaming over WiFi may be refused.",
+            errors,
+            errors[-1] if errors else None,
+        )
 
     def _empty_error_queue_for_listing(self) -> None:
         """Drain the error queue before a listing, so the listing's
