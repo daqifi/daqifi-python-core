@@ -44,13 +44,13 @@ class _Firmware:
 
     def __init__(self, stream, polls=2, result=2, lag=0, format_error=None,
                  silent=False, chatter=False, stale=0, old=False,
-                 mute=False, card=True):
+                 mute=False, card=True, no_state=False):
         self.stream = stream
         self.polls, self.result, self.lag = polls, result, lag
         self.format_error = format_error
         self.silent, self.chatter = silent, chatter
         self.status, self.old, self.mute = stale, old, mute
-        self.card = card
+        self.card, self.no_state = card, no_state
         self.formatting = False
         self.sd_on = False
         self.errors = []
@@ -82,6 +82,9 @@ class _Firmware:
                 self.errors.append(REFUSED)
             else:
                 self.sd_on = False
+        elif command == b"SYSTem:STORage:SD:ENAble?" and not self.old:
+            if not self.no_state:
+                self.stream.feed(b"%d\r\n" % self.sd_on)
         elif command == b"SYSTem:STORage:SD:FORmat":
             if not self.card:
                 self.stream.feed(NO_CARD + b'**ERROR: -200, "Execution error"\r\n')
@@ -162,6 +165,42 @@ def test_a_disable_that_keeps_being_refused_raises(board, monkeypatch):
     with pytest.raises(SdCardOperationException, match="that SD storage is off"):
         device.format_sd_card()
     assert fw.sd_on is True
+
+
+def test_a_late_no_error_does_not_prove_that_sd_is_off(board, monkeypatch):
+    """Every disable is refused, and the error queue's end arrives late."""
+    monkeypatch.setattr(devices, "_SD_FORMAT_TIMEOUT_S", 3.0)
+    device, fw = board(lag=10**9)
+    feed = fw.stream.feed
+    armed = []
+
+    def late_end(data):
+        if armed and data.startswith(b"0,"):
+            threading.Timer(0.8, feed, [data]).start()
+        else:
+            armed.extend([1] * data.startswith(b"2,"))
+            feed(data)
+
+    fw.stream.feed = late_end
+    with pytest.raises(SdCardOperationException, match="that SD storage is off"):
+        device.format_sd_card()
+    assert fw.sd_on is True
+
+
+def test_an_unanswered_sd_state_ends_the_wait(board, monkeypatch):
+    monkeypatch.setattr(devices, "_SD_FORMAT_SILENCE_S", 0.5)
+    monkeypatch.setattr(devices, "_SD_FORMAT_REPLY_TIMEOUT_S", 0.3)
+    device, fw = board(no_state=True)
+    start = time.monotonic()
+    with pytest.raises(SdCardOperationException, match="that SD storage is off"):
+        device.format_sd_card()
+    assert time.monotonic() - start < 5.0
+
+
+def test_a_refused_disable_on_older_firmware_raises(board):
+    device, fw = board(old=True, lag=10**9)
+    with pytest.raises(SdCardOperationException, match="that SD storage is off"):
+        device.format_sd_card()
 
 
 def test_a_failed_format_raises(board):

@@ -94,6 +94,11 @@ def disable_storage_sd() -> ScpiMessage:
     return ScpiMessage("SYSTem:STORage:SD:ENAble 0")
 
 
+def get_storage_sd_enabled() -> ScpiMessage:
+    """Query whether SD storage is on: ``1`` or ``0`` (firmware v3.5.0)."""
+    return ScpiMessage("SYSTem:STORage:SD:ENAble?")
+
+
 def get_sd_file_list() -> ScpiMessage:
     return ScpiMessage("SYSTem:STORage:SD:LIST?")
 

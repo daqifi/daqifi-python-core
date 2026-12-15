@@ -76,6 +76,8 @@ class _ScriptedSerialStream:
             b"SYSTem:ERRor?": b'0,"No error"\r\n',
             # format_sd_card polls this until the format is over (#237).
             b"SD:FORmat?": b"2,100\r\n",
+            # And then asks whether SD storage is off.
+            b"SD:ENAble?": b"0\r\n",
         }
         self.response_map.update(response_map or {})
         # Cap bytes returned per ``read()`` call so tests can force

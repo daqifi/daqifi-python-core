@@ -32,8 +32,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
   WiFi while SD storage is on. The wait grows with the card (about 13 s for
   32 GB, 94 s for 256 GB) and ends after 10 minutes at most, or after 60 s
   without an answer. A refused, failed, unfinished or
-  unanswered format, or one whose result was lost, now raises `SdCardOperationException`, and a missing card
-  `SdCardNotPresentException`. It still stops a running stream and doesn't
+  unanswered format, or one whose result was lost, now raises
+  `SdCardOperationException`, and a missing card `SdCardNotPresentException`.
+  It still stops a running stream and doesn't
   resume it. The call takes the device's exchange lock for the whole wait, so
   other queries on the same device wait too. Not changed:
   `NyquistDevice.sd_format()`, where the caller turns SD on and off.

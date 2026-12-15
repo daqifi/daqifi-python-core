@@ -288,7 +288,7 @@ _SD_STOP_ERROR_REPLY_TIMEOUT_MS = 10_000
 # time grows with the card: about 13 s for 32 GB and 94 s for 256 GB (firmware
 # wiki, SD:FORmat), so this covers about 1.5 TB.
 _SD_FORMAT_TIMEOUT_S = 600.0
-# How long the device may leave SD:FORmat? unanswered meanwhile.
+# How long the device may leave SD:FORmat? or SD:ENAble? unanswered meanwhile.
 _SD_FORMAT_SILENCE_S = 60.0
 # The pause between two questions meanwhile, and the wait for each reply. The
 # device reports a result once, so a reply that comes after this wait is lost.
@@ -301,6 +301,8 @@ _SD_FORMAT_ACCEPT_TIMEOUT_MS = 35_000
 _SD_FORMAT_STATUS_REPLY = re.compile(
     r"^\s*(?:DAQIFI>\s*)?(-1|[012])\s*,\s*\d+\s*$", re.IGNORECASE
 )
+# A reply to SD:ENAble?: 1 is on.
+_SD_ENABLED_REPLY = re.compile(r"^\s*(?:DAQIFI>\s*)?([01])\s*$", re.IGNORECASE)
 
 # Firmware that ends every SD listing with __END_OF_LIST__ (#794).
 _SD_LIST_MARKER_SINCE = FirmwareVersion(3, 8, 0)
@@ -3513,7 +3515,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
             deadline = time.monotonic() + _SD_FORMAT_TIMEOUT_S
             if has_status:
                 self._wait_for_sd_format(deadline)
-            self._disable_sd_after_format(deadline)
+            self._disable_sd_after_format(deadline, has_status)
         finally:
             # Restore LAN — same finally pattern as get/delete/download.
             if self.is_connected:
@@ -3901,28 +3903,52 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 )
             time.sleep(_SD_FORMAT_POLL_INTERVAL_S)
 
-    def _disable_sd_after_format(self, deadline: float) -> None:
+    def _disable_sd_after_format(self, deadline: float, has_status: bool) -> None:
         """Turn SD storage off and check that the device did it, trying again
-        until ``deadline`` while the device refuses because it is busy."""
+        until ``deadline`` while the device refuses because it is busy.
+
+        ``SD:ENAble?`` decides, not the error queue: across several tries a
+        late "No error" could belong to an earlier one. Firmware without the
+        query (before v3.5.0, like ``SD:FORmat?``) has finished the format by
+        now, so there one try and its error-queue answer are enough.
+        """
         from .exceptions import SdCardOperationException
 
+        answer: List[str] = []
+        last_answer = time.monotonic()
         while True:
             self.send(ScpiMessage("*CLS"))
             self.send(scpi_commands.disable_storage_sd())
-            errors, confirmed = self._pop_error_queue(
-                int(_SD_FORMAT_REPLY_TIMEOUT_S * 1000)
+            if not has_status:
+                answer, confirmed = self._pop_error_queue(
+                    int(_SD_FORMAT_REPLY_TIMEOUT_S * 1000)
+                )
+                if confirmed and not answer:
+                    return
+                break
+            answer = self.execute_text_command(
+                lambda: self.send(scpi_commands.get_storage_sd_enabled()),
+                response_timeout_ms=int(_SD_FORMAT_REPLY_TIMEOUT_S * 1000),
+                until=lambda lines: any(
+                    _SD_ENABLED_REPLY.match(line) for line in lines
+                ),
             )
-            if confirmed and not errors:
+            states = [m.group(1) for m in map(_SD_ENABLED_REPLY.match, answer) if m]
+            if states and states[-1] == "0":
                 return
-            if time.monotonic() + _SD_FORMAT_POLL_INTERVAL_S >= deadline:
+            now = time.monotonic()
+            if states:
+                last_answer = now
+            elif now - last_answer >= _SD_FORMAT_SILENCE_S:
+                break
+            if now + _SD_FORMAT_POLL_INTERVAL_S >= deadline:
                 break
             time.sleep(_SD_FORMAT_POLL_INTERVAL_S)
         raise SdCardOperationException(
             "The SD card format was accepted, but the device did not confirm "
-            f"within {_SD_FORMAT_TIMEOUT_S:.0f} s that SD storage is off "
-            "again. Until it is, streaming over WiFi may be refused.",
-            errors,
-            errors[-1] if errors else None,
+            "that SD storage is off again. Until it is, streaming over WiFi "
+            "may be refused.",
+            answer,
         )
 
     def _empty_error_queue_for_listing(self) -> None:
