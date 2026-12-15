@@ -10,6 +10,7 @@ also refuses a stream over WiFi.
 
 import importlib.util
 import os
+import threading
 import time
 
 import pytest
@@ -26,6 +27,9 @@ _fakes = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_fakes)
 
 REFUSED = b'-200,"Execution error"\r\n'
+# What the firmware writes before its -200 without a card
+# (SCPI_CheckSDCardPresent, SCPIStorageSD.c).
+NO_CARD = b"Error !! No SD Card Detected\r\n"
 
 
 class _Firmware:
@@ -40,12 +44,13 @@ class _Firmware:
 
     def __init__(self, stream, polls=2, result=2, lag=0, format_error=None,
                  silent=False, chatter=False, stale=0, old=False,
-                 mute=False):
+                 mute=False, card=True):
         self.stream = stream
         self.polls, self.result, self.lag = polls, result, lag
         self.format_error = format_error
         self.silent, self.chatter = silent, chatter
         self.status, self.old, self.mute = stale, old, mute
+        self.card = card
         self.formatting = False
         self.sd_on = False
         self.errors = []
@@ -78,7 +83,10 @@ class _Firmware:
             else:
                 self.sd_on = False
         elif command == b"SYSTem:STORage:SD:FORmat":
-            if self.format_error:
+            if not self.card:
+                self.stream.feed(NO_CARD + b'**ERROR: -200, "Execution error"\r\n')
+                self.errors.append(REFUSED)
+            elif self.format_error:
                 self.errors.append(self.format_error)
             elif not self.old:
                 self.formatting = True
@@ -164,10 +172,44 @@ def test_a_failed_format_raises(board):
     assert fw.log[-1] == "SYSTem:COMMunicate:LAN:ENAbled 1"
 
 
-def test_a_result_somebody_else_read_still_ends_the_wait(board):
+def test_a_lost_result_is_not_a_success(board):
     device, fw = board(result=0)
-    device.format_sd_card()
+    with pytest.raises(SdCardOperationException, match="result was lost"):
+        device.format_sd_card()
     assert fw.sd_on is False
+
+
+def test_a_failure_whose_reply_comes_too_late_is_not_a_success(board, monkeypatch):
+    """The device reports a result once. This one arrives after the wait for
+    it, during the pause before the next question."""
+    monkeypatch.setattr(devices, "_SD_FORMAT_REPLY_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(devices, "_SD_FORMAT_POLL_INTERVAL_S", 0.6)
+    device, fw = board(polls=0, result=-1)
+    feed, late = fw.stream.feed, []
+
+    def slow_result(data):
+        if data.startswith(b"-1,"):
+            late.append(threading.Timer(0.5, feed, [data]))
+            late[0].start()
+        else:
+            feed(data)
+
+    fw.stream.feed = slow_result
+    with pytest.raises(SdCardOperationException, match="result was lost"):
+        device.format_sd_card()
+    assert late
+
+
+def test_a_slow_reply_is_still_read(board):
+    """2.3 s is later than a healthy device answers, and not lost."""
+    device, fw = board(polls=0, result=-1)
+    feed = fw.stream.feed
+    fw.stream.feed = lambda data: (
+        threading.Timer(2.3, feed, [data]).start()
+        if data.startswith(b"-1,") else feed(data)
+    )
+    with pytest.raises(SdCardOperationException, match="format failed"):
+        device.format_sd_card()
 
 
 def test_a_refused_format_raises_without_polling(board):
@@ -179,7 +221,7 @@ def test_a_refused_format_raises_without_polling(board):
 
 
 def test_no_card_is_named(board):
-    device, fw = board(format_error=b'-241,"Hardware missing"\r\n')
+    device, fw = board(card=False)
     with pytest.raises(SdCardNotPresentException):
         device.format_sd_card()
     assert fw.log.count("SYSTem:STORage:SD:FORmat?") == 1    # the one before
