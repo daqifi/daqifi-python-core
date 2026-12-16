@@ -153,13 +153,8 @@ def test_a_listed_zero_is_an_empty_file_not_an_unknown_size() -> None:
     basename revision let it borrow another entry's size. A listed 0 is a
     real empty file; the OLD format's "no size given" is stored as None, so
     the two are distinguishable and neither is guessed.
-
-    The device has to have reported v3.8.0 or later: older firmware looks for
-    another file under a listed path (#287).
     """
     device = _device()
-    device._metadata.firmware_version = "3.8.0"
-    device._metadata_version_is_current = True
     device._comm._serial = _Serial(
         b"DAQiFi/empty.bin 0\r\nOTHER/empty.bin 3\r\n__END_OF_LIST__ OK\r\n",
         END_OF_FILE_MARKER,

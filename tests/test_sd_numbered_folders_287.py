@@ -18,8 +18,6 @@ from types import SimpleNamespace
 import pytest
 
 from daqifi._internal.comm import ScpiMessage
-from daqifi._internal.proto.DaqifiOutMessage_pb2 import DaqifiOutMessage
-from daqifi.device import NyquistDevice
 from daqifi.devices import _may_change_sd_files
 from daqifi.exceptions import (
     DeviceNotConnectedError,
@@ -267,6 +265,28 @@ def test_a_nested_sd_directory() -> None:
         assert _download(device, name)[0] == files[name]
     device.delete_sd_card_file("a/b/x.csv")
     assert list(card.files) == ["a/b/b/x.csv", "a/b/P001/y.csv"]
+
+
+@pytest.mark.parametrize("version, known", [("3.7.0", True), ("3.9.1", False)])
+def test_a_listing_does_not_stop_a_bare_name_in_a_nested_sd_directory(version, known) -> None:
+    """Without a subfolder to look in, the name means one file, listed or not."""
+    files = {"a/b/x.csv": b"direct", "a/b/c/x.csv": b"other file"}
+    device, card = _device(files, version=version, known=known, directory="a/b",
+                           listed=False)
+    assert _download(device, "x.csv")[0] == b"direct"
+    device.get_sd_card_files()
+    assert _download(device, "x.csv")[0] == b"direct"
+    device.delete_sd_card_file("x.csv")
+    assert card.asked == ["x.csv"] * 3 and list(card.files) == ["a/b/c/x.csv"]
+
+
+@pytest.mark.parametrize("version, known", [("3.7.0", True), ("3.9.1", False)])
+def test_a_cut_download_in_a_nested_sd_directory_is_noticed(version, known) -> None:
+    device, card = _device({"a/b/x.csv": b"x" * 100}, version=version, known=known,
+                           directory="a/b")
+    card.files["a/b/x.csv"] = b"x" * 50
+    with pytest.raises(Exception, match="100"):
+        _download(device, "x.csv")
 
 
 def test_the_card_root_as_the_sd_directory() -> None:
@@ -668,96 +688,3 @@ def test_delete_reaches_a_numbered_folder(version) -> None:
     device.delete_sd_card_file("DAQiFi/P001/log.csv")
     assert sorted(card.files) == ["DAQiFi/P002/new.csv", "DAQiFi/old.csv"]
     assert [f.path for f in device.sd_card_files] == list(card.files)
-
-
-# ---- NyquistDevice -------------------------------------------------------------
-
-
-def _report_version_to_nyquist(device, version):
-    body = DaqifiOutMessage(device_pn="Nq1", device_fw_rev=version).SerializeToString()
-    device._connected = True
-    device._comm.query_binary = lambda *a, **kw: bytes([len(body)]) + body
-    device.refresh_metadata()
-
-
-def _nyquist(files=CARD, version="3.9.1", known=True):
-    device = NyquistDevice("COM41")
-    card = _Card(files, version)
-    card.is_open, card.out_waiting = True, 0
-    card.reset_input_buffer = card.reset_output_buffer = lambda: None
-    device._comm._serial = card
-    device._device_info["firmware_version"] = "01-02"  # what *IDN? says
-    if known:
-        _report_version_to_nyquist(device, version)
-    return device, card
-
-
-def test_nyquist_device_gets_a_listed_file_from_a_numbered_folder() -> None:
-    device, _ = _nyquist()
-    assert device.sd_get_file("DAQiFi/P001/log.csv", timeout=1.0) == "in P001"
-
-
-@pytest.mark.parametrize("get", ["sd_get_file", "sd_get_file_binary"])
-def test_nyquist_device_tells_missing_from_empty(get) -> None:
-    device, card = _nyquist({"DAQiFi/e.csv": b""})
-    card.errors = [NOT_FOUND]  # an older one
-    assert len(getattr(device, get)("e.csv", timeout=1.0)) == 0
-    with pytest.raises(SdCardFileNotFoundException):
-        getattr(device, get)("gone.csv", timeout=1.0)
-
-
-def test_nyquist_device_on_older_firmware() -> None:
-    device, _ = _nyquist({"DAQiFi/e.csv": b""}, version="3.8.0")
-    with pytest.raises(SdCardOperationException, match="look the same"):
-        device.sd_get_file("DAQiFi/e.csv", timeout=1.0)
-    device.sd_list_files()
-    assert device.sd_get_file("DAQiFi/e.csv", timeout=1.0) == ""
-
-
-@pytest.mark.parametrize("version, known", [("3.7.0", True), ("3.8.0", False)])
-def test_nyquist_device_gets_a_listed_empty_file_by_name(version, known) -> None:
-    files = {"DAQiFi/e.csv": b"", "DAQiFi/DAQiFi/f.csv": b"", "DAQiFi/f.csv": b"f"}
-    device, card = _nyquist(files, version=version, known=known)
-    assert device.sd_list_files() == list(files)
-    assert device.sd_get_file("e.csv", timeout=1.0) == ""
-    assert device.sd_get_file_binary("E.CSV", timeout=1.0) == b""
-    del card.files["DAQiFi/f.csv"]
-    with pytest.raises(SdCardOperationException, match="gives it 1 bytes"):
-        device.sd_get_file("f.csv", timeout=1.0)
-    with pytest.raises(SdCardOperationException, match="look the same"):
-        device.sd_get_file("DAQiFi/e.csv", timeout=1.0)  # DAQiFi/DAQiFi/e.csv on v3.7.0
-
-
-@pytest.mark.parametrize("name", ["e.csv", "OTHER/e.csv"])
-def test_nyquist_device_and_a_listing_of_another_directory(name) -> None:
-    device, card = _nyquist({"DAQiFi/a.csv": b"a"}, version="3.8.0")
-    device._comm.send_command = lambda cmd: "OTHER/e.csv 0\r\n__END_OF_LIST__ OK"
-    assert device.sd_list_files("OTHER") == ["OTHER/e.csv"]
-    with pytest.raises(SdCardOperationException, match="look the same"):
-        device.sd_get_file(name, timeout=1.0)
-
-
-def test_nyquist_device_does_not_use_a_version_from_before_a_reconnect() -> None:
-    device, card = _nyquist()
-    card.runs("3.8.0")  # another device
-    device._comm.open = lambda: False
-    with pytest.raises(Exception):
-        device._open_and_initialize()
-    assert device.metadata.firmware_version == "3.9.1"
-    with pytest.raises(SdCardOperationException, match="look the same"):
-        device.sd_get_file("gone.csv", timeout=1.0)
-
-
-def test_nyquist_device_and_an_unanswered_error_query() -> None:
-    device, card = _nyquist({"DAQiFi/e.csv": b""})
-    device.sd_list_files()
-    device._comm.drain_errors = lambda: ['99999,"DRAIN_INCONCLUSIVE"']
-    with pytest.raises(SdCardOperationException, match="reason is unknown"):
-        device.sd_get_file_binary("e.csv", timeout=1.0)
-
-
-def test_nyquist_device_leaves_older_errors_alone_when_data_came() -> None:
-    device, card = _nyquist()
-    card.errors = [NOT_FOUND]
-    assert device.sd_get_file("old.csv", timeout=1.0) == "old"
-    assert card.errors == [NOT_FOUND]

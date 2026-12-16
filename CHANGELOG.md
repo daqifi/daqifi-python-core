@@ -8,9 +8,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - Files in the numbered folders of a full SD directory can be downloaded and
-  deleted (#287). Once the directory has 64 entries, firmware v3.8.0 and newer
-  records into `P001`, `P002`, ... in it; the listing dropped the folder, and
-  the file could not be reached by any name. `SdCardFileInfo.path` now has the
+  deleted on `DaqifiStreamingDevice` (#287). Once the directory has 64 entries,
+  firmware v3.8.0 and newer records into `P001`, `P002`, ... in it; the listing
+  dropped the folder, and the file could not be reached by any name. `SdCardFileInfo.path` now has the
   path as the device lists it, and `download_sd_card_file`,
   `download_sd_card_file_to_temp` and `delete_sd_card_file` accept it, exactly
   as listed and only with a current listing; anything else with a folder raises
@@ -29,9 +29,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Behaviour changes
 - Downloading a file that isn't on the card raises instead of returning a
-  result of 0 bytes (#287), on `DaqifiStreamingDevice` and on `NyquistDevice`
-  (`sd_get_file`, `sd_get_file_binary`). After a download that brought nothing,
-  the device's error queue is read: `-256` raises
+  result of 0 bytes (#287), on `DaqifiStreamingDevice`. After a download that
+  brought nothing, the device's error queue is read: `-256` raises
   `SdCardFileNotFoundException`, another error `SdCardOperationException`, and
   no error means that the file is empty. No answer raises too. An older error in
   the queue is not blamed on the file: the last error counts, and if the file

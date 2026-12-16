@@ -170,8 +170,6 @@ class NyquistDevice:
         # wrong answer from that getter and nothing else. It used to be an
         # enforced transfer boundary, which is what made staleness fatal.
         self._file_sizes: Dict[str, Optional[int]] = {}
-        # Whether that listing was of the SD directory, not of a given one.
-        self._file_sizes_of_sd_directory = False
         # ⛔ r10 :808 -- INVALIDATION GENERATION. Bumped by
         # _forget_sd_file_sizes; a listing captures it before its query and
         # publishes only if it has not moved. Without it the atomic publish
@@ -203,8 +201,6 @@ class NyquistDevice:
         # fetch on demand via :meth:`refresh_metadata` (e.g. after a
         # USB drop / reconnect).
         self._metadata: DeviceMetadata = DeviceMetadata()
-        # Whether its firmware version came from this connection.
-        self._metadata_version_is_current = False
         # Captured exception (if any) from the most recent best-
         # effort metadata refresh inside `_connect()`. Lets callers
         # observe an otherwise-silent SYSInfoPB? failure without
@@ -303,7 +299,6 @@ class NyquistDevice:
 
     def _open_and_initialize(self):
         """open(), then identify and set up the session (see _connect)."""
-        self._metadata_version_is_current = False
         # Open serial connection
         if not self._comm.open():
             cause = getattr(self._comm, "last_open_error", None)
@@ -577,8 +572,6 @@ class NyquistDevice:
                 f"(received {len(raw)} bytes; metadata cache unchanged)"
             )
         self._metadata.update_from_protobuf(metadata_msg)
-        if str(getattr(metadata_msg, "device_fw_rev", "") or "").strip():
-            self._metadata_version_is_current = True
         return self._metadata
 
     @property
@@ -941,7 +934,6 @@ class NyquistDevice:
         with self._file_sizes_lock:
             if self._file_sizes_generation == generation_at_entry:
                 self._file_sizes = sizes
-                self._file_sizes_of_sd_directory = not directory
         return files
 
     def sd_get_file_size(self, filename: str) -> int:
@@ -1036,10 +1028,7 @@ class NyquistDevice:
         Retrieve file contents from SD card.
 
         Args:
-            filename: The file as :meth:`sd_list_files` lists it, or its name
-                if it is directly in the SD directory. Once that directory has
-                64 entries, new recordings go to folders ``P001``, ``P002``,
-                ... in it, where a bare name does not find them.
+            filename: Name of file to retrieve
             timeout: Maximum time to wait for file transfer (default: 30s).
                 Must be FINITE: a non-finite value raises ValueError, because
                 the read has no other bound (ruling HW A). One rare shape
@@ -1058,10 +1047,6 @@ class NyquistDevice:
         Raises:
             TimeoutError: no ``__END_OF_FILE__`` arrived within ``timeout``.
             RuntimeError: the serial port is not open.
-            SdCardFileNotFoundException: the device has no such file.
-            SdCardOperationException: nothing came, and it can't be told
-                whether the file is missing or empty (firmware before v3.9.0,
-                and the last listing doesn't say).
 
         ⚠ Does NOT raise ``SdCardTransferErrorException``. A file may
         legitimately contain ``__TRANSFER_ERROR__``, so this path stopped
@@ -1076,6 +1061,15 @@ class NyquistDevice:
         timeout = _require_finite_sd_timeout(timeout, "sd_get_file")
         if not self._comm.is_open():
             raise RuntimeError("Serial port not open")
+
+        # Send GET command
+        cmd = scpi_commands.get_sd_file(filename).data
+        cmd_bytes = (cmd + "\r").encode('ascii')
+        self._comm._serial.write(cmd_bytes)
+        # #263: bounded, no flush(); a stall raises SerialTimeoutException.
+        drain_output_bounded(
+            self._comm._serial,
+            getattr(self._comm, "send_drain_timeout", SEND_DRAIN_TIMEOUT_S))
 
         # ⛔ SAME RECEIVE AS THE BINARY SIBLING, and the sweeps that used to
         # be here are gone with it. This path removed the command text, the
@@ -1096,8 +1090,8 @@ class NyquistDevice:
         # SILENCE; delegating made it absolute, and a slow but progressing
         # text download then died at the 30 s default. The binary sibling
         # was absolute in the base and stays absolute.
-        return self._download_sd_file(
-            filename, timeout, idle_reset=True,
+        return self._receive_sd_file(
+            filename, cmd, timeout, idle_reset=True,
         ).decode("ascii", errors="ignore")
 
     def sd_get_file_binary(self, filename: str, timeout: float = 30.0) -> bytes:
@@ -1108,10 +1102,7 @@ class NyquistDevice:
         decoding) for binary integrity verification.
 
         Args:
-            filename: The file as :meth:`sd_list_files` lists it, or its name
-                if it is directly in the SD directory. Once that directory has
-                64 entries, new recordings go to folders ``P001``, ``P002``,
-                ... in it, where a bare name does not find them.
+            filename: Name of file to retrieve
             timeout: Maximum time to wait for file transfer (default: 30s).
                 Must be FINITE -- see the sibling ``sd_get_file`` and ruling
                 HW A. The same rare echo-prefix shape waits out the timeout
@@ -1124,8 +1115,6 @@ class NyquistDevice:
         Raises:
             TimeoutError: If __END_OF_FILE__ marker not received within timeout
             RuntimeError: If serial port not open
-            SdCardFileNotFoundException, SdCardOperationException: as
-                :meth:`sd_get_file`
 
         ⚠ Does NOT raise ``SdCardTransferErrorException`` -- see
         :meth:`sd_get_file`.
@@ -1141,81 +1130,6 @@ class NyquistDevice:
         if not self._comm.is_open():
             raise RuntimeError("Serial port not open")
 
-        return self._download_sd_file(filename, timeout, idle_reset=False)
-
-    def _reported_firmware_version(self) -> str:
-        """The version the device gave on this connection, or ``""``. Not
-        :attr:`firmware_version`: ``*IDN?`` has the board revision there."""
-        if not self._metadata_version_is_current:
-            return ""
-        return self._metadata.firmware_version
-
-    def _listed_size_after_empty_download(self, filename: str) -> Optional[int]:
-        """The size the last listing gives the file the device looked for, or
-        ``None`` if that can't be told.
-
-        A path counts only if the firmware takes it as listed. A bare name is
-        looked for directly in the SD directory, which is the first folder of
-        every path in a listing of it.
-        """
-        from .sdcard import sd_takes_listed_path
-
-        with self._file_sizes_lock:
-            if not self._file_sizes_of_sd_directory:
-                return None
-            sizes = self._file_sizes
-        if "/" in filename:
-            if not sd_takes_listed_path(self._reported_firmware_version()):
-                return None
-            return sizes.get(filename)
-        for path, size in sizes.items():
-            folder, _, name = path.rpartition("/")
-            if folder and "/" not in folder and name.casefold() == filename.casefold():
-                return size
-        return None
-
-    def _download_sd_file(
-        self, filename: str, timeout: float, idle_reset: bool,
-    ) -> bytes:
-        """Ask for the file and return its bytes. An empty reply is returned
-        only for an empty file (see :func:`check_empty_sd_download`)."""
-        from .sdcard import check_empty_sd_download
-
-        content = self._request_sd_file(filename, timeout, idle_reset)
-        if content:
-            return content
-        errors = self._sd_download_errors(filename)
-        if errors:
-            # They may be older than this download. The queue is empty now, so
-            # a second answer is this file's own.
-            content = self._request_sd_file(filename, timeout, idle_reset)
-            if content:
-                return content
-            errors = self._sd_download_errors(filename)
-        check_empty_sd_download(
-            filename, self._listed_size_after_empty_download(filename), errors
-        )
-        return content
-
-    def _sd_download_errors(self, filename: str) -> Optional[List[str]]:
-        """What the error queue says after a download of 0 bytes, or ``None``
-        on firmware that reports nothing there."""
-        from .sdcard import (
-            raise_unexplained_empty_sd_download,
-            sd_get_reports_open_failure,
-        )
-
-        if not sd_get_reports_open_failure(self._reported_firmware_version()):
-            return None
-        errors = self._comm.drain_errors()
-        if errors and errors[-1].startswith("99999,"):
-            # drain_errors' mark for a queue that never read empty.
-            raise_unexplained_empty_sd_download(filename, errors[:-1])
-        return errors
-
-    def _request_sd_file(
-        self, filename: str, timeout: float, idle_reset: bool,
-    ) -> bytes:
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
         cmd_bytes = (cmd + "\r").encode('ascii')
@@ -1225,7 +1139,7 @@ class NyquistDevice:
             self._comm._serial,
             getattr(self._comm, "send_drain_timeout", SEND_DRAIN_TIMEOUT_S))
 
-        return self._receive_sd_file(filename, cmd, timeout, idle_reset)
+        return self._receive_sd_file(filename, cmd, timeout, idle_reset=False)
 
     def _read_sd_response(
         self, timeout: float, idle_reset: bool, echo: bytes = b"",
@@ -1441,7 +1355,7 @@ class NyquistDevice:
         Delete a file from SD card.
 
         Args:
-            filename: The file, as for :meth:`sd_get_file`
+            filename: Name of file to delete
 
         Example:
             device.sd_delete_file("old_data.csv")

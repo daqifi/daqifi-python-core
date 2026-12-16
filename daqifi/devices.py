@@ -3718,9 +3718,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
         ``file_name`` is the file's :attr:`~daqifi.sdcard.SdCardFileInfo.path`,
         exactly as in the current listing, or its bare name. A bare name means
-        the file directly in the SD directory, or else the only listed file of
-        that name, e.g. in a numbered folder (``P001``, ...). If several
-        subfolders have it, ``ValueError`` names the paths and nothing is sent.
+        the file directly in the SD directory. On firmware v3.8.0 or later it
+        can also mean the only listed file of that name in a subfolder, e.g. a
+        numbered folder (``P001``, ...); if several subfolders have it,
+        ``ValueError`` names the paths and nothing is sent.
 
         A name with a folder needs a current listing: one taken on this
         connection, with nothing since that may have changed the card
@@ -4041,17 +4042,19 @@ class DaqifiStreamingDevice(DaqifiDevice):
         in_directory, elsewhere = find_listed_name(file_name, listing or ())
         if in_directory is not None:
             return file_name, in_directory.size
-        if len(elsewhere) > 1:
-            raise ValueError(
-                f"More than one file on the SD card matches {file_name!r}. Pass "
-                "the path of the one you mean: " + ", ".join(f.path for f in elsewhere)
-            )
         if elsewhere and self._takes_listed_sd_path():
+            if len(elsewhere) > 1:
+                raise ValueError(
+                    f"More than one file on the SD card matches {file_name!r}. "
+                    "Pass the path of the one you mean: "
+                    + ", ".join(f.path for f in elsewhere)
+                )
             return elsewhere[0].path, elsewhere[0].size
-        # The device looks for it directly in the SD directory. That is not seen
-        # to be where the listed file is, so its 0 bytes don't show that the
-        # device found an empty file.
-        return file_name, (elsewhere[0].size or None) if elsewhere else None
+        # The device looks for it directly in the SD directory. With a nested one
+        # a listed file may be there, but that isn't seen: several give no size,
+        # and the 0 bytes of one don't show that the device found an empty file.
+        size = elsewhere[0].size if len(elsewhere) == 1 else None
+        return file_name, size or None
 
     def _check_sd_file_to_delete(self, file_name: str, state: Tuple[int, int]) -> None:
         """Raise unless ``file_name``, sent as it is, can only reach the file

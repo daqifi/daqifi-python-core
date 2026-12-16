@@ -353,9 +353,10 @@ a file, pass `f.path` to `download_sd_card_file()` or `delete_sd_card_file()`:
   connection; `initialize()` asks for it.
 
 A bare `f.file_name` means the file directly in the SD directory, on every
-firmware. `download_sd_card_file()` also finds it in a subfolder if the current
-listing has only one file of that name. `delete_sd_card_file()` never does that:
-it raises `ValueError` with the path to pass.
+firmware. From v3.8.0 on, `download_sd_card_file()` also finds it in a subfolder
+if the current listing has only one file of that name; if several subfolders have
+it, it raises `ValueError` with the paths. `delete_sd_card_file()` never looks in
+subfolders: it raises `ValueError` with the path to pass.
 
 Downloading a file that isn't on the card raises `SdCardFileNotFoundException`.
 Firmware before v3.9.0 doesn't say whether a file is missing or empty, so there
