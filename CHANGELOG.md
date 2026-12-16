@@ -16,6 +16,13 @@ aims to follow [Semantic Versioning](https://semver.org/).
   name is looked up in the last listing. If several files have it and none is
   certainly in the SD directory itself, `ValueError` names the paths and nothing
   is sent.
+  Firmware before v3.8.0, or of unknown version, may read a name with a folder
+  as another file. There `FeatureNotSupportedError` is raised, and nothing is
+  sent, unless the last listing shows for certain which folder is the SD
+  directory.
+- A download or delete is not sent if the device was reconnected after the call
+  looked the file up: `DeviceNotConnectedError`. A listing from before a
+  reconnect is not used.
 - A file name with spaces is listed whole, and with its size.
 
 ### Behaviour changes

@@ -75,7 +75,7 @@ from .sdcard import (
     check_empty_sd_download,
     check_sd_card_listing,
     find_listed_file,
-    is_in_numbered_folder,
+    path_inside_sd_directory,
     parse_sd_card_file_list,
     raise_unexplained_empty_sd_download,
     sd_get_reports_open_failure,
@@ -170,6 +170,15 @@ def _validate_sd_card_file_path(file_name: str) -> None:
     _validate_sd_card_file_name(name)
     if folders:
         _validate_sd_card_file_name(folders.replace("/", ""))
+
+
+def _folder_not_supported(file_name: str, firmware_version: str) -> FeatureNotSupportedError:
+    return FeatureNotSupportedError(
+        f"Can't tell which file on the SD card {file_name!r} is: names with a "
+        "folder need firmware v3.8.0 or later, or a current listing that shows "
+        "which folder is the SD directory. This device reports "
+        f"{firmware_version or 'no firmware version'}."
+    )
 
 
 class _ConnectionReplacedError(DeviceNotConnectedError):
@@ -3634,6 +3643,11 @@ class DaqifiStreamingDevice(DaqifiDevice):
         it is, and so is any name once a reconnect, a recording or a format has
         outdated the listing.
 
+        Firmware before v3.8.0 reads a name with a folder differently. There,
+        or if the version is unknown, :class:`FeatureNotSupportedError` is
+        raised and nothing is sent for such a name, unless the current listing
+        shows for certain which folder is the SD directory.
+
         A file the device doesn't have raises
         :class:`~daqifi.exceptions.SdCardFileNotFoundException`. A download of
         0 bytes succeeds only for an empty file. Firmware before v3.9.0 can't
@@ -3883,18 +3897,23 @@ class DaqifiStreamingDevice(DaqifiDevice):
     def _resolve_sd_file(self, file_name: str) -> Tuple[str, Optional[int]]:
         """What to send for ``file_name``, and its size in the last listing, if
         that listing is still good and has the file."""
-        if self._sd_listing_generation != self._connect_generation:
-            return file_name, None
-        listed = find_listed_file(file_name, self._sd_card_files)
-        if listed is None:
-            return file_name, None
         version = FirmwareVersion.parse(self.metadata.firmware_version)
-        if version is not None and version >= _SD_LISTED_PATH_SINCE:
+        takes_listed_path = version is not None and version >= _SD_LISTED_PATH_SINCE
+        listed = None
+        if self._sd_listing_generation == self._connect_generation:
+            listed = find_listed_file(file_name, self._sd_card_files)
+        if listed is None:
+            if "/" in file_name and not takes_listed_path:
+                raise _folder_not_supported(file_name, self.metadata.firmware_version)
+            return file_name, None
+        if takes_listed_path:
             return listed.path, listed.size
-        if file_name == listed.path or is_in_numbered_folder(listed.path):
-            # Without the SD directory, which this firmware puts in front.
-            return listed.path.partition("/")[2].lstrip("/") or file_name, listed.size
-        return file_name, listed.size
+        operand = path_inside_sd_directory(listed.path, self._sd_card_files)
+        if operand is None:
+            if "/" in file_name:
+                raise _folder_not_supported(file_name, self.metadata.firmware_version)
+            return file_name, listed.size
+        return operand, listed.size
 
     def _sd_download_errors(self, file_name: str) -> Optional[List[str]]:
         """What the error queue says after a download of 0 bytes, or ``None``

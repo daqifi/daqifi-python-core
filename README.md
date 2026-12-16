@@ -344,6 +344,12 @@ finally:
 listing has only one file of that name, or one of them directly in the SD
 directory; otherwise the call raises `ValueError` with the paths to choose from.
 
+Firmware before v3.8.0 reads a name with a folder differently. There, or if the
+firmware version is unknown, such a name is used only if the last listing shows
+for certain which folder is the SD directory; otherwise the call raises
+`FeatureNotSupportedError` and sends nothing. The same goes for a name with a
+folder when there is no current listing.
+
 Downloading a file that isn't on the card raises `SdCardFileNotFoundException`.
 Firmware before v3.9.0 doesn't say whether a file is missing or empty, so there
 a download that brings nothing raises `SdCardOperationException` unless the last

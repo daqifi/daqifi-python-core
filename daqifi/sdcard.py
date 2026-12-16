@@ -859,12 +859,6 @@ def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
 _SD_NUMBERED_FOLDER_RE = re.compile(r"P\d{3,}", re.IGNORECASE)
 
 
-def is_in_numbered_folder(path: str) -> bool:
-    """Whether the file is in a folder the firmware made: ``.../P001/name``."""
-    folders = path.split("/")[:-1]
-    return bool(folders and _SD_NUMBERED_FOLDER_RE.fullmatch(folders[-1]))
-
-
 def find_listed_file(
     file_name: str, files: Sequence["SdCardFileInfo"]
 ) -> Optional["SdCardFileInfo"]:
@@ -899,6 +893,30 @@ def find_listed_file(
             )
         matches = in_directory
     return matches[0] if matches else None
+
+
+def path_inside_sd_directory(
+    path: str, files: Sequence["SdCardFileInfo"]
+) -> Optional[str]:
+    """``path``, from the listing ``files``, without the SD directory, or
+    ``None`` unless that is certain and means the same on every firmware.
+
+    Firmware before v3.8.0 puts the SD directory in front of every name; later
+    firmware first takes it off a name that starts with it. A listing doesn't
+    say which folders are the SD directory, but every path in it starts there:
+    if all of them share only their first folder, that is it.
+    """
+    if any(f.path.startswith("/") for f in files):
+        return None
+    folders = [
+        [part.casefold() for part in f.path.split("/")[:-1] if part] for f in files
+    ]
+    if len(os.path.commonprefix(folders)) != 1:
+        return None
+    directory, *inside = [part for part in path.split("/") if part]
+    if inside[0].casefold() == directory.casefold():
+        return None
+    return "/".join(inside)
 
 
 def sd_get_reports_open_failure(firmware_version: str) -> bool:

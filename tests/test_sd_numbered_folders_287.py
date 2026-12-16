@@ -10,6 +10,7 @@ The card here answers by those rules, so a wrong name fails as on a board.
 """
 import importlib.util
 import io
+import itertools
 import os
 import re
 
@@ -18,6 +19,7 @@ import pytest
 from daqifi.device import NyquistDevice
 from daqifi.exceptions import (
     DeviceNotConnectedError,
+    FeatureNotSupportedError,
     SdCardFileNotFoundException,
     SdCardOperationException,
 )
@@ -86,12 +88,12 @@ class _Card(_fakes._ScriptedSerialStream):
                 del self.files[path]
 
 
-def _device(files=CARD, version="3.9.1", listed=True, **kw):
+def _device(files=CARD, version="3.9.1", listed=True, known=True, **kw):
     transport = _fakes._ScriptedTransport()
     transport.stream = card = _Card(files, version, **kw)
     device = _fakes._UsbLikeStreamingDevice(name="sd-test", transport=transport)
     device.connect()
-    device._metadata.firmware_version = version
+    device._metadata.firmware_version = version if known else ""
     device._SD_INTERFACE_SETTLE_DELAY_S = 0
     device._SD_DOWNLOAD_IDLE_TIMEOUT_S = 0.5
     if listed:
@@ -207,6 +209,76 @@ def test_a_nested_sd_directory() -> None:
     device, _ = _device(files, directory="a/b")
     for name, body in (("x.csv", b"x"), ("y.csv", b"y"), ("a/b/P001/y.csv", b"y")):
         assert _download(device, name)[0] == body
+
+
+# Firmware before v3.8.0 puts the SD directory in front of every name, so a
+# wrong guess at that directory, or at the version, means another file.
+ROOT_AND_SUB = {"DAQiFi/log.csv": b"ROOT", "DAQiFi/DAQiFi/log.csv": b"SUB"}
+NESTED = {"a/b/x.csv": b"good", "a/b/b/x.csv": b"evil"}
+
+
+@pytest.mark.parametrize("call", ["download", "delete"])
+@pytest.mark.parametrize("files, kw, name", [
+    (NESTED, {"version": "3.7.0", "directory": "a/b"}, "a/b/x.csv"),
+    (NESTED, {"version": "3.7.0", "directory": "a/b"}, "b/x.csv"),
+    (ROOT_AND_SUB, {"known": False}, "DAQiFi/DAQiFi/log.csv"),
+    (ROOT_AND_SUB, {"version": "3.7.0"}, "DAQiFi/DAQiFi/log.csv"),
+    (ROOT_AND_SUB, {"version": "3.7.0", "listed": False}, "DAQiFi/log.csv"),
+    (ROOT_AND_SUB, {"version": "3.7.0"}, "DAQiFi/new.csv"),
+    ({"/a/x.csv": b"1", "/x.csv": b"2"}, {"version": "3.7.0", "directory": ""}, "/a/x.csv"[1:]),
+    ({"/a/x.csv": b"1", "/a/a/x.csv": b"2"}, {"version": "3.7.0", "directory": ""}, "a/a/x.csv"),
+])
+def test_an_uncertain_folder_is_refused(files, kw, name, call) -> None:
+    device, card = _device(files, **kw)
+    with pytest.raises(FeatureNotSupportedError, match="v3.8.0"):
+        if call == "download":
+            _download(device, name)
+        else:
+            device.delete_sd_card_file(name)
+    assert card.asked == [] and card.files == files
+
+
+@pytest.mark.parametrize("version", ["3.7.0", ""])
+def test_the_listed_file_is_meant_whatever_its_case(version) -> None:
+    files = {"DAQiFi/log.csv": b"ROOT", "DAQiFi/daqifi/log.csv": b"SUB"}
+    device, card = _device(files, version=version)
+    assert _download(device, "daqifi/LOG.CSV")[0] == b"ROOT"
+    device.delete_sd_card_file("daqifi/LOG.CSV")
+    assert list(card.files) == ["DAQiFi/daqifi/log.csv"]
+
+
+@pytest.mark.parametrize("known", [True, False])
+@pytest.mark.parametrize("version", ["3.7.0", "3.8.0"])
+def test_a_listed_path_never_means_another_file(version, known) -> None:
+    """Every card with up to 3 files called x.csv, in folders a and b up to 3
+    deep, below each SD directory that can be."""
+    device, _ = _device({}, version=version, known=known, listed=False)
+    device._sd_listing_generation = device._connect_generation
+    below = ["/".join(p) for n in range(4) for p in itertools.product("ab", repeat=n)]
+    sent = refused = 0
+    for directory in ("a", "a/b", "a/a", ""):
+        places = [f"{directory}/{b}/x.csv" if b else f"{directory}/x.csv" for b in below]
+        for count in (1, 2, 3):
+            for paths in itertools.combinations(places, count):
+                card = _Card(dict.fromkeys(paths, b""), version, directory)
+                device._sd_card_files = [SdCardFileInfo("x.csv", path=p) for p in paths]
+                for path in paths:
+                    try:
+                        operand, _ = device._resolve_sd_file(path)
+                    except FeatureNotSupportedError:
+                        refused += 1
+                        continue
+                    sent += 1
+                    assert card._find(operand) == path, (directory, paths)
+    assert sent and bool(refused) is not (known and version == "3.8.0")
+
+
+def test_a_bare_name_still_works_without_a_certain_directory() -> None:
+    files = {"a/b/x.csv": b"x", "a/b/y.csv": b"y"}
+    device, card = _device(files, version="3.7.0", directory="a/b")
+    assert _download(device, "x.csv")[0] == b"x"
+    device.delete_sd_card_file("x.csv")
+    assert list(card.files) == ["a/b/y.csv"]
 
 
 def test_a_listing_that_finishes_after_a_reconnect_is_not_used() -> None:
