@@ -288,6 +288,9 @@ _SD_STOP_ERROR_REPLY_TIMEOUT_MS = 10_000
 _SD_LIST_MARKER_SINCE = FirmwareVersion(3, 8, 0)
 # SD file operations over WiFi/TCP (firmware #598/#599).
 _SD_OVER_WIFI_SINCE = FirmwareVersion(3, 7, 0)
+# First firmware that takes a file's path as SD:LISt? prints it (firmware #747).
+# Before, the device puts the SD directory in front of every name.
+_SD_LISTED_PATH_SINCE = FirmwareVersion(3, 8, 0)
 
 
 # A SYSTem:ERRor? reply with its description quoted, as the firmware sends
@@ -483,6 +486,10 @@ class DaqifiDevice:
         # overtaken by a nested reconnect (say, from a Lost handler) steps
         # aside even when both ended up on the same transport session.
         self._connect_generation = 0
+        # The version the device on this connection reported. Not
+        # metadata.firmware_version, which is kept over a reconnect and which a
+        # late message from the connection before can still change.
+        self._reported_firmware_version = ""
         self._text_exchange_lock_owner: Optional[int] = None
         # The thread currently inside a CAPTURE, if any -- text or raw.
         # ⛔ PER THREAD, not a device-wide flag: _exclusive_sd_operation
@@ -712,6 +719,10 @@ class DaqifiDevice:
                     # consumer for it was not yet published.
                     self._publish_link(stream, consumer)
                     self._transport_session = session
+                    # Here, not where the generation changes: the old consumer
+                    # was still installed then, and could report the old device's
+                    # version.
+                    self._reported_firmware_version = ""
                     # A fresh consumer has no message handlers yet; the
                     # caller's initialize() must register them again.
                     self._is_initialized = False
@@ -1049,6 +1060,11 @@ class DaqifiDevice:
             transport = self._transport
             link = self._link
             stream, consumer = link if link is not None else (None, None)
+        if getattr(message, "only_on_generation", generation) != generation:
+            raise DeviceNotConnectedError(
+                "The message was not sent: the device was reconnected since "
+                "the operation began."
+            )
         if stream is None:
             if self._shutting_down_since(transport, generation, None):
                 raise DeviceNotConnectedError(
@@ -2519,6 +2535,11 @@ class DaqifiDevice:
 
     def _on_status_message_received(self, message: Any) -> None:
         # Fill metadata, populate channels, fan out to subscribers.
+        version = str(getattr(message, "device_fw_rev", "") or "").strip()
+        with self._state_lock:
+            # A reader that outlived its connection reports another device.
+            if version and self._on_consumer_thread():
+                self._reported_firmware_version = version
         try:
             self._metadata.update_from_protobuf(message)
         except Exception:
@@ -2925,6 +2946,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # Protocol contract). Updated by ``get_sd_card_files`` and
         # ``delete_sd_card_file`` (which re-LISTs after the delete).
         self._sd_card_files: List[SdCardFileInfo] = []
+        # The _connect_generation that listing is from.
+        self._sd_listing_generation: Optional[int] = None
         # Tracks the most recently APPLIED network configuration so
         # ``network_configuration`` reads the live state without
         # round-tripping the device. Updated at the end of
@@ -3086,6 +3109,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 "stop logging first."
             )
 
+        generation = self._connect_generation
         self._stop_streaming_for_sd("request_sd_card_file_list")
 
         def _setup_list() -> None:
@@ -3116,6 +3140,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     )
 
         self._sd_card_files = files
+        self._sd_listing_generation = generation
 
     def get_sd_logging_state(self) -> bool:
         """Whether THIS session has the device logging to the SD card.
@@ -3383,6 +3408,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         _validate_sd_card_file_name(file_name)
 
         # Defensive: stop any active streaming before reusing the consumer.
+        generation = self._connect_generation
         self._stop_streaming_for_sd("delete_sd_card_file")
         delete_sent = False
 
@@ -3450,6 +3476,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     pass
 
         self._sd_card_files = files
+        self._sd_listing_generation = generation
         if self._is_logging_to_sd:
             self._forget_sd_card_sizes()
 
@@ -3504,6 +3531,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 "stop logging first."
             )
 
+        generation = self._connect_generation
         self._stop_streaming_for_sd("get_sd_card_files")
 
         def _capture() -> List[str]:
@@ -3533,6 +3561,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     pass
 
         self._sd_card_files = files
+        self._sd_listing_generation = generation
         return tuple(files)
 
     @_exclusive_sd_operation
@@ -3557,6 +3586,15 @@ class DaqifiStreamingDevice(DaqifiDevice):
         ``destination_stream`` is any binary-writable file-like object
         (``.write(bytes) -> int``).
 
+        ``file_name`` is the bare name of a file in the SD directory, or a
+        file's :attr:`~daqifi.sdcard.SdCardFileInfo.path`, exactly as the last
+        listing on this connection has it. The path reaches files in subfolders,
+        such as the numbered folders (``P001``, ...) firmware v3.8.0 and newer
+        fills. It needs that firmware, and the device must have reported its
+        version on this connection. Any other name with a folder raises
+        ``ValueError``. If the listing gives the path a size above 0 and the
+        download brings nothing, it raises.
+
         ``expected_size`` is the file's size; when omitted, the size from
         the last SD listing taken while not logging is used, if it has one.
         With a size, exactly that many bytes are the file and the marker
@@ -3574,11 +3612,15 @@ class DaqifiStreamingDevice(DaqifiDevice):
             raise ValueError("file_name must not be empty.")
         if destination_stream is None:
             raise TypeError("destination_stream must not be None.")
-        _validate_sd_card_file_name(file_name)
+        listed = generation = None
+        if "/" in file_name:
+            listed, generation = self._find_listed_sd_path(file_name)
+        else:
+            _validate_sd_card_file_name(file_name)
         if self._is_logging_to_sd:
             raise RuntimeError("Cannot download files while logging to SD card.")
         if expected_size is None:
-            expected_size = next(
+            expected_size = listed.size if listed is not None else next(
                 (f.size for f in self._sd_card_files if f.file_name == file_name), None
             )
         elif (
@@ -3587,6 +3629,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         ):
             raise ValueError(f"expected_size must be a non-negative int (got {expected_size!r})")
 
+        command = scpi_commands.get_sd_file(file_name)
+        if generation is not None:
+            command.only_on_generation = generation
         self._stop_streaming_for_sd("download_sd_card_file")
 
         start_time = time.monotonic()
@@ -3603,7 +3648,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 pre_capture=lambda: (
                     self.prepare_sd_interface(),
                     time.sleep(0.05),
-                    self.send(scpi_commands.get_sd_file(file_name)),
+                    self.send(command),
                 ),
             )
         finally:
@@ -3613,6 +3658,13 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 except Exception:
                     pass
 
+        if bytes_written == 0 and listed is not None and listed.size:
+            # Only with expected_size=0 from the caller; otherwise the listed
+            # size was expected, and the receiver has raised.
+            raise IOError(
+                f"SD card file {file_name!r}: nothing received, but it is listed "
+                f"with {listed.size} bytes."
+            )
         elapsed = timedelta(seconds=time.monotonic() - start_time)
         return SdCardDownloadResult(
             file_name=file_name,
@@ -3657,6 +3709,39 @@ class DaqifiStreamingDevice(DaqifiDevice):
             file_path=tmp_path,
             size_verified=base.size_verified,
         )
+
+    def _find_listed_sd_path(self, path: str) -> Tuple[SdCardFileInfo, int]:
+        """The entry of this connection's listing with exactly this path, and
+        the connection's generation. Raises ``ValueError`` if the path can't be
+        used, and says why."""
+        _validate_sd_card_file_name(path.replace("/", ""))
+        with self._state_lock:
+            generation = self._connect_generation
+            reported = self._reported_firmware_version
+        if self._sd_listing_generation != generation:
+            raise ValueError(
+                f"{path!r} names a folder, so it has to be a path from a listing "
+                "taken on this connection, and there is none. List the files first."
+            )
+        listed = next((f for f in self._sd_card_files if f.path == path), None)
+        if listed is None:
+            raise ValueError(
+                f"{path!r} is not in the last SD listing. A name with a folder has "
+                "to be SdCardFileInfo.path exactly as listed."
+            )
+        version = FirmwareVersion.parse(reported)
+        if version is None:
+            raise ValueError(
+                f"{path!r} names a folder, which needs firmware v3.8.0 or later, and "
+                "the device has not reported its version on this connection. Call "
+                "initialize() first."
+            )
+        if version < _SD_LISTED_PATH_SINCE:
+            raise ValueError(
+                f"{path!r} names a folder, which needs firmware v3.8.0 or later; "
+                f"this device reports {reported}. Update the firmware."
+            )
+        return listed, generation
 
     # ---- raw-capture helpers (consumer-pause pattern) --------------------
 

@@ -798,6 +798,9 @@ def throw_if_sd_card_list_error(lines):
     # continues.
 
 
+_LISTED_SIZE_RE = re.compile(r"[ \t]+[0-9]+$")
+
+
 def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
     """Parse text lines from the device's SD-card LIST? response.
 
@@ -831,6 +834,9 @@ def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
         # The firmware lists "<path> <size>" (sd_card_manager.c) — the
         # first whitespace token is the path, a decimal second one the size.
         size: Optional[int] = None
+        # A path may contain spaces, so for it only a decimal LAST token is
+        # the size. file_name and size keep the first-token reading.
+        path = _LISTED_SIZE_RE.sub("", line)
         token_end = -1
         for sep in (" ", "\t"):
             idx = line.find(sep)
@@ -849,7 +855,9 @@ def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
         if any(ord(c) < 0x20 or ord(c) == 0x7F for c in file_name):
             continue
         out.append(
-            SdCardFileInfo(file_name, _try_parse_log_filename_date(file_name), size)
+            SdCardFileInfo(
+                file_name, _try_parse_log_filename_date(file_name), size, path
+            )
         )
     return out
 
@@ -861,17 +869,23 @@ class SdCardFileInfo:
     `created_date` is parsed from the filename when available; `None`
     if the parser couldn't extract it. `size` is the byte count the
     listing reported, `None` if it gave none.
+
+    `path` is the file as the device lists it, with its folders, e.g.
+    ``DAQiFi/P001/log.csv``. Without one it is `file_name`.
     """
 
     file_name: str
     created_date: Optional[datetime] = None
     size: Optional[int] = None
+    path: str = ""
 
     def __post_init__(self) -> None:
         if self.file_name is None:
             raise TypeError("file_name must not be None")
         if not self.file_name.strip():
             raise ValueError("file_name must not be empty or whitespace")
+        if not self.path:
+            object.__setattr__(self, "path", self.file_name)
 
 
 @dataclass(frozen=True)
