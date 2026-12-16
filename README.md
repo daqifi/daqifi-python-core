@@ -360,7 +360,12 @@ it, it raises `ValueError` with the paths.
 Files in subfolders can't be deleted through this library yet.
 `delete_sd_card_file()` takes only the bare name of a file directly in the SD
 directory, and raises `ValueError` for a name with a folder or one that is only
-listed in a subfolder.
+listed in a subfolder. A listing doesn't name the SD directory. If everything on
+it is in one folder, such as `DAQiFi/P001`, that can be the SD directory or a
+subfolder, so the name is sent: the device deletes the file if it is directly in
+the SD directory, and otherwise refuses, which raises `SdCardOperationException`.
+Downloading a name that other files there have too works the same way; pass the
+path to be sure which one you get.
 
 Downloading a file that isn't on the card raises `SdCardFileNotFoundException`.
 Firmware before v3.9.0 doesn't say whether a file is missing or empty, so there

@@ -855,15 +855,30 @@ def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
     return out
 
 
+def _listed_folder(entry: "SdCardFileInfo") -> str:
+    return entry.path[: entry.path.rfind("/") + 1]
+
+
+def is_directly_in_sd_directory(entry: "SdCardFileInfo") -> bool:
+    """Whether a listed file is directly in the SD directory for certain.
+
+    A listing doesn't say which folders are that directory, but every path in
+    it starts there, so a file with a single folder is directly in it.
+    """
+    folders = [part for part in entry.path.split("/")[:-1] if part]
+    return len(folders) + entry.path.startswith("/") <= 1
+
+
 def find_listed_name(
     file_name: str, files: Sequence["SdCardFileInfo"]
 ) -> Tuple[Optional["SdCardFileInfo"], List["SdCardFileInfo"]]:
-    """Files of a listing with this bare name: the one directly in the SD
-    directory, and the others.
+    """Files of a listing with this bare name: the one that is or may be
+    directly in the SD directory, and those that are in a subfolder of it.
 
-    A listing doesn't say which folders are the SD directory, but every path in
-    it starts there, so a file with a single folder is directly in it. With a
-    nested SD directory (``a/b``) that can't be seen, and all are "others".
+    Every listed path starts with the SD directory. So a file can only be
+    directly in it if all of them start with that file's folder, which is true
+    of one folder at most. It may still be a subfolder, if nothing outside of
+    it is listed: :func:`is_directly_in_sd_directory` tells when it is not.
 
     Names are compared without case, as the card's file system does.
     """
@@ -872,8 +887,10 @@ def find_listed_name(
     for f in files:
         if f.file_name.casefold() != file_name.casefold():
             continue
-        folders = [part for part in f.path.split("/")[:-1] if part]
-        if len(folders) + f.path.startswith("/") <= 1:
+        folder = _listed_folder(f)
+        if is_directly_in_sd_directory(f) or all(
+            other.path.startswith(folder) for other in files
+        ):
             in_directory = f
         else:
             others.append(f)

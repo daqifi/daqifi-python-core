@@ -19,6 +19,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
 - Files in subfolders still can't be deleted through this library.
   `delete_sd_card_file` refuses a name with a folder, as before, and now also a
   bare name that is only listed in a subfolder, with a `ValueError` that says so.
+  If the listing doesn't show whether it is one, the device decides, and its
+  refusal raises `SdCardOperationException`.
 - Files in subfolders can't be downloaded on firmware before v3.8.0, which reads a
   name with a folder differently: such a name raises
   `FeatureNotSupportedError`. Update the firmware. The same error comes until

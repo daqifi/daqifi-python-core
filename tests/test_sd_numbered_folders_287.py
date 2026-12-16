@@ -230,9 +230,65 @@ def test_a_card_with_only_numbered_folders() -> None:
     device, card = _device({"DAQiFi/P001/log.csv": b"x1"}, version="3.8.0")
     assert _download(device, "log.csv")[0] == b"x1"
     assert _download(device, "DAQiFi/P001/log.csv")[0] == b"x1"
-    with pytest.raises(ValueError, match="only listed in a subfolder"):
+    # The listing doesn't show that P001 is not the SD directory.
+    with pytest.raises(SdCardOperationException,
+                       match="refused.*DAQiFi/P001/log.csv.*subfolder.*can't delete"):
         device.delete_sd_card_file("log.csv")
     assert list(card.files) == ["DAQiFi/P001/log.csv"]
+
+
+@pytest.mark.parametrize("version", ["3.7.0", "3.8.0", "3.9.1"])
+@pytest.mark.parametrize("directory", ["a/b", "DAQiFi/P001", "P001", "P001/P002"])
+def test_files_directly_in_any_sd_directory_are_reached_by_bare_name(
+    directory, version
+) -> None:
+    files = {f"{directory}/x.csv": b"direct", f"{directory}/P001/x.csv": b"archive",
+             f"{directory}/P002/x.csv": b"archive 2", f"{directory}/y.csv": b"why"}
+    device, card = _device(files, version=version, directory=directory)
+    for name, content in (("x.csv", b"direct"), ("X.csv", b"direct"), ("y.csv", b"why")):
+        got, result = _download(device, name)
+        assert got == content and result.size_verified
+    device.delete_sd_card_file("x.csv")
+    device.delete_sd_card_file("y.csv")
+    assert list(card.files) == [f"{directory}/P001/x.csv", f"{directory}/P002/x.csv"]
+    assert "archive" not in repr(card.asked)
+
+
+@pytest.mark.parametrize("version", ["3.7.0", "3.8.0", "3.9.1"])
+@pytest.mark.parametrize("directory", ["a/b", "DAQiFi/P001"])
+@pytest.mark.parametrize("more", [{}, {"y.csv": b"y"}, {"c/e.csv": b"other"}])
+def test_an_empty_file_in_a_nested_sd_directory(version, more, directory) -> None:
+    files = {f"{directory}/{name}": data for name, data in {"e.csv": b"", **more}.items()}
+    device, _ = _device(files, version=version, directory=directory)
+    for kw in ({}, {"expected_size": 0}):
+        got, result = _download(device, "e.csv", **kw)
+        assert got == b"" and result.file_size == 0
+
+
+@pytest.mark.parametrize("version", ["3.7.0", "3.8.0", "3.9.1"])
+def test_one_folder_left_below_the_sd_directory(version) -> None:
+    """Its listing looks like that of a nested SD directory."""
+    files = {"a/b/x.csv": b"one", "a/b/c/x.csv": b"two", "a/b/z.csv": b"z"}
+    device, card = _device(files, version=version, directory="a")
+    with pytest.raises(SdCardOperationException):
+        _download(device, "x.csv")
+    with pytest.raises(SdCardOperationException, match="listed as a/b/x.csv"):
+        device.delete_sd_card_file("x.csv")
+    device.get_sd_card_files()
+    if version == "3.7.0":
+        with pytest.raises(SdCardOperationException):
+            _download(device, "z.csv")
+    else:
+        assert _download(device, "z.csv")[0] == b"z"
+    assert card.files == files
+
+
+def test_a_refused_delete_gets_no_hint_about_folders_without_a_reason() -> None:
+    device, card = _device({"DAQiFi/x.csv": b"x"})
+    card.files.clear()  # by another program
+    with pytest.raises(SdCardOperationException) as caught:
+        device.delete_sd_card_file("x.csv")
+    assert "subfolder" not in str(caught.value)
 
 
 def test_another_sd_directory() -> None:
@@ -275,9 +331,9 @@ def test_a_nested_sd_directory() -> None:
     files = {"a/b/x.csv": b"x", "a/b/b/x.csv": b"evil", "a/b/P001/y.csv": b"y"}
     device, card = _device(files, directory="a/b")
     assert _download(device, "y.csv")[0] == b"y"
-    for name in ("x.csv", "b/x.csv"):
-        with pytest.raises(ValueError):
-            _download(device, name)
+    with pytest.raises(ValueError):
+        _download(device, "b/x.csv")
+    assert _download(device, "x.csv")[0] == b"x"
     for name in list(files):
         assert _download(device, name)[0] == files[name]
     with pytest.raises(ValueError, match="only listed in a subfolder"):
@@ -320,7 +376,8 @@ def test_the_card_root_as_the_sd_directory() -> None:
 
 @pytest.mark.parametrize("version, known", [("3.7.0", True), ("3.9.1", False)])
 def test_an_empty_file_in_a_folder_does_not_hide_a_missing_one(version, known) -> None:
-    device, card = _device({"DAQiFi/P001/e.csv": b""}, version=version, known=known)
+    files = {"DAQiFi/o.csv": b"o", "DAQiFi/P001/e.csv": b""}
+    device, card = _device(files, version=version, known=known)
     with pytest.raises(SdCardOperationException, match="look the same"):
         _download(device, "e.csv")
 
@@ -348,43 +405,55 @@ def test_the_last_error_is_this_downloads() -> None:
 @pytest.mark.parametrize("version, known", [
     ("3.7.0", True), ("3.7.0", False), ("3.8.0", True), ("3.8.0", False),
 ])
-def test_no_name_ever_reaches_another_file(version, known) -> None:
-    """Every card with up to 3 files called x.csv, in folders a and b up to 3
-    deep, below each SD directory that can be; and every name for them."""
+def test_every_name_reaches_the_file_it_means_and_no_other(version, known) -> None:
+    """Every card with up to 3 files called x.csv, in folders a and P001 up to 3
+    deep, below each SD directory that can be, with and without another file;
+    and every name for them."""
     device, _ = _device({}, version=version, known=known, listed=False)
     state = device._sd_listing_state = device._sd_state()
-    below = ["/".join(p) for n in range(4) for p in itertools.product("ab", repeat=n)]
+    below = ["/".join(p) for n in range(4)
+             for p in itertools.product(("a", "P001"), repeat=n)]
     names = ["x.csv", "X.CSV"] + [f"{b}/x.csv" for b in below if b]
     paths_reached = set()
     # The card root: only firmware before v3.8.0 lets it be the SD directory.
-    for directory in ("a", "a/b", "a/a") + (("",) if version == "3.7.0" else ()):
-        places = [f"{directory}/{b}/x.csv" if b else f"{directory}/x.csv" for b in below]
-        for count in (1, 2, 3):
-            for paths in itertools.combinations(places, count):
-                card = _Card(dict.fromkeys(paths, b""), version, directory)
-                device._sd_card_files = [SdCardFileInfo("x.csv", path=p) for p in paths]
-                for name in names + list(paths):
-                    operands = []
-                    try:
-                        operands.append(device._find_sd_file_to_download(name, state)[0])
-                    except (FeatureNotSupportedError, ValueError):
-                        pass
-                    reached = {card._find(o) for o in operands} - {None}
-                    where = (directory, paths, name)
-                    if "/" in name:  # delete refuses these
-                        assert reached <= {name}, where
-                        paths_reached |= reached
-                        continue
-                    try:
-                        device._check_sd_file_to_delete(name, state)
-                        deletes = card._find(name)
-                    except ValueError:
-                        deletes = None
-                    direct = f"{directory}/x.csv"
-                    assert deletes in (None, direct), where
-                    if direct in paths:
-                        assert reached <= {direct}, where
-                    assert not reached or direct in paths or len(paths) == 1, where
+    for directory in ("a", "a/a", "P001", "a/P001") + (("",) if version == "3.7.0" else ()):
+        direct = f"{directory}/x.csv"
+        places = [f"{directory}/{b}/x.csv" if b else direct for b in below]
+        cards = (c for count in (1, 2, 3) for c in itertools.combinations(places, count))
+        others = ((), (f"{directory}/y.csv",), (f"{directory}/P001/y.csv",))
+        for paths, other in itertools.product(cards, others):
+            card = _Card(dict.fromkeys(paths, b""), version, directory)
+            listing = [SdCardFileInfo("x.csv", size=n, path=p)
+                       for n, p in enumerate(paths, start=1)]
+            device._sd_card_files = listing + [
+                SdCardFileInfo("y.csv", size=9, path=p) for p in other
+            ]
+            for name in names + list(paths):
+                where = (directory, paths, other, name)
+                reached = size = None
+                try:
+                    operand, size = device._find_sd_file_to_download(name, state)
+                    reached = card._find(operand)
+                except (FeatureNotSupportedError, ValueError):
+                    pass
+                if reached:  # never with the size of another file
+                    assert size == paths.index(reached) + 1, where
+                if "/" in name:  # delete refuses these
+                    assert reached in (None, name), where
+                    paths_reached |= {reached} - {None}
+                    continue
+                try:
+                    device._check_sd_file_to_delete(name, state)
+                    deletes = card._find(name)
+                except ValueError:
+                    deletes = None
+                assert deletes == (direct if direct in paths else None), where
+                if direct in paths:
+                    assert reached == direct, where
+                elif known and version == "3.8.0" and len(paths) == 1:
+                    assert reached == paths[0], where
+                else:
+                    assert reached is None, where
     assert bool(paths_reached) is (known and version == "3.8.0")
 
 

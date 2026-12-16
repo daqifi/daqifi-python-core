@@ -75,6 +75,7 @@ from .sdcard import (
     check_empty_sd_download,
     check_sd_card_listing,
     find_listed_name,
+    is_directly_in_sd_directory,
     parse_sd_card_file_list,
     raise_unexplained_empty_sd_download,
     sd_get_reports_open_failure,
@@ -188,8 +189,6 @@ class _SdCardChangedError(_NotSentError, RuntimeError):
     """... another command may have changed the SD card or its directory."""
 
 
-# A folder the firmware makes in a full SD directory (firmware #689).
-_SD_NUMBERED_FOLDER_RE = re.compile(r"/P\d{3}/$")
 _SCPI_STRING_RE = re.compile(rb"\"[^\"]*(?:\"|$)|'[^']*(?:'|$)")
 # Commands after which an SD listing may no longer hold: another SD directory,
 # or other files in it. Full and short form; ``S`` is the short form of
@@ -3506,7 +3505,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         Files in subfolders, e.g. in a numbered folder (``P001``, ...), can't be
         deleted through this library yet: a name with a folder raises
         ``ValueError``, and so does a bare name that the current listing has only
-        in a subfolder.
+        in a subfolder. Where the listing doesn't show that, as with nothing left
+        outside of one folder, the device refuses, and
+        :class:`~daqifi.exceptions.SdCardOperationException` says so.
 
         Validates the filename, switches the SPI bus to the SD interface,
         sends the DELete + LIST? pair via the raw-capture path, and
@@ -3534,7 +3535,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
             )
         _validate_sd_card_file_name(file_name)
         state = self._sd_state()
-        self._check_sd_file_to_delete(file_name, state)
+        maybe_in_subfolder = self._check_sd_file_to_delete(file_name, state)
 
         # Defensive: stop any active streaming before reusing the consumer.
         self._stop_streaming_for_sd("delete_sd_card_file")
@@ -3586,6 +3587,11 @@ class DaqifiStreamingDevice(DaqifiDevice):
                         scpi_commands.delete_sd_file(file_name)
                     ),
                     leading_reply=True,
+                    refusal_hint="" if maybe_in_subfolder is None else (
+                        f". It is listed as {maybe_in_subfolder}; if that is in a "
+                        "subfolder of the SD directory, this library can't delete "
+                        "it yet."
+                    ),
                 )
             except SdCardListIncompleteException as e:
                 # The DELete was sent, but its confirmation (or the
@@ -4045,6 +4051,13 @@ class DaqifiStreamingDevice(DaqifiDevice):
             return entry.path, entry.size
         in_directory, elsewhere = find_listed_name(file_name, listing or ())
         if in_directory is not None:
+            if (
+                not elsewhere
+                and not is_directly_in_sd_directory(in_directory)
+                and self._takes_listed_sd_path()
+            ):
+                # The path is right whether or not it is in a subfolder.
+                return in_directory.path, in_directory.size
             return file_name, in_directory.size
         if elsewhere and self._takes_listed_sd_path():
             if len(elsewhere) > 1:
@@ -4054,35 +4067,31 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     + ", ".join(f.path for f in elsewhere)
                 )
             return elsewhere[0].path, elsewhere[0].size
-        # The device looks for it directly in the SD directory. With a nested one
-        # a listed file may be there, but that isn't seen: several give no size,
-        # and the 0 bytes of one don't show that the device found an empty file.
-        size = elsewhere[0].size if len(elsewhere) == 1 else None
-        return file_name, size or None
+        return file_name, None
 
-    def _check_sd_file_to_delete(self, file_name: str, state: Tuple[int, int]) -> None:
+    def _check_sd_file_to_delete(
+        self, file_name: str, state: Tuple[int, int]
+    ) -> Optional[str]:
         """Raise if this bare name is only listed in a subfolder. The device
-        would not find it there; this says why."""
-        listing = self._sd_listing(state) or ()
-        in_directory, elsewhere = find_listed_name(file_name, listing)
-        if in_directory is not None or not elsewhere:
-            return
+        would not find it there; this says why.
 
-        def _may_be_the_sd_directory(folder: str) -> bool:
-            # A nested one: everything listed is in it.
-            return not _SD_NUMBERED_FOLDER_RE.search(folder) and all(
-                f.path.startswith(folder) for f in listing
-            )
-
-        if not any(
-            _may_be_the_sd_directory(f.path[: f.path.rindex("/") + 1])
-            for f in elsewhere
-        ):
+        Returns the listed path if the listing doesn't show whether it is in a
+        subfolder. The device knows: it only deletes a file directly in the SD
+        directory by its bare name."""
+        in_directory, elsewhere = find_listed_name(
+            file_name, self._sd_listing(state) or ()
+        )
+        if in_directory is not None:
+            if is_directly_in_sd_directory(in_directory):
+                return None
+            return in_directory.path
+        if elsewhere:
             raise ValueError(
                 f"{file_name!r} is only listed in a subfolder: "
                 + ", ".join(f.path for f in elsewhere)
                 + ". This library can't delete files in subfolders yet."
             )
+        return None
 
     def _sd_download_errors(
         self, file_name: str, state: Tuple[int, int]
@@ -4127,6 +4136,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         capture: Callable[[], List[str]],
         sent: Sequence[ScpiMessage],
         leading_reply: bool = False,
+        refusal_hint: str = "",
     ) -> List[SdCardFileInfo]:
         """Run one listing capture whose last command is ``SYSTem:ERRor?``,
         and return the files (#188).
@@ -4140,8 +4150,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
           end-of-listing marker is split off it.
         - ``leading_reply``: the delete path sends ``SYSTem:ERRor?`` straight
           after ``DELete`` too, so the first reply is the DELete's (non-zero:
-          the device refused it, :class:`SdCardOperationException`), and the
-          listing's terminator stays the listing's own.
+          the device refused it, :class:`SdCardOperationException`, with
+          ``refusal_hint`` behind its message), and the listing's terminator
+          stays the listing's own.
         - No terminator reply means the reply never finished:
           :class:`SdCardListIncompleteException`.
         - The error queue was drained before the exchange, so a non-zero
@@ -4189,7 +4200,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
             if volunteered or _scpi.parse_system_error(reply)[0] != 0:
                 refusal = (volunteered[0] if volunteered else reply).strip()
                 raise SdCardOperationException(
-                    f"The device refused to delete the file: {refusal}",
+                    f"The device refused to delete the file: {refusal}{refusal_hint}",
                     lines,
                     refusal,
                 )
