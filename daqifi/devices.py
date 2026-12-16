@@ -172,6 +172,10 @@ def _validate_sd_card_file_path(file_name: str) -> None:
         _validate_sd_card_file_name(folders.replace("/", ""))
 
 
+class _ConnectionReplacedError(DeviceNotConnectedError):
+    """A command meant for one connection was not sent: another took its place."""
+
+
 _DEFAULT_BAUD_RATE = 9600
 
 
@@ -1023,6 +1027,13 @@ class DaqifiDevice:
             self._raise_if_delivery_faulted("send")
             self._write_message(message)
 
+    def _send_on_connection(self, message: Any, generation: int) -> None:
+        """:meth:`send`, but only on the connection with this generation.
+        On another one it raises :class:`_ConnectionReplacedError` and nothing
+        goes out: a file name looked up for one card must not reach another."""
+        message.only_on_generation = generation
+        self.send(message)
+
     def _write_message(self, message: Any) -> None:
         """Put ``message`` on the wire. :meth:`send`'s body, once the
         serialization question is settled.
@@ -1080,6 +1091,11 @@ class DaqifiDevice:
             transport = self._transport
             link = self._link
             stream, consumer = link if link is not None else (None, None)
+        if getattr(message, "only_on_generation", generation) != generation:
+            raise _ConnectionReplacedError(
+                "The message was not sent: the device was reconnected since "
+                "the operation began."
+            )
         if stream is None:
             if self._shutting_down_since(transport, generation, None):
                 raise DeviceNotConnectedError(
@@ -3435,7 +3451,13 @@ class DaqifiStreamingDevice(DaqifiDevice):
             # Before the write: one that fails part-way may still have
             # reached the device.
             delete_sent = True
-            self.send(scpi_commands.delete_sd_file(operand))
+            try:
+                self._send_on_connection(
+                    scpi_commands.delete_sd_file(operand), generation
+                )
+            except _ConnectionReplacedError:
+                delete_sent = False
+                raise
 
         def _capture() -> List[str]:
             return self._execute_raw_text_capture(
@@ -3639,6 +3661,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         _validate_sd_card_file_path(file_name)
         if self._is_logging_to_sd:
             raise RuntimeError("Cannot download files while logging to SD card.")
+        generation = self._connect_generation
         operand, listed_size = self._resolve_sd_file(file_name)
         if expected_size is None:
             expected_size = listed_size
@@ -3665,7 +3688,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 pre_capture=lambda: (
                     self.prepare_sd_interface(),
                     time.sleep(0.05),
-                    self.send(scpi_commands.get_sd_file(operand)),
+                    self._send_on_connection(
+                        scpi_commands.get_sd_file(operand), generation
+                    ),
                 ),
             )
 

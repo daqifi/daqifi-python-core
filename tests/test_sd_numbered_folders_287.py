@@ -17,6 +17,7 @@ import pytest
 
 from daqifi.device import NyquistDevice
 from daqifi.exceptions import (
+    DeviceNotConnectedError,
     SdCardFileNotFoundException,
     SdCardOperationException,
 )
@@ -240,13 +241,38 @@ def test_a_listing_from_before_a_recording_or_format_is_not_used(change) -> None
     assert card.files == {"DAQiFi/P001/log.csv": b"old"}
 
 
+SECOND_CARD = {"DAQiFi/log.csv": b"new", "DAQiFi/P001/log.csv": b"archive"}
+
+
 def test_a_listing_from_before_a_reconnect_is_not_used() -> None:
     device, card = _device()
     device.disconnect()
     device.connect()
-    card.files = {"DAQiFi/log.csv": b"another card"}
-    assert _download(device, "log.csv")[0] == b"another card"
-    assert card.asked == ["log.csv"]
+    card.files = dict(SECOND_CARD)
+    assert _download(device, "log.csv")[0] == b"new"
+    device.delete_sd_card_file("log.csv")
+    assert card.asked == ["log.csv", "log.csv"]
+    assert list(card.files) == ["DAQiFi/P001/log.csv"]
+
+
+@pytest.mark.parametrize("call", ["download", "delete"])
+def test_a_reconnect_during_the_call_sends_nothing(call) -> None:
+    device, card = _device({"DAQiFi/P001/log.csv": b"first card"})
+    stop = device._stop_streaming_for_sd
+
+    def _stop_then_reconnect(operation):
+        stop(operation)
+        device.disconnect()
+        device.connect()
+        card.files = dict(SECOND_CARD)
+
+    device._stop_streaming_for_sd = _stop_then_reconnect
+    with pytest.raises(DeviceNotConnectedError, match="reconnected"):
+        if call == "download":
+            _download(device, "log.csv")
+        else:
+            device.delete_sd_card_file("log.csv")
+    assert card.asked == [] and card.files == SECOND_CARD
 
 
 def test_paths_that_are_refused() -> None:
