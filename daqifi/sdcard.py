@@ -859,59 +859,46 @@ def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
 _SD_NUMBERED_FOLDER_RE = re.compile(r"P\d{3,}", re.IGNORECASE)
 
 
-def _listed_directory(files: Sequence["SdCardFileInfo"]) -> str:
-    """The directory a listing is of, as far as its paths show it: the folder
-    all of them share. It is never a numbered folder, which the firmware does
-    not accept as its directory."""
-    parents = [f.path.split("/")[:-1] for f in files]
-    if not parents:
-        return ""
-    shared = parents[0]
-    for parent in parents[1:]:
-        same = 0
-        while same < min(len(shared), len(parent)) and shared[same] == parent[same]:
-            same += 1
-        shared = shared[:same]
-    while shared and _SD_NUMBERED_FOLDER_RE.fullmatch(shared[-1]):
-        shared = shared[:-1]
-    return "/".join(shared)
+def is_in_numbered_folder(path: str) -> bool:
+    """Whether the file is in a folder the firmware made: ``.../P001/name``."""
+    folders = path.split("/")[:-1]
+    return bool(folders and _SD_NUMBERED_FOLDER_RE.fullmatch(folders[-1]))
 
 
 def find_listed_file(
     file_name: str, files: Sequence["SdCardFileInfo"]
-) -> Optional[Tuple["SdCardFileInfo", str]]:
-    """The entry of a listing that ``file_name`` means, with its path below the
-    listed directory, or ``None``.
+) -> Optional["SdCardFileInfo"]:
+    """The entry of a listing that ``file_name`` means, or ``None``.
 
-    A path, as listed or without the listed directory, means that file. So
-    does a bare name of a file directly in the directory, even if a numbered
-    folder has one of the same name. Any other bare name means the file that
-    has it, wherever it is.
+    That is the file with this path, or else the only one whose path ends in
+    it. If several do, one directly in the SD directory is meant, as the device
+    would take it. A listing doesn't say which folder is the SD directory, but
+    every path in it starts there, so a path with a single folder shows it.
 
     Names are compared without case, as the card's file system does.
 
     Raises:
-        ValueError: more than one file in subfolders has that bare name.
+        ValueError: several files match, and none of them is certain.
     """
     wanted = file_name.casefold()
-    directory = _listed_directory(files)
-    prefix = len(directory) + 1 if directory else 0
-    entries = [(f, f.path[prefix:].lstrip("/")) for f in files]
-    for entry in entries:
-        if entry[0].path.casefold() == wanted:
-            return entry
-    for entry in entries:
-        if entry[1].casefold() == wanted:
-            return entry
-    if "/" in file_name:
-        return None
-    named = [e for e in entries if e[0].file_name.casefold() == wanted]
-    if len(named) > 1:
-        raise ValueError(
-            f"More than one file on the SD card is named {file_name!r}. Pass the "
-            "path of the one you mean: " + ", ".join(f.path for f, _ in named)
-        )
-    return named[0] if named else None
+    for f in files:
+        if f.path.casefold() == wanted:
+            return f
+    matches = [f for f in files if f.path.casefold().endswith("/" + wanted)]
+    if len(matches) > 1:
+        depth = 1 + wanted.count("/")
+        in_directory = [
+            f for f in matches
+            if not f.path.startswith("/")
+            and len([part for part in f.path.split("/") if part]) == 1 + depth
+        ]
+        if len(in_directory) != 1:
+            raise ValueError(
+                f"More than one file on the SD card matches {file_name!r}. Pass "
+                "the path of the one you mean: " + ", ".join(f.path for f in matches)
+            )
+        matches = in_directory
+    return matches[0] if matches else None
 
 
 def sd_get_reports_open_failure(firmware_version: str) -> bool:
@@ -923,13 +910,28 @@ def sd_get_reports_open_failure(firmware_version: str) -> bool:
     return version is not None and version >= FirmwareVersion(3, 9, 0)
 
 
+def raise_unexplained_empty_sd_download(
+    file_name: str, errors: Sequence[str]
+) -> None:
+    """Raise: a download brought nothing and the error queue was not read to
+    its end, so why is unknown. ``errors`` is what it did say."""
+    from .exceptions import SdCardOperationException
+
+    raise SdCardOperationException(
+        f"The device sent nothing for SD card file {file_name!r}, and its error "
+        "queue could not be read to the end, so the reason is unknown.",
+        errors,
+        errors[-1] if errors else None,
+    )
+
+
 def check_empty_sd_download(
     file_name: str, listed_size: Optional[int], errors: Optional[Sequence[str]]
 ) -> None:
     """Raise unless a download of 0 bytes was an empty file.
 
-    ``errors`` is what the device's error queue held after it, or ``None`` if
-    the queue can't tell (older firmware, or no answer).
+    ``errors`` is what the device's error queue held after it, or ``None`` on
+    firmware that reports nothing there.
     """
     from ._internal import scpi as _scpi
     from .exceptions import SdCardFileNotFoundException, SdCardOperationException

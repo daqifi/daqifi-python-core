@@ -1146,28 +1146,31 @@ class NyquistDevice:
         content = self._request_sd_file(filename, timeout, idle_reset)
         if content:
             return content
-        errors = self._sd_download_errors()
+        errors = self._sd_download_errors(filename)
         if errors:
             # They may be older than this download. The queue is empty now, so
             # a second answer is this file's own.
             content = self._request_sd_file(filename, timeout, idle_reset)
             if content:
                 return content
-            errors = self._sd_download_errors()
+            errors = self._sd_download_errors(filename)
         check_empty_sd_download(filename, self._listed_size_for(filename), errors)
         return content
 
-    def _sd_download_errors(self) -> Optional[List[str]]:
+    def _sd_download_errors(self, filename: str) -> Optional[List[str]]:
         """What the error queue says after a download of 0 bytes, or ``None``
-        if it can't tell."""
-        from .sdcard import sd_get_reports_open_failure
+        on firmware that reports nothing there."""
+        from .sdcard import (
+            raise_unexplained_empty_sd_download,
+            sd_get_reports_open_failure,
+        )
 
         if not sd_get_reports_open_failure(self.firmware_version):
             return None
         errors = self._comm.drain_errors()
         if errors and errors[-1].startswith("99999,"):
             # drain_errors' mark for a queue that never read empty.
-            return errors[:-1] or None
+            raise_unexplained_empty_sd_download(filename, errors[:-1])
         return errors
 
     def _request_sd_file(

@@ -189,6 +189,57 @@ def test_a_name_in_several_folders_is_not_guessed(call) -> None:
     assert card.asked == [] and card.files == files
 
 
+@pytest.mark.parametrize("call", ["download", "delete"])
+def test_a_user_folder_is_not_taken_for_the_sd_directory(call) -> None:
+    files = {"DAQiFi/archive/log.csv": b"1", "DAQiFi/archive/P001/log.csv": b"2"}
+    device, card = _device(files)
+    with pytest.raises(ValueError, match="archive/log.csv, DAQiFi/archive/P001"):
+        if call == "download":
+            _download(device, "log.csv")
+        else:
+            device.delete_sd_card_file("log.csv")
+    assert card.asked == [] and card.files == files
+
+
+def test_a_nested_sd_directory() -> None:
+    files = {"a/b/x.csv": b"x", "a/b/P001/y.csv": b"y"}
+    device, _ = _device(files, directory="a/b")
+    for name, body in (("x.csv", b"x"), ("y.csv", b"y"), ("a/b/P001/y.csv", b"y")):
+        assert _download(device, name)[0] == body
+
+
+def test_a_listing_that_finishes_after_a_reconnect_is_not_used() -> None:
+    device, card = _device({"DAQiFi/P001/log.csv": b"first card"})
+    read = device._read_sd_listing
+
+    def _late(*args, **kw):
+        files = read(*args, **kw)
+        device._connect_generation += 1  # what connect() does on another thread
+        device._sd_listing_generation = None
+        card.files = {"DAQiFi/log.csv": b"second", "DAQiFi/P001/log.csv": b"archive"}
+        return files
+
+    for listing in (device.get_sd_card_files, device.request_sd_card_file_list):
+        card.files = {"DAQiFi/P001/log.csv": b"first card"}
+        device._read_sd_listing = _late
+        listing()
+        device._read_sd_listing = read
+        assert _download(device, "log.csv")[0] == b"second"
+
+
+@pytest.mark.parametrize("change", ["record", "format"])
+def test_a_listing_from_before_a_recording_or_format_is_not_used(change) -> None:
+    device, card = _device({"DAQiFi/P001/log.csv": b"old"})
+    if change == "record":
+        device.enable_sd_card_logging()
+        device.disable_sd_card_logging()
+    else:
+        device.format_sd_card()
+    card.files = {"DAQiFi/log.csv": b"new", "DAQiFi/P001/log.csv": b"old"}
+    device.delete_sd_card_file("log.csv")
+    assert card.files == {"DAQiFi/P001/log.csv": b"old"}
+
+
 def test_a_listing_from_before_a_reconnect_is_not_used() -> None:
     device, card = _device()
     device.disconnect()
@@ -271,15 +322,17 @@ def test_another_open_failure_is_named() -> None:
     assert not isinstance(caught.value, SdCardFileNotFoundException)
 
 
-def test_an_unanswered_error_query_is_not_a_success() -> None:
-    device, card = _device(listed=False)
+@pytest.mark.parametrize("listed", [True, False])
+def test_an_unanswered_error_query_is_not_a_success(listed) -> None:
+    device, card = _device({"DAQiFi/gone.csv": b""}, listed=listed)
+    card.files.clear()
     card._answer = lambda line, answer=card._answer: (
         None if "SYSTem:ERRor?" in line else answer(line))
     import daqifi.devices as devices
     old, devices._SD_EMPTY_DOWNLOAD_REPLY_TIMEOUT_MS = (
         devices._SD_EMPTY_DOWNLOAD_REPLY_TIMEOUT_MS, 50)
     try:
-        with pytest.raises(SdCardOperationException, match="look the same"):
+        with pytest.raises(SdCardOperationException, match="reason is unknown"):
             _download(device, "gone.csv")
     finally:
         devices._SD_EMPTY_DOWNLOAD_REPLY_TIMEOUT_MS = old
@@ -345,6 +398,14 @@ def test_nyquist_device_on_older_firmware() -> None:
         device.sd_get_file("DAQiFi/e.csv", timeout=1.0)
     device._file_sizes = {"DAQiFi/e.csv": 0}
     assert device.sd_get_file("DAQiFi/e.csv", timeout=1.0) == ""
+
+
+def test_nyquist_device_and_an_unanswered_error_query() -> None:
+    device, card = _nyquist({"DAQiFi/e.csv": b""})
+    device._file_sizes = {"e.csv": 0}
+    device._comm.drain_errors = lambda: ['99999,"DRAIN_INCONCLUSIVE"']
+    with pytest.raises(SdCardOperationException, match="reason is unknown"):
+        device.sd_get_file_binary("e.csv", timeout=1.0)
 
 
 def test_nyquist_device_leaves_older_errors_alone_when_data_came() -> None:

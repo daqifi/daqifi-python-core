@@ -75,7 +75,9 @@ from .sdcard import (
     check_empty_sd_download,
     check_sd_card_listing,
     find_listed_file,
+    is_in_numbered_folder,
     parse_sd_card_file_list,
+    raise_unexplained_empty_sd_download,
     sd_get_reports_open_failure,
 )
 from .transport import (
@@ -2954,9 +2956,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # Protocol contract). Updated by ``get_sd_card_files`` and
         # ``delete_sd_card_file`` (which re-LISTs after the delete).
         self._sd_card_files: List[SdCardFileInfo] = []
-        # Whether that listing is of this connection. Another board or card
-        # may be there after a reconnect, so names are not looked up in it.
-        self._sd_listing_is_current = False
+        # The connection that listing is of, or None once the card may have
+        # changed since. File names are only looked up in a good listing.
+        self._sd_listing_generation: Optional[int] = None
         # Tracks the most recently APPLIED network configuration so
         # ``network_configuration`` reads the live state without
         # round-tripping the device. Updated at the end of
@@ -3061,7 +3063,6 @@ class DaqifiStreamingDevice(DaqifiDevice):
     ) -> None:
         # A listing from an earlier session isn't a safe download length:
         # the card may have changed while disconnected.
-        self._sd_listing_is_current = False
         self._forget_sd_card_sizes()
         super().connect(retry_options)
 
@@ -3070,6 +3071,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
         super().disconnect()
 
     def _forget_sd_card_sizes(self) -> None:
+        # A new file can also take a name that was listed in a folder.
+        self._sd_listing_generation = None
         # Logging can grow a listed file, so sizes listed before or during a
         # recording aren't a safe download length; they come back with the
         # next listing taken while not logging.
@@ -3119,6 +3122,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 "stop logging first."
             )
 
+        generation = self._connect_generation
         self._stop_streaming_for_sd("request_sd_card_file_list")
 
         def _setup_list() -> None:
@@ -3149,7 +3153,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     )
 
         self._sd_card_files = files
-        self._sd_listing_is_current = True
+        self._sd_listing_generation = generation
 
     def get_sd_logging_state(self) -> bool:
         """Whether THIS session has the device logging to the SD card.
@@ -3417,6 +3421,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         if file_name is None or not file_name.strip():
             raise ValueError("file_name must not be empty.")
         _validate_sd_card_file_path(file_name)
+        generation = self._connect_generation
         operand, _ = self._resolve_sd_file(file_name)
 
         # Defensive: stop any active streaming before reusing the consumer.
@@ -3487,7 +3492,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     pass
 
         self._sd_card_files = files
-        self._sd_listing_is_current = True
+        self._sd_listing_generation = generation
         if self._is_logging_to_sd:
             self._forget_sd_card_sizes()
 
@@ -3513,6 +3518,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
         try:
             self.prepare_sd_interface()
+            self._forget_sd_card_sizes()
             self.send(scpi_commands.format_sd_card())
         finally:
             # Restore LAN — same finally pattern as get/delete/download.
@@ -3542,6 +3548,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 "stop logging first."
             )
 
+        generation = self._connect_generation
         self._stop_streaming_for_sd("get_sd_card_files")
 
         def _capture() -> List[str]:
@@ -3571,7 +3578,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     pass
 
         self._sd_card_files = files
-        self._sd_listing_is_current = True
+        self._sd_listing_generation = generation
         return tuple(files)
 
     @_exclusive_sd_operation
@@ -3597,11 +3604,13 @@ class DaqifiStreamingDevice(DaqifiDevice):
         (``.write(bytes) -> int``).
 
         ``file_name`` is the file's :attr:`~daqifi.sdcard.SdCardFileInfo.path`
-        or its bare name. A bare name is looked up in the last listing of this
-        connection, so it also reaches a file in a numbered folder
-        (``P001``, ...); if several folders have that name, ``ValueError``
-        lists their paths and nothing is sent. A name that is not in the
-        listing is sent as it is.
+        or its bare name. A bare name is looked up in the last listing, so it
+        also reaches a file in a numbered folder (``P001``, ...). If several
+        files have that name, the one directly in the SD directory is meant;
+        if that can't be told from the listing, ``ValueError`` names their
+        paths and nothing is sent. A name that is not in the listing is sent as
+        it is, and so is any name once a reconnect, a recording or a format has
+        outdated the listing.
 
         A file the device doesn't have raises
         :class:`~daqifi.exceptions.SdCardFileNotFoundException`. A download of
@@ -3663,13 +3672,13 @@ class DaqifiStreamingDevice(DaqifiDevice):
         try:
             bytes_written = _download()
             if bytes_written == 0:
-                errors = self._sd_download_errors()
+                errors = self._sd_download_errors(file_name)
                 if errors and not expected_size:
                     # They may be older than this download. The queue is empty
                     # now, so a second answer is this file's own.
                     bytes_written = _download()
                     if bytes_written == 0:
-                        errors = self._sd_download_errors()
+                        errors = self._sd_download_errors(file_name)
                 if bytes_written == 0:
                     check_empty_sd_download(file_name, expected_size, errors)
         finally:
@@ -3847,29 +3856,32 @@ class DaqifiStreamingDevice(DaqifiDevice):
             )
 
     def _resolve_sd_file(self, file_name: str) -> Tuple[str, Optional[int]]:
-        """What to send for ``file_name``, and its size in the last listing of
-        this connection, if it has one."""
-        found = (
-            find_listed_file(file_name, self._sd_card_files)
-            if self._sd_listing_is_current else None
-        )
-        if found is None:
+        """What to send for ``file_name``, and its size in the last listing, if
+        that listing is still good and has the file."""
+        if self._sd_listing_generation != self._connect_generation:
             return file_name, None
-        listed, below_directory = found
+        listed = find_listed_file(file_name, self._sd_card_files)
+        if listed is None:
+            return file_name, None
         version = FirmwareVersion.parse(self.metadata.firmware_version)
         if version is not None and version >= _SD_LISTED_PATH_SINCE:
             return listed.path, listed.size
-        return below_directory, listed.size
+        if file_name == listed.path or is_in_numbered_folder(listed.path):
+            # Without the SD directory, which this firmware puts in front.
+            return listed.path.partition("/")[2].lstrip("/") or file_name, listed.size
+        return file_name, listed.size
 
-    def _sd_download_errors(self) -> Optional[List[str]]:
+    def _sd_download_errors(self, file_name: str) -> Optional[List[str]]:
         """What the error queue says after a download of 0 bytes, or ``None``
-        if it can't tell."""
+        on firmware that reports nothing there."""
         if not sd_get_reports_open_failure(self.metadata.firmware_version):
             return None
         errors, confirmed_empty = self._pop_error_queue(
             _SD_EMPTY_DOWNLOAD_REPLY_TIMEOUT_MS
         )
-        return errors if errors or confirmed_empty else None
+        if not confirmed_empty:
+            raise_unexplained_empty_sd_download(file_name, errors)
+        return errors
 
     def _stop_streaming_for_sd(self, operation: str) -> None:
         """Stop the stream for an SD operation. It isn't started again: the

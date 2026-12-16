@@ -13,8 +13,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
   the file could not be reached by any name. `SdCardFileInfo.path` now has the
   path as the device lists it, and `download_sd_card_file`,
   `download_sd_card_file_to_temp` and `delete_sd_card_file` accept it. A bare
-  name is looked up in the last listing of this connection. If several folders
-  have it, `ValueError` names the paths and nothing is sent.
+  name is looked up in the last listing. If several files have it and none is
+  certainly in the SD directory itself, `ValueError` names the paths and nothing
+  is sent.
 - A file name with spaces is listed whole, and with its size.
 
 ### Behaviour changes
@@ -23,7 +24,7 @@ aims to follow [Semantic Versioning](https://semver.org/).
   (`sd_get_file`, `sd_get_file_binary`). After a download that brought nothing,
   the device's error queue is read: `-256` raises
   `SdCardFileNotFoundException`, another error `SdCardOperationException`, and
-  no error means that the file is empty. If the queue already held an error, the
+  no error means that the file is empty. No answer raises too. If the queue already held an error, the
   file is asked for a second time, so an older error is not blamed on it.
   Firmware before v3.9.0 reports nothing, so there such a download raises
   `SdCardOperationException` unless the last listing says the file is empty.

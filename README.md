@@ -341,8 +341,8 @@ finally:
 `download_sd_card_file()` and `delete_sd_card_file()`: once the SD directory has
 64 entries, the firmware (v3.8.0 and newer) records into folders `P001`, `P002`,
 ... in it, e.g. `DAQiFi/P001/log.csv`. A bare `f.file_name` works too if the last
-listing has only one file of that name; otherwise the call raises `ValueError`
-with the paths to choose from.
+listing has only one file of that name, or one of them directly in the SD
+directory; otherwise the call raises `ValueError` with the paths to choose from.
 
 Downloading a file that isn't on the card raises `SdCardFileNotFoundException`.
 Firmware before v3.9.0 doesn't say whether a file is missing or empty, so there
