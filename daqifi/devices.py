@@ -4317,6 +4317,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
                         if kind == "transfer_error":
                             raise SdCardTransferErrorException(file_name, value)
                         if kind == "mismatch" or not _is_eof_trailer(value):
+                            if _is_only_eof_marker(head):
+                                return 0  # nothing came; listed as < 15 bytes
                             raise IOError(
                                 f"SD card file {file_name!r}: {expected_size} bytes "
                                 "received but no end-of-file marker alone after "

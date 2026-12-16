@@ -225,9 +225,10 @@ def test_a_missing_file_is_an_error() -> None:
 
 
 def test_a_file_deleted_since_the_listing_is_an_error() -> None:
-    device, card = _device({"DAQiFi/a.csv": b"a" * 100, "DAQiFi/e.csv": b""})
+    sizes = (0, 1, 14, 15, 17, 100)  # the marker that comes instead has 15 bytes
+    device, card = _device({f"DAQiFi/{n}.csv": b"a" * n for n in sizes})
     card.files.clear()
-    for name in ("a.csv", "e.csv"):
+    for name in (f"{n}.csv" for n in sizes):
         with pytest.raises(SdCardFileNotFoundException):
             _download(device, name)
 
