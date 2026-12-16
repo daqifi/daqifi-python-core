@@ -268,6 +268,15 @@ def test_a_nested_sd_directory() -> None:
     assert list(card.files) == ["a/b/b/x.csv", "a/b/P001/y.csv"]
 
 
+def test_a_folder_when_the_card_root_is_the_sd_directory() -> None:
+    device, card = _device({"/a/x.csv": b"sub", "/y.csv": b"top"}, directory="")
+    with pytest.raises(ValueError, match="pass its path: /a/x.csv"):
+        device.delete_sd_card_file("x.csv")
+    assert _download(device, "y.csv")[0] == b"top"
+    device.delete_sd_card_file("y.csv")
+    assert card.asked == ["y.csv", "y.csv"] and list(card.files) == ["/a/x.csv"]
+
+
 @pytest.mark.parametrize("version, known", [
     ("3.7.0", True), ("3.7.0", False), ("3.8.0", True), ("3.8.0", False),
 ])
@@ -401,17 +410,18 @@ def test_another_device_on_the_same_object(first, second, call) -> None:
 
 def test_a_version_from_the_old_reader_is_not_taken_for_the_new_device() -> None:
     device, card = _device()
-    state = device._sd_state()
     discard = device._discard_consumer
+    states = []
 
     def _late_status(consumer):
         _report_version(device, "3.9.1")  # generation changed, old reader still on
+        states.append(device._sd_state())
         discard(consumer)
 
     device._discard_consumer = _late_status
     device.connect()  # without a disconnect()
     assert device._current_firmware_version() == ""
-    assert device._sd_state() != state
+    assert len(states) == 1 and device._sd_state() != states[0]
     with pytest.raises(FeatureNotSupportedError, match="initialize"):
         device.delete_sd_card_file("DAQiFi/P001/log.csv")
 
@@ -521,10 +531,9 @@ def test_paths_that_are_refused() -> None:
         "P001\\log.csv", 'P001/lo"g.csv', 'P0"01/log.csv', "P001/log.csv\n",
         "P0;1/log.csv",
     ):
-        with pytest.raises(ValueError):
-            _download(device, bad)
-        with pytest.raises(ValueError):
-            device.delete_sd_card_file(bad)
+        for call in ("download", "delete"):
+            with pytest.raises(ValueError, match="^file_name "):
+                _call(device, call, bad)
     assert card.asked == []
 
 

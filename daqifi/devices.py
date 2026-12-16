@@ -700,7 +700,6 @@ class DaqifiDevice:
         with self._state_lock:
             self._connect_generation += 1
             generation = self._connect_generation
-            self._firmware_version_is_current = False
 
         try:
             # Refuse to connect without a transport. Previously this
@@ -788,8 +787,10 @@ class DaqifiDevice:
                     # consumer for it was not yet published.
                     self._publish_link(stream, consumer)
                     self._transport_session = session
-                    # The old reader ran until just now and may have reported
-                    # the old device's version since the generation changed.
+                    # Here, not where the generation changes: the old reader ran
+                    # until just now, and could still report the old device's
+                    # version. The count makes sure that nothing looked up in
+                    # between is sent.
                     self._firmware_version_is_current = False
                     self._sd_changes += 1
                     # A fresh consumer has no message handlers yet; the
