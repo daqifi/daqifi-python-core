@@ -24,7 +24,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from itertools import takewhile
-from typing import IO, Any, Callable, Iterator, List, Optional, Sequence, Tuple
+from typing import IO, Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 _log = logging.getLogger(__name__)
 
