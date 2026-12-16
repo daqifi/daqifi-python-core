@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from daqifi._internal.proto.DaqifiOutMessage_pb2 import DaqifiOutMessage
-from daqifi.exceptions import DeviceNotConnectedError
+from daqifi.exceptions import DeviceNotConnectedError, SdCardListIncompleteException
 from daqifi.sdcard import END_OF_FILE_MARKER, SdCardFileInfo, parse_sd_card_file_list
 
 _spec = importlib.util.spec_from_file_location(
@@ -382,6 +382,19 @@ def test_a_name_with_dropped_characters_is_not_taken_for_another(altered, first,
     _refused(device, card, other, "characters that can't be read")
     assert _download(device, "DAQiFi/P001/caf.csv")[0] == b"two"
     assert card.asked == ["DAQiFi/P001/caf.csv"]
+
+
+def test_a_listing_that_failed_leaves_nothing_behind() -> None:
+    device, card = _device({"DAQiFi/P001/caf.csv": b"two"}, listed=False)
+    feed = card.feed
+    card.feed = lambda data: feed(
+        b"DAQiFi/P001/caf\x82.csv 3\r\n__END_OF_LIST__ INCOMPLETE\r\n"
+        if b"__END_OF_LIST__" in data else data)
+    with pytest.raises(SdCardListIncompleteException):
+        device.get_sd_card_files()
+    card.feed = feed
+    device.get_sd_card_files()
+    assert _download(device, "DAQiFi/P001/caf.csv")[0] == b"two"
 
 
 def test_dropped_characters_change_nothing_but_the_path() -> None:
