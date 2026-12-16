@@ -889,6 +889,16 @@ def sd_get_reports_open_failure(firmware_version: str) -> bool:
     return version is not None and version >= FirmwareVersion(3, 9, 0)
 
 
+def sd_takes_listed_path(firmware_version: str) -> bool:
+    """Whether a file can be named as ``SD:LISt?`` prints it, with the SD
+    directory in front: from firmware v3.8.0 on (firmware #747). Before, the
+    device puts that directory in front of every name."""
+    from .firmware.version import FirmwareVersion
+
+    version = FirmwareVersion.parse(firmware_version)
+    return version is not None and version >= FirmwareVersion(3, 8, 0)
+
+
 def raise_unexplained_empty_sd_download(
     file_name: str, errors: Sequence[str]
 ) -> None:
@@ -909,16 +919,16 @@ def check_empty_sd_download(
 ) -> None:
     """Raise unless a download of 0 bytes was an empty file.
 
-    ``errors`` is what the device's error queue held after it, or ``None`` on
-    firmware that reports nothing there.
+    ``errors`` is what the device's error queue held after it, oldest first, or
+    ``None`` on firmware that reports nothing there. The last one is this
+    download's: the device queues one for each file it can't open.
     """
     from ._internal import scpi as _scpi
     from .exceptions import SdCardFileNotFoundException, SdCardOperationException
 
     if errors:
-        for error in errors:
-            if _scpi.parse_system_error(error)[0] == -256:
-                raise SdCardFileNotFoundException(file_name, errors, error)
+        if _scpi.parse_system_error(errors[-1])[0] == -256:
+            raise SdCardFileNotFoundException(file_name, errors, errors[-1])
         raise SdCardOperationException(
             f"The device could not send SD card file {file_name!r}: {errors[-1]}",
             errors,

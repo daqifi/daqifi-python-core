@@ -33,8 +33,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
   (`sd_get_file`, `sd_get_file_binary`). After a download that brought nothing,
   the device's error queue is read: `-256` raises
   `SdCardFileNotFoundException`, another error `SdCardOperationException`, and
-  no error means that the file is empty. No answer raises too. If the queue already held an error, the
-  file is asked for a second time, so an older error is not blamed on it.
+  no error means that the file is empty. No answer raises too. An older error in
+  the queue is not blamed on the file: the last error counts, and if the file
+  isn't known to have content it is asked for a second time.
   Firmware before v3.9.0 reports nothing, so there such a download raises
   `SdCardOperationException` unless the last listing says the file is empty.
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device

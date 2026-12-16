@@ -78,6 +78,7 @@ from .sdcard import (
     parse_sd_card_file_list,
     raise_unexplained_empty_sd_download,
     sd_get_reports_open_failure,
+    sd_takes_listed_path,
 )
 from .transport import (
     HidLibraryTransport,
@@ -158,7 +159,11 @@ def _validate_sd_card_file_name(file_name: str) -> None:
 
 def _validate_sd_card_file_path(file_name: str) -> None:
     """As :func:`_validate_sd_card_file_name`, for a file already on the card:
-    it may be in a subfolder of the SD directory, named with ``/``."""
+    it may be in a subfolder of the SD directory, named with ``/``.
+
+    Not from the card root: firmware that takes a listed path (v3.8.0) lists
+    none like that, as it refuses ``/`` and an empty name for the SD directory.
+    """
     folders, _, name = file_name.rpartition("/")
     if folders and any(part in (".", "..") for part in folders.split("/")):
         raise ValueError(
@@ -353,9 +358,6 @@ _SD_STOP_ERROR_REPLY_TIMEOUT_MS = 10_000
 
 # Firmware that ends every SD listing with __END_OF_LIST__ (#794).
 _SD_LIST_MARKER_SINCE = FirmwareVersion(3, 8, 0)
-# SD:GET and SD:DELete accept a file as SD:LISt? prints it, with the SD
-# directory in front, since v3.8.0 (firmware #747). Before, only below it.
-_SD_LISTED_PATH_SINCE = FirmwareVersion(3, 8, 0)
 # SD file operations over WiFi/TCP (firmware #598/#599).
 _SD_OVER_WIFI_SINCE = FirmwareVersion(3, 7, 0)
 
@@ -3800,7 +3802,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     if bytes_written == 0:
                         errors = self._sd_download_errors(file_name, state)
                 if bytes_written == 0:
-                    check_empty_sd_download(file_name, expected_size, errors)
+                    # A caller's 0 doesn't show that the device has the file.
+                    check_empty_sd_download(
+                        file_name, expected_size or listed_size, errors
+                    )
         finally:
             if self.is_connected:
                 try:
@@ -3992,8 +3997,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         return self._sd_card_files if self._sd_listing_state == state else None
 
     def _takes_listed_sd_path(self) -> bool:
-        version = FirmwareVersion.parse(self._current_firmware_version())
-        return version is not None and version >= _SD_LISTED_PATH_SINCE
+        return sd_takes_listed_path(self._current_firmware_version())
 
     def _listed_sd_path(
         self, path: str, listing: Optional[Sequence[SdCardFileInfo]]
@@ -4044,7 +4048,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
             )
         if elsewhere and self._takes_listed_sd_path():
             return elsewhere[0].path, elsewhere[0].size
-        return file_name, elsewhere[0].size if elsewhere else None
+        # The device looks for it directly in the SD directory. That is not seen
+        # to be where the listed file is, so its 0 bytes don't show that the
+        # device found an empty file.
+        return file_name, (elsewhere[0].size or None) if elsewhere else None
 
     def _check_sd_file_to_delete(self, file_name: str, state: Tuple[int, int]) -> None:
         """Raise unless ``file_name``, sent as it is, can only reach the file

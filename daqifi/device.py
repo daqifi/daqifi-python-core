@@ -170,6 +170,8 @@ class NyquistDevice:
         # wrong answer from that getter and nothing else. It used to be an
         # enforced transfer boundary, which is what made staleness fatal.
         self._file_sizes: Dict[str, Optional[int]] = {}
+        # Whether that listing was of the SD directory, not of a given one.
+        self._file_sizes_of_sd_directory = False
         # ⛔ r10 :808 -- INVALIDATION GENERATION. Bumped by
         # _forget_sd_file_sizes; a listing captures it before its query and
         # publishes only if it has not moved. Without it the atomic publish
@@ -201,6 +203,8 @@ class NyquistDevice:
         # fetch on demand via :meth:`refresh_metadata` (e.g. after a
         # USB drop / reconnect).
         self._metadata: DeviceMetadata = DeviceMetadata()
+        # Whether its firmware version came from this connection.
+        self._metadata_version_is_current = False
         # Captured exception (if any) from the most recent best-
         # effort metadata refresh inside `_connect()`. Lets callers
         # observe an otherwise-silent SYSInfoPB? failure without
@@ -299,6 +303,7 @@ class NyquistDevice:
 
     def _open_and_initialize(self):
         """open(), then identify and set up the session (see _connect)."""
+        self._metadata_version_is_current = False
         # Open serial connection
         if not self._comm.open():
             cause = getattr(self._comm, "last_open_error", None)
@@ -572,6 +577,8 @@ class NyquistDevice:
                 f"(received {len(raw)} bytes; metadata cache unchanged)"
             )
         self._metadata.update_from_protobuf(metadata_msg)
+        if str(getattr(metadata_msg, "device_fw_rev", "") or "").strip():
+            self._metadata_version_is_current = True
         return self._metadata
 
     @property
@@ -934,6 +941,7 @@ class NyquistDevice:
         with self._file_sizes_lock:
             if self._file_sizes_generation == generation_at_entry:
                 self._file_sizes = sizes
+                self._file_sizes_of_sd_directory = not directory
         return files
 
     def sd_get_file_size(self, filename: str) -> int:
@@ -950,11 +958,10 @@ class NyquistDevice:
         """The last listing's size for ``filename``, or ``None`` if that
         listing did not state one or did not contain the file.
 
-        ⚠ READ ONLY BY :meth:`sd_get_file_size`, and by
-        :meth:`_download_sd_file` once a download has returned nothing. The
-        download used to pass this to the receiver as an enforced boundary;
-        that is gone with the legacy path's size logic (ruling FO A2), so a
-        wrong answer here never cuts or rejects a transfer that brought bytes.
+        ⚠ READ ONLY BY :meth:`sd_get_file_size`. The download used to pass
+        this to the receiver as an enforced boundary; that is gone with the
+        legacy path's size logic (ruling FO A2), so a wrong answer here is
+        now a wrong number rather than a rejected transfer.
 
         ⛔ EXACT KEY ONLY, and two softer rules were tried and removed.
         A listing stores what the device PRINTED -- ``DAQiFi/log.bin`` --
@@ -1136,6 +1143,37 @@ class NyquistDevice:
 
         return self._download_sd_file(filename, timeout, idle_reset=False)
 
+    def _reported_firmware_version(self) -> str:
+        """The version the device gave on this connection, or ``""``. Not
+        :attr:`firmware_version`: ``*IDN?`` has the board revision there."""
+        if not self._metadata_version_is_current:
+            return ""
+        return self._metadata.firmware_version
+
+    def _listed_size_after_empty_download(self, filename: str) -> Optional[int]:
+        """The size the last listing gives the file the device looked for, or
+        ``None`` if that can't be told.
+
+        A path counts only if the firmware takes it as listed. A bare name is
+        looked for directly in the SD directory, which is the first folder of
+        every path in a listing of it.
+        """
+        from .sdcard import sd_takes_listed_path
+
+        with self._file_sizes_lock:
+            if not self._file_sizes_of_sd_directory:
+                return None
+            sizes = self._file_sizes
+        if "/" in filename:
+            if not sd_takes_listed_path(self._reported_firmware_version()):
+                return None
+            return sizes.get(filename)
+        for path, size in sizes.items():
+            folder, _, name = path.rpartition("/")
+            if folder and "/" not in folder and name.casefold() == filename.casefold():
+                return size
+        return None
+
     def _download_sd_file(
         self, filename: str, timeout: float, idle_reset: bool,
     ) -> bytes:
@@ -1154,7 +1192,9 @@ class NyquistDevice:
             if content:
                 return content
             errors = self._sd_download_errors(filename)
-        check_empty_sd_download(filename, self._listed_size_for(filename), errors)
+        check_empty_sd_download(
+            filename, self._listed_size_after_empty_download(filename), errors
+        )
         return content
 
     def _sd_download_errors(self, filename: str) -> Optional[List[str]]:
@@ -1165,7 +1205,7 @@ class NyquistDevice:
             sd_get_reports_open_failure,
         )
 
-        if not sd_get_reports_open_failure(self.firmware_version):
+        if not sd_get_reports_open_failure(self._reported_firmware_version()):
             return None
         errors = self._comm.drain_errors()
         if errors and errors[-1].startswith("99999,"):
