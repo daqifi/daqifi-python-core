@@ -264,6 +264,33 @@ class SdCardTransferErrorException(SdCardOperationException):
         return (type(self), (self.file_name, self.bytes_received), self.__dict__)
 
 
+class SdCardFileNotFoundException(SdCardOperationException):
+    """The device has no file of that name or path, so nothing was downloaded.
+
+    The device ends such a download exactly as it ends an empty file. The
+    difference is the ``-256`` it leaves in the error queue, from firmware
+    v3.9.0 on (firmware #914). A file in a numbered folder (``P001``, ...) is
+    only found by its path: see :attr:`daqifi.sdcard.SdCardFileInfo.path`.
+    """
+
+    def __init__(self, file_name: str, raw_device_response, last_scpi_error=None):
+        super().__init__(
+            f"The device found no SD card file {file_name!r}. List the card and "
+            "pass the 'path' of the file; a bare name does not reach a file in a "
+            "subfolder.",
+            raw_device_response,
+            last_scpi_error,
+        )
+        self.file_name = file_name
+
+    def __reduce__(self):
+        return (
+            type(self),
+            (self.file_name, self.raw_device_response, self.last_scpi_error),
+            self.__dict__,
+        )
+
+
 class SdCardBusyException(SdCardOperationException):
     """Raised when an SD card operation cannot proceed because the SD
     card is busy (for example, the device is actively logging to it).

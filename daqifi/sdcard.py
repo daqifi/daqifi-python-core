@@ -828,30 +828,133 @@ def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
         # The end-of-listing marker is framing, not a file (#188).
         if _list_end_status(line) is not None:
             continue
-        # The firmware lists "<path> <size>" (sd_card_manager.c) — the
-        # first whitespace token is the path, a decimal second one the size.
+        # The firmware lists "<path> <size>" (sd_card_manager.c), and the
+        # path may contain spaces: a decimal last token is the size, and
+        # everything before it the path. With anything else behind the path,
+        # the path is the first token.
         size: Optional[int] = None
-        token_end = -1
-        for sep in (" ", "\t"):
-            idx = line.find(sep)
-            if idx > 0 and (token_end < 0 or idx < token_end):
-                token_end = idx
-        if token_end > 0:
-            rest = line[token_end:].split()
-            if len(rest) == 1 and rest[0].isascii() and rest[0].isdigit():
-                size = int(rest[0])
-            line = line[:token_end]
+        path = line
+        head, *last = line.rsplit(None, 1)
+        if last and last[0].isascii() and last[0].isdigit():
+            size = int(last[0])
+            path = line = head
+        else:
+            path = line = line.split(None, 1)[0]
         if line.lower().startswith(_DAQIFI_DIR_PREFIX):
             line = line[len(_DAQIFI_DIR_PREFIX):]
         file_name = os.path.basename(line.replace("\\", "/"))
         if not file_name.strip():
             continue
-        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in file_name):
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
             continue
         out.append(
-            SdCardFileInfo(file_name, _try_parse_log_filename_date(file_name), size)
+            SdCardFileInfo(
+                file_name, _try_parse_log_filename_date(file_name), size, path
+            )
         )
     return out
+
+
+#: A folder the firmware makes once the SD directory is full (firmware #689).
+_SD_NUMBERED_FOLDER_RE = re.compile(r"P\d{3,}", re.IGNORECASE)
+
+
+def _listed_directory(files: Sequence["SdCardFileInfo"]) -> str:
+    """The directory a listing is of, as far as its paths show it: the folder
+    all of them share. It is never a numbered folder, which the firmware does
+    not accept as its directory."""
+    parents = [f.path.split("/")[:-1] for f in files]
+    if not parents:
+        return ""
+    shared = parents[0]
+    for parent in parents[1:]:
+        same = 0
+        while same < min(len(shared), len(parent)) and shared[same] == parent[same]:
+            same += 1
+        shared = shared[:same]
+    while shared and _SD_NUMBERED_FOLDER_RE.fullmatch(shared[-1]):
+        shared = shared[:-1]
+    return "/".join(shared)
+
+
+def find_listed_file(
+    file_name: str, files: Sequence["SdCardFileInfo"]
+) -> Optional[Tuple["SdCardFileInfo", str]]:
+    """The entry of a listing that ``file_name`` means, with its path below the
+    listed directory, or ``None``.
+
+    A path, as listed or without the listed directory, means that file. So
+    does a bare name of a file directly in the directory, even if a numbered
+    folder has one of the same name. Any other bare name means the file that
+    has it, wherever it is.
+
+    Names are compared without case, as the card's file system does.
+
+    Raises:
+        ValueError: more than one file in subfolders has that bare name.
+    """
+    wanted = file_name.casefold()
+    directory = _listed_directory(files)
+    prefix = len(directory) + 1 if directory else 0
+    entries = [(f, f.path[prefix:].lstrip("/")) for f in files]
+    for entry in entries:
+        if entry[0].path.casefold() == wanted:
+            return entry
+    for entry in entries:
+        if entry[1].casefold() == wanted:
+            return entry
+    if "/" in file_name:
+        return None
+    named = [e for e in entries if e[0].file_name.casefold() == wanted]
+    if len(named) > 1:
+        raise ValueError(
+            f"More than one file on the SD card is named {file_name!r}. Pass the "
+            "path of the one you mean: " + ", ".join(f.path for f, _ in named)
+        )
+    return named[0] if named else None
+
+
+def sd_get_reports_open_failure(firmware_version: str) -> bool:
+    """Whether a download of a file the device can't open leaves an error in
+    the error queue: from firmware v3.9.0 on (firmware #914)."""
+    from .firmware.version import FirmwareVersion
+
+    version = FirmwareVersion.parse(firmware_version)
+    return version is not None and version >= FirmwareVersion(3, 9, 0)
+
+
+def check_empty_sd_download(
+    file_name: str, listed_size: Optional[int], errors: Optional[Sequence[str]]
+) -> None:
+    """Raise unless a download of 0 bytes was an empty file.
+
+    ``errors`` is what the device's error queue held after it, or ``None`` if
+    the queue can't tell (older firmware, or no answer).
+    """
+    from ._internal import scpi as _scpi
+    from .exceptions import SdCardFileNotFoundException, SdCardOperationException
+
+    if errors:
+        for error in errors:
+            if _scpi.parse_system_error(error)[0] == -256:
+                raise SdCardFileNotFoundException(file_name, errors, error)
+        raise SdCardOperationException(
+            f"The device could not send SD card file {file_name!r}: {errors[-1]}",
+            errors,
+            errors[-1],
+        )
+    if listed_size:
+        raise SdCardOperationException(
+            f"The device sent nothing for SD card file {file_name!r}, but the "
+            f"listing gives it {listed_size} bytes.",
+            (),
+        )
+    if errors is None and listed_size is None:
+        raise SdCardOperationException(
+            f"The device sent nothing for SD card file {file_name!r}. A missing "
+            "file and an empty one look the same here: list the card to find out.",
+            (),
+        )
 
 
 @dataclass(frozen=True)
@@ -861,17 +964,26 @@ class SdCardFileInfo:
     `created_date` is parsed from the filename when available; `None`
     if the parser couldn't extract it. `size` is the byte count the
     listing reported, `None` if it gave none.
+
+    `path` is the file as the device listed it, with its folder, e.g.
+    ``DAQiFi/P001/log.csv``. Pass it to the download and delete calls. Once the
+    SD directory has 64 entries, the firmware records into numbered folders
+    (firmware #689, v3.8.0), so `file_name` alone may not name one file. It is
+    `file_name` if nothing else was given.
     """
 
     file_name: str
     created_date: Optional[datetime] = None
     size: Optional[int] = None
+    path: str = ""
 
     def __post_init__(self) -> None:
         if self.file_name is None:
             raise TypeError("file_name must not be None")
         if not self.file_name.strip():
             raise ValueError("file_name must not be empty or whitespace")
+        if not self.path:
+            object.__setattr__(self, "path", self.file_name)
 
 
 @dataclass(frozen=True)

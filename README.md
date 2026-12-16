@@ -322,7 +322,7 @@ device = DaqifiDeviceFactory.connect_serial("/dev/ttyACM0")  # a COM port on Win
 try:
     files = device.get_sd_card_files()
     for f in files:
-        print(f.file_name, f.size)
+        print(f.path, f.size)
 except RuntimeError as e:
     print(f"Not possible right now: {e}")  # e.g. SD logging in progress
 except SdCardNotPresentException:
@@ -336,6 +336,18 @@ except SdCardOperationException as e:
 finally:
     device.disconnect()
 ```
+
+`f.path` is the file with its folder, as the device lists it. Pass it to
+`download_sd_card_file()` and `delete_sd_card_file()`: once the SD directory has
+64 entries, the firmware (v3.8.0 and newer) records into folders `P001`, `P002`,
+... in it, e.g. `DAQiFi/P001/log.csv`. A bare `f.file_name` works too if the last
+listing has only one file of that name; otherwise the call raises `ValueError`
+with the paths to choose from.
+
+Downloading a file that isn't on the card raises `SdCardFileNotFoundException`.
+Firmware before v3.9.0 doesn't say whether a file is missing or empty, so there
+a download that brings nothing raises `SdCardOperationException` unless the last
+listing says the file is empty.
 
 Listing, downloading and deleting refuse while this session is logging to
 the SD card; stop logging first. `is_logging_to_sd_card` and
@@ -565,6 +577,7 @@ Base + general:
 SD card operations (port of upstream PR #182):
 
 - **`SdCardOperationException`**: Base for SD card failures; carries the raw response lines
+- **`SdCardFileNotFoundException`**: the device has no file of that name or path (firmware v3.9.0 and newer)
 - **`SdCardBusyException`**: SD logging is in progress; stop it before the operation
 - **`SdCardNotPresentException`**: No card inserted
 - **`SdCardFilesystemException`**: Filesystem-level failure (corrupt, unreadable, etc.)

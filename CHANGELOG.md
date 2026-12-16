@@ -6,7 +6,27 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Files in the numbered folders of a full SD directory can be downloaded and
+  deleted (#287). Once the directory has 64 entries, firmware v3.8.0 and newer
+  records into `P001`, `P002`, ... in it; the listing dropped the folder, and
+  the file could not be reached by any name. `SdCardFileInfo.path` now has the
+  path as the device lists it, and `download_sd_card_file`,
+  `download_sd_card_file_to_temp` and `delete_sd_card_file` accept it. A bare
+  name is looked up in the last listing of this connection. If several folders
+  have it, `ValueError` names the paths and nothing is sent.
+- A file name with spaces is listed whole, and with its size.
+
 ### Behaviour changes
+- Downloading a file that isn't on the card raises instead of returning a
+  result of 0 bytes (#287), on `DaqifiStreamingDevice` and on `NyquistDevice`
+  (`sd_get_file`, `sd_get_file_binary`). After a download that brought nothing,
+  the device's error queue is read: `-256` raises
+  `SdCardFileNotFoundException`, another error `SdCardOperationException`, and
+  no error means that the file is empty. If the queue already held an error, the
+  file is asked for a second time, so an older error is not blamed on it.
+  Firmware before v3.9.0 reports nothing, so there such a download raises
+  `SdCardOperationException` unless the last listing says the file is empty.
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
   refuses the start, instead of returning as if logging had begun. It clears
   the error queue first with `*CLS` (which also clears the event status
@@ -33,6 +53,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
   Ordinary failures are unchanged: `close()`, then `ConnectionError`.
 
 ### Added
+- `SdCardFileInfo.path` and `SdCardFileNotFoundException` (a
+  `SdCardOperationException`), with `file_name` (#287).
 - `SerialInterface.release()`: close the port without writing to it.
 - `overwrite=False` on `start_sd_card_logging`, `set_sd_logging_file_name`
   and `NyquistDevice.sd_set_logging`. `True` sends

@@ -186,8 +186,14 @@ def test_clean_payload_matches_the_base(name, payload, base_output) -> None:
 
 
 def test_an_empty_payload_is_empty() -> None:
-    """Measured at ff4d699: ''. Nothing to strip, nothing to frame."""
-    assert _get(END_OF_FILE_MARKER) == ""
+    """Measured at ff4d699: ''. Nothing to strip, nothing to frame.
+
+    The listing has to say that the file is empty: a missing one sends the
+    same reply (#287)."""
+    device = NyquistDevice("COM41")
+    device._comm._serial = _Serial(END_OF_FILE_MARKER)
+    device._file_sizes = {"log.csv": 0}
+    assert device.sd_get_file("log.csv", timeout=1.0) == ""
 
 
 def test_the_transcribed_base_reproduces_every_measured_output() -> None:

@@ -950,10 +950,11 @@ class NyquistDevice:
         """The last listing's size for ``filename``, or ``None`` if that
         listing did not state one or did not contain the file.
 
-        ⚠ READ ONLY BY :meth:`sd_get_file_size`. The download used to pass
-        this to the receiver as an enforced boundary; that is gone with the
-        legacy path's size logic (ruling FO A2), so a wrong answer here is
-        now a wrong number rather than a rejected transfer.
+        ⚠ READ ONLY BY :meth:`sd_get_file_size`, and by
+        :meth:`_download_sd_file` once a download has returned nothing. The
+        download used to pass this to the receiver as an enforced boundary;
+        that is gone with the legacy path's size logic (ruling FO A2), so a
+        wrong answer here never cuts or rejects a transfer that brought bytes.
 
         ⛔ EXACT KEY ONLY, and two softer rules were tried and removed.
         A listing stores what the device PRINTED -- ``DAQiFi/log.bin`` --
@@ -1028,7 +1029,10 @@ class NyquistDevice:
         Retrieve file contents from SD card.
 
         Args:
-            filename: Name of file to retrieve
+            filename: The file as :meth:`sd_list_files` lists it, or its name
+                if it is directly in the SD directory. Once that directory has
+                64 entries, new recordings go to folders ``P001``, ``P002``,
+                ... in it, where a bare name does not find them.
             timeout: Maximum time to wait for file transfer (default: 30s).
                 Must be FINITE: a non-finite value raises ValueError, because
                 the read has no other bound (ruling HW A). One rare shape
@@ -1047,6 +1051,10 @@ class NyquistDevice:
         Raises:
             TimeoutError: no ``__END_OF_FILE__`` arrived within ``timeout``.
             RuntimeError: the serial port is not open.
+            SdCardFileNotFoundException: the device has no such file.
+            SdCardOperationException: nothing came, and it can't be told
+                whether the file is missing or empty (firmware before v3.9.0,
+                and the last listing doesn't say).
 
         ⚠ Does NOT raise ``SdCardTransferErrorException``. A file may
         legitimately contain ``__TRANSFER_ERROR__``, so this path stopped
@@ -1061,15 +1069,6 @@ class NyquistDevice:
         timeout = _require_finite_sd_timeout(timeout, "sd_get_file")
         if not self._comm.is_open():
             raise RuntimeError("Serial port not open")
-
-        # Send GET command
-        cmd = scpi_commands.get_sd_file(filename).data
-        cmd_bytes = (cmd + "\r").encode('ascii')
-        self._comm._serial.write(cmd_bytes)
-        # #263: bounded, no flush(); a stall raises SerialTimeoutException.
-        drain_output_bounded(
-            self._comm._serial,
-            getattr(self._comm, "send_drain_timeout", SEND_DRAIN_TIMEOUT_S))
 
         # ⛔ SAME RECEIVE AS THE BINARY SIBLING, and the sweeps that used to
         # be here are gone with it. This path removed the command text, the
@@ -1090,8 +1089,8 @@ class NyquistDevice:
         # SILENCE; delegating made it absolute, and a slow but progressing
         # text download then died at the 30 s default. The binary sibling
         # was absolute in the base and stays absolute.
-        return self._receive_sd_file(
-            filename, cmd, timeout, idle_reset=True,
+        return self._download_sd_file(
+            filename, timeout, idle_reset=True,
         ).decode("ascii", errors="ignore")
 
     def sd_get_file_binary(self, filename: str, timeout: float = 30.0) -> bytes:
@@ -1102,7 +1101,10 @@ class NyquistDevice:
         decoding) for binary integrity verification.
 
         Args:
-            filename: Name of file to retrieve
+            filename: The file as :meth:`sd_list_files` lists it, or its name
+                if it is directly in the SD directory. Once that directory has
+                64 entries, new recordings go to folders ``P001``, ``P002``,
+                ... in it, where a bare name does not find them.
             timeout: Maximum time to wait for file transfer (default: 30s).
                 Must be FINITE -- see the sibling ``sd_get_file`` and ruling
                 HW A. The same rare echo-prefix shape waits out the timeout
@@ -1115,6 +1117,8 @@ class NyquistDevice:
         Raises:
             TimeoutError: If __END_OF_FILE__ marker not received within timeout
             RuntimeError: If serial port not open
+            SdCardFileNotFoundException, SdCardOperationException: as
+                :meth:`sd_get_file`
 
         ⚠ Does NOT raise ``SdCardTransferErrorException`` -- see
         :meth:`sd_get_file`.
@@ -1130,6 +1134,45 @@ class NyquistDevice:
         if not self._comm.is_open():
             raise RuntimeError("Serial port not open")
 
+        return self._download_sd_file(filename, timeout, idle_reset=False)
+
+    def _download_sd_file(
+        self, filename: str, timeout: float, idle_reset: bool,
+    ) -> bytes:
+        """Ask for the file and return its bytes. An empty reply is returned
+        only for an empty file (see :func:`check_empty_sd_download`)."""
+        from .sdcard import check_empty_sd_download
+
+        content = self._request_sd_file(filename, timeout, idle_reset)
+        if content:
+            return content
+        errors = self._sd_download_errors()
+        if errors:
+            # They may be older than this download. The queue is empty now, so
+            # a second answer is this file's own.
+            content = self._request_sd_file(filename, timeout, idle_reset)
+            if content:
+                return content
+            errors = self._sd_download_errors()
+        check_empty_sd_download(filename, self._listed_size_for(filename), errors)
+        return content
+
+    def _sd_download_errors(self) -> Optional[List[str]]:
+        """What the error queue says after a download of 0 bytes, or ``None``
+        if it can't tell."""
+        from .sdcard import sd_get_reports_open_failure
+
+        if not sd_get_reports_open_failure(self.firmware_version):
+            return None
+        errors = self._comm.drain_errors()
+        if errors and errors[-1].startswith("99999,"):
+            # drain_errors' mark for a queue that never read empty.
+            return errors[:-1] or None
+        return errors
+
+    def _request_sd_file(
+        self, filename: str, timeout: float, idle_reset: bool,
+    ) -> bytes:
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
         cmd_bytes = (cmd + "\r").encode('ascii')
@@ -1139,7 +1182,7 @@ class NyquistDevice:
             self._comm._serial,
             getattr(self._comm, "send_drain_timeout", SEND_DRAIN_TIMEOUT_S))
 
-        return self._receive_sd_file(filename, cmd, timeout, idle_reset=False)
+        return self._receive_sd_file(filename, cmd, timeout, idle_reset)
 
     def _read_sd_response(
         self, timeout: float, idle_reset: bool, echo: bytes = b"",
@@ -1355,7 +1398,7 @@ class NyquistDevice:
         Delete a file from SD card.
 
         Args:
-            filename: Name of file to delete
+            filename: The file, as for :meth:`sd_get_file`
 
         Example:
             device.sd_delete_file("old_data.csv")
