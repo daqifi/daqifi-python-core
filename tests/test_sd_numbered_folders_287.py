@@ -128,6 +128,11 @@ def _device(files=CARD, version="3.9.1", listed=True, known=True, **kw):
         _report_version(device, version)
     device._SD_INTERFACE_SETTLE_DELAY_S = 0
     device._SD_DOWNLOAD_IDLE_TIMEOUT_S = 0.5
+    # A listing is read until nothing has come for 3 s. This card answers at once.
+    capture = device._execute_raw_text_capture
+    device._execute_raw_text_capture = (
+        lambda send_action, response_timeout_s: capture(send_action, 0.1)
+    )
     if listed:
         device.get_sd_card_files()
     return device, card
@@ -477,7 +482,7 @@ def test_a_listing_that_finishes_after_a_reconnect_is_not_used() -> None:
 
 @pytest.mark.parametrize("change", ["record", "format"])
 def test_a_listing_from_before_a_recording_or_format_is_not_used(change) -> None:
-    device, card = _device({"DAQiFi/P001/log.csv": b"old"})
+    device, card = _device({"DAQiFi/o.csv": b"o", "DAQiFi/P001/log.csv": b"old"})
     if change == "record":
         device.enable_sd_card_logging()
         device.disable_sd_card_logging()
