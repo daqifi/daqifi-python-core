@@ -343,7 +343,9 @@ directory has 64 entries, firmware v3.8.0 and newer records into folders `P001`,
 `f.path` to `download_sd_card_file()`. It has to be exactly a path from the last
 listing on this connection, and the device must have reported firmware v3.8.0 or
 later on it (`initialize()` asks for the version). Any other name with a folder
-raises `ValueError`. A bare `f.file_name` is sent as it is, and the device looks
+raises `ValueError`, and so does a path with characters outside ASCII. Firmware
+v3.8.0 to v3.9.1 can't return a file whose name is longer than 40 characters,
+`P001/` included; the download then raises `TimeoutError`. A bare `f.file_name` is sent as it is, and the device looks
 for it directly in the SD directory. Files in subfolders can't be deleted through
 this library yet. After setting another SD directory with a raw command, list the
 files again before downloading by path.

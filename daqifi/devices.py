@@ -74,6 +74,7 @@ from .sdcard import (
     SdCardTransferProgress,
     check_sd_card_listing,
     parse_sd_card_file_list,
+    split_listed_path,
 )
 from .transport import (
     HidLibraryTransport,
@@ -2946,6 +2947,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # Protocol contract). Updated by ``get_sd_card_files`` and
         # ``delete_sd_card_file`` (which re-LISTs after the delete).
         self._sd_card_files: List[SdCardFileInfo] = []
+        # Lines of the last listing capture that had characters dropped, as
+        # returned, and what each was with U+FFFD in their place.
+        self._sd_altered_lines: Dict[str, List[str]] = {}
         # The _connect_generation that listing is from.
         self._sd_listing_generation: Optional[int] = None
         # Tracks the most recently APPLIED network configuration so
@@ -3063,7 +3067,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # Logging can grow a listed file, so sizes listed before or during a
         # recording aren't a safe download length; they come back with the
         # next listing taken while not logging.
-        self._sd_card_files = [replace(f, size=None) for f in self._sd_card_files]
+        self._sd_card_files = [
+            replace(f, size=None, path_size=None) for f in self._sd_card_files
+        ]
 
     def disable_sd_card_logging(self) -> None:
         """Low-level helper — disable the SD storage SCPI module only.
@@ -3592,8 +3598,11 @@ class DaqifiStreamingDevice(DaqifiDevice):
         such as the numbered folders (``P001``, ...) firmware v3.8.0 and newer
         fills. It needs that firmware, and the device must have reported its
         version on this connection. Any other name with a folder raises
-        ``ValueError``. If the listing gives the path a size above 0 and the
-        download brings nothing, it raises.
+        ``ValueError``, and so does a path with characters outside ASCII. If
+        the listing gives the path a size above 0 and the download brings
+        nothing, it raises. Firmware v3.8.0 to v3.9.1 refuses a name longer
+        than 40 characters, counted from behind the SD directory
+        (``P001/...``); that download raises ``TimeoutError``.
 
         ``expected_size`` is the file's size; when omitted, the size from
         the last SD listing taken while not logging is used, if it has one.
@@ -3620,7 +3629,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         if self._is_logging_to_sd:
             raise RuntimeError("Cannot download files while logging to SD card.")
         if expected_size is None:
-            expected_size = listed.size if listed is not None else next(
+            expected_size = listed.path_size if listed is not None else next(
                 (f.size for f in self._sd_card_files if f.file_name == file_name), None
             )
         elif (
@@ -3658,12 +3667,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 except Exception:
                     pass
 
-        if bytes_written == 0 and listed is not None and listed.size:
+        if bytes_written == 0 and listed is not None and listed.path_size:
             # Only with expected_size=0 from the caller; otherwise the listed
             # size was expected, and the receiver has raised.
             raise IOError(
                 f"SD card file {file_name!r}: nothing received, but it is listed "
-                f"with {listed.size} bytes."
+                f"with {listed.path_size} bytes."
             )
         elapsed = timedelta(seconds=time.monotonic() - start_time)
         return SdCardDownloadResult(
@@ -3715,6 +3724,11 @@ class DaqifiStreamingDevice(DaqifiDevice):
         the connection's generation. Raises ``ValueError`` if the path can't be
         used, and says why."""
         _validate_sd_card_file_name(path.replace("/", ""))
+        if not path.isascii():
+            raise ValueError(
+                f"{path!r} has characters that can't be read from the listing or "
+                "sent, so the file can't be downloaded by its path."
+            )
         with self._state_lock:
             generation = self._connect_generation
             reported = self._reported_firmware_version
@@ -3927,6 +3941,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
             throw_if_sd_card_reported_error,
         )
 
+        self._sd_altered_lines = {}
         echoes = {m.data.strip() for m in sent}
         lines = [
             line for line in _strip_prompt_prefixes(
@@ -3977,7 +3992,16 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # an empty unmarked listing included (an empty directory).
         if marker_expected and sd_card_listing_status(listing) == "unterminated":
             raise SdCardListIncompleteException(lines, "no end-of-listing marker")
-        return parse_sd_card_file_list(listing)
+        files: List[SdCardFileInfo] = []
+        for line in listing:
+            # Without the dropped characters the path could be another file's.
+            altered = self._sd_altered_lines.get(line)
+            path = split_listed_path(altered.pop(0))[0] if altered else None
+            files.extend(
+                f if path is None else replace(f, path=path)
+                for f in parse_sd_card_file_list([line])
+            )
+        return files
 
     def _execute_raw_text_capture(
         self,
@@ -4016,14 +4040,14 @@ class DaqifiStreamingDevice(DaqifiDevice):
                         deadline = time.monotonic() + response_timeout_s
                 else:
                     time.sleep(self._SD_DOWNLOAD_POLL_INTERVAL_S)
-            text = buf.decode("ascii", errors="ignore")
+            text = buf.decode("ascii", errors="replace")
             # Split on either line terminator; drop empty entries and
             # the firmware ``DAQIFI>`` prompt that may precede the
             # first content line. C# uses ExecuteTextCommandAsync which
             # already strips the prompt — we have to do it here.
             lines: List[str] = []
-            for ln in text.replace("\r", "\n").split("\n"):
-                ln = ln.strip()
+            for raw in text.replace("\r", "\n").split("\n"):
+                ln = raw.encode("ascii", errors="ignore").decode("ascii").strip()
                 if not ln:
                     continue
                 # Drop a leading prompt: "DAQIFI>" or "DAQIFI> <content>".
@@ -4033,6 +4057,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
                         continue
                     ln = rest
                 lines.append(ln)
+                if not raw.isascii():
+                    self._sd_altered_lines.setdefault(ln, []).append(raw.strip())
             return lines
 
         return self._execute_raw_capture(_accumulate, pre_capture=send_action)

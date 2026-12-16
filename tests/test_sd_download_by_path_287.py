@@ -140,17 +140,18 @@ def _refused(device, card, name, why):
 # ---- the listing -----------------------------------------------------------
 
 
-@pytest.mark.parametrize("line, name, size, path", [
-    ("DAQiFi/P001/a.csv 12", "a.csv", 12, "DAQiFi/P001/a.csv"),
-    ("DAQiFi/a.csv\t12", "a.csv", 12, "DAQiFi/a.csv"),
-    ("a.csv", "a.csv", None, "a.csv"),
+@pytest.mark.parametrize("line, name, size, path, path_size", [
+    ("DAQiFi/P001/a.csv 12", "a.csv", 12, "DAQiFi/P001/a.csv", 12),
+    ("DAQiFi/a.csv\t12", "a.csv", 12, "DAQiFi/a.csv", 12),
+    ("a.csv", "a.csv", None, "a.csv", None),
     # file_name and size are read as before, also where that cuts a name short.
-    ("DAQiFi/my log.csv 12", "my", None, "DAQiFi/my log.csv"),
-    ("DAQiFi/my 7 12", "my", None, "DAQiFi/my 7"),
+    ("DAQiFi/my log.csv 12", "my", None, "DAQiFi/my log.csv", 12),
+    ("DAQiFi/my 7 12", "my", None, "DAQiFi/my 7", 12),
 ])
-def test_a_listed_file_has_its_path(line, name, size, path) -> None:
+def test_a_listed_file_has_its_path(line, name, size, path, path_size) -> None:
     (entry,) = parse_sd_card_file_list([line])
-    assert (entry.file_name, entry.size, entry.path) == (name, size, path)
+    assert (entry.file_name, entry.size) == (name, size)
+    assert (entry.path, entry.path_size) == (path, path_size)
 
 
 def test_an_entry_made_without_a_path_has_its_name_as_path() -> None:
@@ -167,7 +168,7 @@ def test_every_listed_file_is_downloaded_by_its_path(version) -> None:
     for entry in device.sd_card_files:
         got, result = _download(device, entry.path)
         assert got == files[entry.path] and result.file_name == entry.path
-        assert result.size_verified is (entry.size is not None)
+        assert result.size_verified
     assert card.asked == list(files)
 
 
@@ -323,14 +324,75 @@ def test_the_old_version_is_dropped_when_the_new_connection_is_there() -> None:
 # ---- nothing received ------------------------------------------------------
 
 
+@pytest.mark.parametrize("path", [LOG, "DAQiFi/P001/my log.csv"])
 @pytest.mark.parametrize("size", [1, 5, 14, 15, 16, 400])
 @pytest.mark.parametrize("kw", [{}, {"expected_size": 0}])
-def test_nothing_received_for_a_file_listed_with_content_raises(size, kw) -> None:
-    device, card = _device({LOG: b"x" * size})
+def test_nothing_received_for_a_file_listed_with_content_raises(size, kw, path) -> None:
+    device, card = _device({path: b"x" * size})
     card.files.clear()  # by another program
     with pytest.raises((IOError, TimeoutError)):
-        _download(device, LOG, **kw)
-    assert card.asked == [LOG]
+        _download(device, path, **kw)
+    assert card.asked == [path]
+
+
+def test_an_end_marker_inside_a_file_with_a_space_does_not_end_it() -> None:
+    path, content = "DAQiFi/P001/my log.bin", b"first\n__END_OF_FILE__\nlast\n"
+    device, card = _device({path: content})
+    feed = card.feed
+    whole = content + END_OF_FILE_MARKER
+    late = threading.Timer(0.6, lambda: feed(whole[21:]))  # after the settle time
+    card.feed = lambda data: (feed(data[:21]), late.start()) if data == whole else feed(data)
+    device._SD_DOWNLOAD_IDLE_TIMEOUT_S = 5
+    got, result = _download(device, path)
+    assert got == content and result.size_verified
+
+
+def test_a_recording_drops_the_size_of_a_path_too() -> None:
+    device, card = _device()
+    device.enable_sd_card_logging()
+    device.disable_sd_card_logging()
+    card.files[LOG] += b", and more since"
+    got, result = _download(device, LOG)
+    assert got == card.files[LOG] and not result.size_verified
+
+
+# ---- characters outside ASCII ----------------------------------------------
+
+
+@pytest.mark.parametrize("call", ["get", "request", "delete"])
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize("altered", [b"caf\x82.csv 3", b"caf\xc3\xa9.csv 3", b"caf\x82.csv 33"])
+def test_a_name_with_dropped_characters_is_not_taken_for_another(altered, first, call) -> None:
+    """The listing is read as ASCII. Two names can then look the same."""
+    device, card = _device({"DAQiFi/P001/caf.csv": b"two", "DAQiFi/o.csv": b"o"}, listed=False)
+    lines = [b"DAQiFi/P001/caf.csv 3", b"DAQiFi/P001/" + altered]
+    lines = b"\r\n".join([*(lines if first else lines[::-1]), b"__END_OF_LIST__ OK", b""])
+    feed = card.feed
+    card.feed = lambda data: feed(lines if b"__END_OF_LIST__" in data else data)
+    if call == "get":
+        device.get_sd_card_files()
+    elif call == "request":
+        device.request_sd_card_file_list()
+    else:
+        device.delete_sd_card_file("o.csv")
+    card.asked.clear()
+    paths = [f.path for f in device.sd_card_files]
+    paths.remove("DAQiFi/P001/caf.csv")
+    (other,) = paths
+    _refused(device, card, other, "characters that can't be read")
+    assert _download(device, "DAQiFi/P001/caf.csv")[0] == b"two"
+    assert card.asked == ["DAQiFi/P001/caf.csv"]
+
+
+def test_dropped_characters_change_nothing_but_the_path() -> None:
+    device, card = _device({}, listed=False)
+    feed = card.feed
+    card.feed = lambda data: feed(
+        b"\xff\xfe\r\n\x82DAQiFi/caf\x82.csv 3\r\n\x82__END_OF_LIST__ OK\r\n"
+        if b"__END_OF_LIST__" in data else data)
+    (entry,) = device.get_sd_card_files()
+    assert (entry.file_name, entry.size) == ("caf.csv", 3)
+    assert entry.path == "\ufffdDAQiFi/caf\ufffd.csv"
 
 
 def test_the_size_is_the_one_listed_for_this_path() -> None:
