@@ -192,7 +192,8 @@ def test_an_empty_payload_is_empty() -> None:
     same reply (#287)."""
     device = NyquistDevice("COM41")
     device._comm._serial = _Serial(END_OF_FILE_MARKER)
-    device._file_sizes = {"log.csv": 0}
+    device._comm.send_command = lambda cmd: "DAQiFi/log.csv 0\r\n__END_OF_LIST__ OK"
+    device.sd_list_files()
     assert device.sd_get_file("log.csv", timeout=1.0) == ""
 
 
