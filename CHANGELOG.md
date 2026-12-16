@@ -7,16 +7,19 @@ aims to follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
-- Files in the numbered folders of a full SD directory can be downloaded and
-  deleted on `DaqifiStreamingDevice` (#287). Once the directory has 64 entries,
+- Files in the numbered folders of a full SD directory can be downloaded on
+  `DaqifiStreamingDevice` (#287). Once the directory has 64 entries,
   firmware v3.8.0 and newer records into `P001`, `P002`, ... in it; the listing
-  dropped the folder, and the file could not be reached by any name. `SdCardFileInfo.path` now has the
-  path as the device lists it, and `download_sd_card_file`,
-  `download_sd_card_file_to_temp` and `delete_sd_card_file` accept it, exactly
+  dropped the folder, and the file could not be reached by any name.
+  `SdCardFileInfo.path` now has the path as the device lists it, and
+  `download_sd_card_file` and `download_sd_card_file_to_temp` accept it, exactly
   as listed and only with a current listing; anything else with a folder raises
-  `ValueError`. A download also finds a bare name in a subfolder if only one
-  listed file has it. A delete never does: it raises `ValueError` with the path.
-- Files in subfolders can't be reached on firmware before v3.8.0, which reads a
+  `ValueError`. A bare name is also found in a subfolder if only one listed file
+  has it.
+- Files in subfolders still can't be deleted through this library.
+  `delete_sd_card_file` refuses a name with a folder, as before, and now also a
+  bare name that is only listed in a subfolder, with a `ValueError` that says so.
+- Files in subfolders can't be downloaded on firmware before v3.8.0, which reads a
   name with a folder differently: such a name raises
   `FeatureNotSupportedError`. Update the firmware. The same error comes until
   the device has reported its version on this connection.

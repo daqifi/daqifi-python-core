@@ -339,8 +339,8 @@ finally:
 
 `f.path` is the file with its folder, as the device lists it. Once the SD
 directory has 64 entries, the firmware (v3.8.0 and newer) records into folders
-`P001`, `P002`, ... in it, e.g. `DAQiFi/P001/log.csv`. To download or delete such
-a file, pass `f.path` to `download_sd_card_file()` or `delete_sd_card_file()`:
+`P001`, `P002`, ... in it, e.g. `DAQiFi/P001/log.csv`. To download such a file,
+pass `f.path` to `download_sd_card_file()`:
 
 - The path has to be exactly as listed. Parts of it, such as `P001/log.csv`,
   raise `ValueError`.
@@ -355,8 +355,12 @@ a file, pass `f.path` to `download_sd_card_file()` or `delete_sd_card_file()`:
 A bare `f.file_name` means the file directly in the SD directory, on every
 firmware. From v3.8.0 on, `download_sd_card_file()` also finds it in a subfolder
 if the current listing has only one file of that name; if several subfolders have
-it, it raises `ValueError` with the paths. `delete_sd_card_file()` never looks in
-subfolders: it raises `ValueError` with the path to pass.
+it, it raises `ValueError` with the paths.
+
+Files in subfolders can't be deleted through this library yet.
+`delete_sd_card_file()` takes only the bare name of a file directly in the SD
+directory, and raises `ValueError` for a name with a folder or one that is only
+listed in a subfolder.
 
 Downloading a file that isn't on the card raises `SdCardFileNotFoundException`.
 Firmware before v3.9.0 doesn't say whether a file is missing or empty, so there

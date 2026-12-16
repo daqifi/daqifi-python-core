@@ -557,9 +557,10 @@ class DaqifiDevice:
         self._connect_generation = 0
         # Counts what may have outdated an SD listing on this connection.
         self._sd_changes = 0
-        # Whether metadata.firmware_version came from this connection. The
-        # metadata itself is kept over a reconnect.
-        self._firmware_version_is_current = False
+        # The version the device on this connection reported. Not
+        # metadata.firmware_version, which is kept over a reconnect and which a
+        # late message from the connection before can still change.
+        self._reported_firmware_version = ""
         self._text_exchange_lock_owner: Optional[int] = None
         # The thread currently inside a CAPTURE, if any -- text or raw.
         # ⛔ PER THREAD, not a device-wide flag: _exclusive_sd_operation
@@ -789,11 +790,11 @@ class DaqifiDevice:
                     # consumer for it was not yet published.
                     self._publish_link(stream, consumer)
                     self._transport_session = session
-                    # Here, not where the generation changes: the old reader ran
-                    # until just now, and could still report the old device's
+                    # Here, not where the generation changes: the old consumer
+                    # was still installed then, and could report the old device's
                     # version. The count makes sure that nothing looked up in
                     # between is sent.
-                    self._firmware_version_is_current = False
+                    self._reported_firmware_version = ""
                     self._sd_changes += 1
                     # A fresh consumer has no message handlers yet; the
                     # caller's initialize() must register them again.
@@ -1097,9 +1098,7 @@ class DaqifiDevice:
     def _current_firmware_version(self) -> str:
         """The version this connection's device reported, or ``""``."""
         with self._state_lock:
-            if not self._firmware_version_is_current:
-                return ""
-            return self.metadata.firmware_version
+            return self._reported_firmware_version
 
     def _write_message(self, message: Any) -> None:
         """Put ``message`` on the wire. :meth:`send`'s body, once the
@@ -2646,11 +2645,13 @@ class DaqifiDevice:
 
     def _on_status_message_received(self, message: Any) -> None:
         # Fill metadata, populate channels, fan out to subscribers.
+        version = str(getattr(message, "device_fw_rev", "") or "").strip()
+        with self._state_lock:
+            # A reader that outlived its connection reports another device.
+            if version and self._on_consumer_thread():
+                self._reported_firmware_version = version
         try:
             self._metadata.update_from_protobuf(message)
-            if str(getattr(message, "device_fw_rev", "") or "").strip():
-                with self._state_lock:
-                    self._firmware_version_is_current = True
         except Exception:
             _log.warning(
                 "device %s: status message did not update metadata",
@@ -3499,15 +3500,11 @@ class DaqifiStreamingDevice(DaqifiDevice):
     def delete_sd_card_file(self, file_name: str) -> None:
         """Delete ``file_name`` from the SD card and refresh the cache.
 
-        ``file_name`` goes to the device exactly as given, and is either
-
-        - the file's :attr:`~daqifi.sdcard.SdCardFileInfo.path`, exactly as in
-          the current listing (firmware v3.8.0 or later), or
-        - the bare name of a file directly in the SD directory. If the current
-          listing has that name only in a subfolder, ``ValueError`` names the
-          path to use.
-
-        When a name with a folder is refused, see :meth:`download_sd_card_file`.
+        ``file_name`` is the bare name of a file directly in the SD directory.
+        Files in subfolders, e.g. in a numbered folder (``P001``, ...), can't be
+        deleted through this library yet: a name with a folder raises
+        ``ValueError``, and so does a bare name that the current listing has only
+        in a subfolder.
 
         Validates the filename, switches the SPI bus to the SD interface,
         sends the DELete + LIST? pair via the raw-capture path, and
@@ -3528,7 +3525,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
             raise RuntimeError("Cannot delete files while logging to SD card.")
         if file_name is None or not file_name.strip():
             raise ValueError("file_name must not be empty.")
-        _validate_sd_card_file_path(file_name)
+        if "/" in file_name:
+            raise ValueError(
+                f"file_name must be a bare name, not {file_name!r}. This library "
+                "can't delete files in subfolders of the SD directory yet."
+            )
+        _validate_sd_card_file_name(file_name)
         state = self._sd_state()
         self._check_sd_file_to_delete(file_name, state)
 
@@ -4057,19 +4059,17 @@ class DaqifiStreamingDevice(DaqifiDevice):
         return file_name, size or None
 
     def _check_sd_file_to_delete(self, file_name: str, state: Tuple[int, int]) -> None:
-        """Raise unless ``file_name``, sent as it is, can only reach the file
-        it names."""
-        listing = self._sd_listing(state)
-        if "/" in file_name:
-            self._listed_sd_path(file_name, listing)
-            return
-        in_directory, elsewhere = find_listed_name(file_name, listing or ())
+        """Raise if this bare name is only listed in a subfolder."""
+        in_directory, elsewhere = find_listed_name(
+            file_name, self._sd_listing(state) or ()
+        )
         # Older firmware can't reach a subfolder. It is not told apart from a
         # nested SD directory here, and the device refuses what it doesn't find.
         if in_directory is None and elsewhere and self._takes_listed_sd_path():
             raise ValueError(
-                f"{file_name!r} is only listed in a folder. To delete it, pass "
-                "its path: " + ", ".join(f.path for f in elsewhere)
+                f"{file_name!r} is only listed in a subfolder: "
+                + ", ".join(f.path for f in elsewhere)
+                + ". This library can't delete files in subfolders yet."
             )
 
     def _sd_download_errors(

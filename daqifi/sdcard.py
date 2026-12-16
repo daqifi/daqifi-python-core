@@ -957,7 +957,7 @@ class SdCardFileInfo:
     listing reported, `None` if it gave none.
 
     `path` is the file as the device listed it, with its folder, e.g.
-    ``DAQiFi/P001/log.csv``. Pass it to the download and delete calls. Once the
+    ``DAQiFi/P001/log.csv``. Pass it to the download calls. Once the
     SD directory has 64 entries, the firmware records into numbered folders
     (firmware #689, v3.8.0), so `file_name` alone may not name one file. It is
     `file_name` if nothing else was given.
