@@ -337,18 +337,25 @@ finally:
     device.disconnect()
 ```
 
-`f.path` is the file with its folder, as the device lists it. Pass it to
-`download_sd_card_file()` and `delete_sd_card_file()`: once the SD directory has
-64 entries, the firmware (v3.8.0 and newer) records into folders `P001`, `P002`,
-... in it, e.g. `DAQiFi/P001/log.csv`. A bare `f.file_name` works too if the last
-listing has only one file of that name, or one of them directly in the SD
-directory; otherwise the call raises `ValueError` with the paths to choose from.
+`f.path` is the file with its folder, as the device lists it. Once the SD
+directory has 64 entries, the firmware (v3.8.0 and newer) records into folders
+`P001`, `P002`, ... in it, e.g. `DAQiFi/P001/log.csv`. To download or delete such
+a file, pass `f.path` to `download_sd_card_file()` or `delete_sd_card_file()`:
 
-Firmware before v3.8.0 reads a name with a folder differently. There, or if the
-firmware version is unknown, such a name is used only if the last listing shows
-for certain which folder is the SD directory; otherwise the call raises
-`FeatureNotSupportedError` and sends nothing. The same goes for a name with a
-folder when there is no current listing.
+- The path has to be exactly as listed. Parts of it, such as `P001/log.csv`,
+  raise `ValueError`.
+- The listing has to be current. List the files again after a reconnect, a
+  recording, a format, a started stream, or a raw command that changes the SD
+  directory or its files. Changes made by another program are not noticed.
+- Files in subfolders can't be reached on firmware before v3.8.0. There every
+  name with a folder raises `FeatureNotSupportedError`; update the firmware. The
+  same error comes if the device has not reported its version on this
+  connection; `initialize()` asks for it.
+
+A bare `f.file_name` means the file directly in the SD directory, on every
+firmware. `download_sd_card_file()` also finds it in a subfolder if the current
+listing has only one file of that name. `delete_sd_card_file()` never does that:
+it raises `ValueError` with the path to pass.
 
 Downloading a file that isn't on the card raises `SdCardFileNotFoundException`.
 Firmware before v3.9.0 doesn't say whether a file is missing or empty, so there

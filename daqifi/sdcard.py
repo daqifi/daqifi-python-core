@@ -855,68 +855,29 @@ def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
     return out
 
 
-#: A folder the firmware makes once the SD directory is full (firmware #689).
-_SD_NUMBERED_FOLDER_RE = re.compile(r"P\d{3,}", re.IGNORECASE)
-
-
-def find_listed_file(
+def find_listed_name(
     file_name: str, files: Sequence["SdCardFileInfo"]
-) -> Optional["SdCardFileInfo"]:
-    """The entry of a listing that ``file_name`` means, or ``None``.
+) -> Tuple[Optional["SdCardFileInfo"], List["SdCardFileInfo"]]:
+    """Files of a listing with this bare name: the one directly in the SD
+    directory, and the others.
 
-    That is the file with this path, or else the only one whose path ends in
-    it. If several do, one directly in the SD directory is meant, as the device
-    would take it. A listing doesn't say which folder is the SD directory, but
-    every path in it starts there, so a path with a single folder shows it.
+    A listing doesn't say which folders are the SD directory, but every path in
+    it starts there, so a file with a single folder is directly in it. With a
+    nested SD directory (``a/b``) that can't be seen, and all are "others".
 
     Names are compared without case, as the card's file system does.
-
-    Raises:
-        ValueError: several files match, and none of them is certain.
     """
-    wanted = file_name.casefold()
+    in_directory = None
+    others = []
     for f in files:
-        if f.path.casefold() == wanted:
-            return f
-    matches = [f for f in files if f.path.casefold().endswith("/" + wanted)]
-    if len(matches) > 1:
-        depth = 1 + wanted.count("/")
-        in_directory = [
-            f for f in matches
-            if not f.path.startswith("/")
-            and len([part for part in f.path.split("/") if part]) == 1 + depth
-        ]
-        if len(in_directory) != 1:
-            raise ValueError(
-                f"More than one file on the SD card matches {file_name!r}. Pass "
-                "the path of the one you mean: " + ", ".join(f.path for f in matches)
-            )
-        matches = in_directory
-    return matches[0] if matches else None
-
-
-def path_inside_sd_directory(
-    path: str, files: Sequence["SdCardFileInfo"]
-) -> Optional[str]:
-    """``path``, from the listing ``files``, without the SD directory, or
-    ``None`` unless that is certain and means the same on every firmware.
-
-    Firmware before v3.8.0 puts the SD directory in front of every name; later
-    firmware first takes it off a name that starts with it. A listing doesn't
-    say which folders are the SD directory, but every path in it starts there:
-    if all of them share only their first folder, that is it.
-    """
-    if any(f.path.startswith("/") for f in files):
-        return None
-    folders = [
-        [part.casefold() for part in f.path.split("/")[:-1] if part] for f in files
-    ]
-    if len(os.path.commonprefix(folders)) != 1:
-        return None
-    directory, *inside = [part for part in path.split("/") if part]
-    if inside[0].casefold() == directory.casefold():
-        return None
-    return "/".join(inside)
+        if f.file_name.casefold() != file_name.casefold():
+            continue
+        folders = [part for part in f.path.split("/")[:-1] if part]
+        if len(folders) + f.path.startswith("/") <= 1:
+            in_directory = f
+        else:
+            others.append(f)
+    return in_directory, others
 
 
 def sd_get_reports_open_failure(firmware_version: str) -> bool:

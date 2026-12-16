@@ -74,8 +74,7 @@ from .sdcard import (
     SdCardTransferProgress,
     check_empty_sd_download,
     check_sd_card_listing,
-    find_listed_file,
-    path_inside_sd_directory,
+    find_listed_name,
     parse_sd_card_file_list,
     raise_unexplained_empty_sd_download,
     sd_get_reports_open_failure,
@@ -172,17 +171,44 @@ def _validate_sd_card_file_path(file_name: str) -> None:
         _validate_sd_card_file_name(folders.replace("/", ""))
 
 
-def _folder_not_supported(file_name: str, firmware_version: str) -> FeatureNotSupportedError:
-    return FeatureNotSupportedError(
-        f"Can't tell which file on the SD card {file_name!r} is: names with a "
-        "folder need firmware v3.8.0 or later, or a current listing that shows "
-        "which folder is the SD directory. This device reports "
-        f"{firmware_version or 'no firmware version'}."
-    )
+class _NotSentError(Exception):
+    """A command that depends on an earlier state of the device was not sent."""
 
 
-class _ConnectionReplacedError(DeviceNotConnectedError):
-    """A command meant for one connection was not sent: another took its place."""
+class _ConnectionReplacedError(_NotSentError, DeviceNotConnectedError):
+    """... another connection took the place of the one it was meant for."""
+
+
+class _SdCardChangedError(_NotSentError, RuntimeError):
+    """... another command may have changed the SD card or its directory."""
+
+
+_SCPI_STRING_RE = re.compile(rb"\"[^\"]*(?:\"|$)|'[^']*(?:'|$)")
+# Commands after which an SD listing may no longer hold: another SD directory,
+# or other files in it. Full and short form; ``S`` is the short form of
+# ``StartStreamData``.
+_SD_CHANGING_NODES = frozenset(
+    b"DIRECTORY DIR FORMAT FOR DELETE DEL FILE START STARTSTREAMDATA S "
+    b"BENCHMARK BENCH REBOOT RE *RST".split()
+)
+
+
+def _may_change_sd_files(data: bytes) -> bool:
+    """Whether a command line may outdate a listing of the SD card.
+
+    Looks at every word of it, whatever is joined with ``;``, so it also says
+    yes to a few lines that change nothing.
+    """
+    line = _SCPI_STRING_RE.sub(b" STRING ", data).upper()
+    nodes = re.split(rb"[:;,\s]+", line)
+    for before, node, after in zip([b""] + nodes, nodes, nodes[1:] + [b""]):
+        if node in (b"LIST?", b"LIS?") and after:
+            return True  # takes the directory it lists as the new one
+        if node in (b"FORMAT", b"FOR") and before in (b"STREAM", b"STR"):
+            continue  # the format of the stream
+        if node in _SD_CHANGING_NODES:
+            return True
+    return False
 
 
 _DEFAULT_BAUD_RATE = 9600
@@ -527,6 +553,11 @@ class DaqifiDevice:
         # overtaken by a nested reconnect (say, from a Lost handler) steps
         # aside even when both ended up on the same transport session.
         self._connect_generation = 0
+        # Counts what may have outdated an SD listing on this connection.
+        self._sd_changes = 0
+        # Whether metadata.firmware_version came from this connection. The
+        # metadata itself is kept over a reconnect.
+        self._firmware_version_is_current = False
         self._text_exchange_lock_owner: Optional[int] = None
         # The thread currently inside a CAPTURE, if any -- text or raw.
         # ⛔ PER THREAD, not a device-wide flag: _exclusive_sd_operation
@@ -669,6 +700,7 @@ class DaqifiDevice:
         with self._state_lock:
             self._connect_generation += 1
             generation = self._connect_generation
+            self._firmware_version_is_current = False
 
         try:
             # Refuse to connect without a transport. Previously this
@@ -756,6 +788,10 @@ class DaqifiDevice:
                     # consumer for it was not yet published.
                     self._publish_link(stream, consumer)
                     self._transport_session = session
+                    # The old reader ran until just now and may have reported
+                    # the old device's version since the generation changed.
+                    self._firmware_version_is_current = False
+                    self._sd_changes += 1
                     # A fresh consumer has no message handlers yet; the
                     # caller's initialize() must register them again.
                     self._is_initialized = False
@@ -1036,12 +1072,31 @@ class DaqifiDevice:
             self._raise_if_delivery_faulted("send")
             self._write_message(message)
 
-    def _send_on_connection(self, message: Any, generation: int) -> None:
-        """:meth:`send`, but only on the connection with this generation.
-        On another one it raises :class:`_ConnectionReplacedError` and nothing
-        goes out: a file name looked up for one card must not reach another."""
+    def _sd_state(self) -> Tuple[int, int]:
+        """Which connection this is, and how often the SD card may have changed
+        on it. What was found out about the card holds while this is equal."""
+        with self._state_lock:
+            return self._connect_generation, self._sd_changes
+
+    def _send_if_unchanged(self, message: Any, state: Tuple[int, int]) -> None:
+        """:meth:`send`, but only while :meth:`_sd_state` is still ``state``.
+        Otherwise it raises a :class:`_NotSentError` and nothing goes out: a
+        file name looked up for one card or directory must not reach another."""
+        message.only_in_sd_state = state
+        self.send(message)
+
+    def _send_on_connection(self, message: Any, generation: Optional[int]) -> None:
+        """:meth:`send`, but only on the connection with this generation, if
+        one is given. Otherwise it raises :class:`_ConnectionReplacedError`."""
         message.only_on_generation = generation
         self.send(message)
+
+    def _current_firmware_version(self) -> str:
+        """The version this connection's device reported, or ``""``."""
+        with self._state_lock:
+            if not self._firmware_version_is_current:
+                return ""
+            return self.metadata.firmware_version
 
     def _write_message(self, message: Any) -> None:
         """Put ``message`` on the wire. :meth:`send`'s body, once the
@@ -1100,11 +1155,24 @@ class DaqifiDevice:
             transport = self._transport
             link = self._link
             stream, consumer = link if link is not None else (None, None)
-        if getattr(message, "only_on_generation", generation) != generation:
-            raise _ConnectionReplacedError(
-                "The message was not sent: the device was reconnected since "
-                "the operation began."
+            wanted = getattr(message, "only_in_sd_state", None)
+            wanted_generation = (
+                wanted[0] if wanted is not None
+                else getattr(message, "only_on_generation", None)
             )
+            if wanted_generation not in (None, generation):
+                raise _ConnectionReplacedError(
+                    "The message was not sent: the device was reconnected since "
+                    "the operation began."
+                )
+            if wanted is not None and wanted[1] != self._sd_changes:
+                raise _SdCardChangedError(
+                    "The message was not sent: another command may have changed "
+                    "the SD card since the operation began. List the files again."
+                )
+            # Before the write: one that fails part-way may have arrived.
+            if _may_change_sd_files(data):
+                self._sd_changes += 1
         if stream is None:
             if self._shutting_down_since(transport, generation, None):
                 raise DeviceNotConnectedError(
@@ -2577,6 +2645,9 @@ class DaqifiDevice:
         # Fill metadata, populate channels, fan out to subscribers.
         try:
             self._metadata.update_from_protobuf(message)
+            if str(getattr(message, "device_fw_rev", "") or "").strip():
+                with self._state_lock:
+                    self._firmware_version_is_current = True
         except Exception:
             _log.warning(
                 "device %s: status message did not update metadata",
@@ -2981,9 +3052,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # Protocol contract). Updated by ``get_sd_card_files`` and
         # ``delete_sd_card_file`` (which re-LISTs after the delete).
         self._sd_card_files: List[SdCardFileInfo] = []
-        # The connection that listing is of, or None once the card may have
-        # changed since. File names are only looked up in a good listing.
-        self._sd_listing_generation: Optional[int] = None
+        # The _sd_state() that listing is of. File names are only looked up in
+        # it while that is still the state.
+        self._sd_listing_state: Optional[Tuple[int, int]] = None
+        self._sd_listing_requested_in: Optional[Tuple[int, int]] = None
         # Tracks the most recently APPLIED network configuration so
         # ``network_configuration`` reads the live state without
         # round-tripping the device. Updated at the end of
@@ -3097,7 +3169,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
     def _forget_sd_card_sizes(self) -> None:
         # A new file can also take a name that was listed in a folder.
-        self._sd_listing_generation = None
+        with self._state_lock:
+            self._sd_changes += 1
         # Logging can grow a listed file, so sizes listed before or during a
         # recording aren't a safe download length; they come back with the
         # next listing taken while not logging.
@@ -3147,13 +3220,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 "stop logging first."
             )
 
-        generation = self._connect_generation
         self._stop_streaming_for_sd("request_sd_card_file_list")
 
         def _setup_list() -> None:
             self.prepare_sd_interface()
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
-            self.send(scpi_commands.get_sd_file_list())
+            self._request_sd_listing()
             self.send(scpi_commands.get_last_error())
 
         try:
@@ -3178,7 +3250,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     )
 
         self._sd_card_files = files
-        self._sd_listing_generation = generation
+        self._sd_listing_state = self._sd_listing_requested_in
 
     def get_sd_logging_state(self) -> bool:
         """Whether THIS session has the device logging to the SD card.
@@ -3424,7 +3496,15 @@ class DaqifiStreamingDevice(DaqifiDevice):
     def delete_sd_card_file(self, file_name: str) -> None:
         """Delete ``file_name`` from the SD card and refresh the cache.
 
-        ``file_name`` is as for :meth:`download_sd_card_file`.
+        ``file_name`` goes to the device exactly as given, and is either
+
+        - the file's :attr:`~daqifi.sdcard.SdCardFileInfo.path`, exactly as in
+          the current listing (firmware v3.8.0 or later), or
+        - the bare name of a file directly in the SD directory. If the current
+          listing has that name only in a subfolder, ``ValueError`` names the
+          path to use.
+
+        When a name with a folder is refused, see :meth:`download_sd_card_file`.
 
         Validates the filename, switches the SPI bus to the SD interface,
         sends the DELete + LIST? pair via the raw-capture path, and
@@ -3446,8 +3526,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
         if file_name is None or not file_name.strip():
             raise ValueError("file_name must not be empty.")
         _validate_sd_card_file_path(file_name)
-        generation = self._connect_generation
-        operand, _ = self._resolve_sd_file(file_name)
+        state = self._sd_state()
+        self._check_sd_file_to_delete(file_name, state)
 
         # Defensive: stop any active streaming before reusing the consumer.
         self._stop_streaming_for_sd("delete_sd_card_file")
@@ -3461,10 +3541,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
             # reached the device.
             delete_sent = True
             try:
-                self._send_on_connection(
-                    scpi_commands.delete_sd_file(operand), generation
+                self._send_if_unchanged(
+                    scpi_commands.delete_sd_file(file_name), state
                 )
-            except _ConnectionReplacedError:
+            except _NotSentError:
                 delete_sent = False
                 raise
 
@@ -3475,7 +3555,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S),
                     _send_delete(),
                     self.send(scpi_commands.get_last_error()),
-                    self.send(scpi_commands.get_sd_file_list()),
+                    self._request_sd_listing(),
                     self.send(scpi_commands.get_last_error()),
                 ),
                 response_timeout_s=3.0,
@@ -3496,7 +3576,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 files = self._read_sd_listing(
                     _capture,
                     sent=self._sd_listing_commands(
-                        scpi_commands.delete_sd_file(operand)
+                        scpi_commands.delete_sd_file(file_name)
                     ),
                     leading_reply=True,
                 )
@@ -3523,7 +3603,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     pass
 
         self._sd_card_files = files
-        self._sd_listing_generation = generation
+        self._sd_listing_state = self._sd_listing_requested_in
         if self._is_logging_to_sd:
             self._forget_sd_card_sizes()
 
@@ -3579,7 +3659,6 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 "stop logging first."
             )
 
-        generation = self._connect_generation
         self._stop_streaming_for_sd("get_sd_card_files")
 
         def _capture() -> List[str]:
@@ -3587,7 +3666,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 lambda: (
                     self.prepare_sd_interface(),
                     time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S),
-                    self.send(scpi_commands.get_sd_file_list()),
+                    self._request_sd_listing(),
                     self.send(scpi_commands.get_last_error()),
                 ),
                 response_timeout_s=3.0,
@@ -3609,7 +3688,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     pass
 
         self._sd_card_files = files
-        self._sd_listing_generation = generation
+        self._sd_listing_state = self._sd_listing_requested_in
         return tuple(files)
 
     @_exclusive_sd_operation
@@ -3634,19 +3713,20 @@ class DaqifiStreamingDevice(DaqifiDevice):
         ``destination_stream`` is any binary-writable file-like object
         (``.write(bytes) -> int``).
 
-        ``file_name`` is the file's :attr:`~daqifi.sdcard.SdCardFileInfo.path`
-        or its bare name. A bare name is looked up in the last listing, so it
-        also reaches a file in a numbered folder (``P001``, ...). If several
-        files have that name, the one directly in the SD directory is meant;
-        if that can't be told from the listing, ``ValueError`` names their
-        paths and nothing is sent. A name that is not in the listing is sent as
-        it is, and so is any name once a reconnect, a recording or a format has
-        outdated the listing.
+        ``file_name`` is the file's :attr:`~daqifi.sdcard.SdCardFileInfo.path`,
+        exactly as in the current listing, or its bare name. A bare name means
+        the file directly in the SD directory, or else the only listed file of
+        that name, e.g. in a numbered folder (``P001``, ...). If several
+        subfolders have it, ``ValueError`` names the paths and nothing is sent.
 
-        Firmware before v3.8.0 reads a name with a folder differently. There,
-        or if the version is unknown, :class:`FeatureNotSupportedError` is
-        raised and nothing is sent for such a name, unless the current listing
-        shows for certain which folder is the SD directory.
+        A name with a folder needs a current listing: one taken on this
+        connection, with nothing since that may have changed the card
+        (recording, format, delete, starting a stream, or another SD
+        directory). Without one, it raises ``ValueError``. It also needs
+        firmware v3.8.0 or later; on older firmware, or before the device has
+        reported its version on this connection, it raises
+        :class:`~daqifi.exceptions.FeatureNotSupportedError`. Changes made
+        by another program are not noticed.
 
         A file the device doesn't have raises
         :class:`~daqifi.exceptions.SdCardFileNotFoundException`. A download of
@@ -3675,8 +3755,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
         _validate_sd_card_file_path(file_name)
         if self._is_logging_to_sd:
             raise RuntimeError("Cannot download files while logging to SD card.")
-        generation = self._connect_generation
-        operand, listed_size = self._resolve_sd_file(file_name)
+        state = self._sd_state()
+        operand, listed_size = self._find_sd_file_to_download(file_name, state)
         if expected_size is None:
             expected_size = listed_size
         elif (
@@ -3702,8 +3782,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 pre_capture=lambda: (
                     self.prepare_sd_interface(),
                     time.sleep(0.05),
-                    self._send_on_connection(
-                        scpi_commands.get_sd_file(operand), generation
+                    self._send_if_unchanged(
+                        scpi_commands.get_sd_file(operand), state
                     ),
                 ),
             )
@@ -3711,13 +3791,13 @@ class DaqifiStreamingDevice(DaqifiDevice):
         try:
             bytes_written = _download()
             if bytes_written == 0:
-                errors = self._sd_download_errors(file_name)
+                errors = self._sd_download_errors(file_name, state)
                 if errors and not expected_size:
                     # They may be older than this download. The queue is empty
                     # now, so a second answer is this file's own.
                     bytes_written = _download()
                     if bytes_written == 0:
-                        errors = self._sd_download_errors(file_name)
+                        errors = self._sd_download_errors(file_name, state)
                 if bytes_written == 0:
                     check_empty_sd_download(file_name, expected_size, errors)
         finally:
@@ -3774,6 +3854,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
     # ---- raw-capture helpers (consumer-pause pattern) --------------------
 
+    def _request_sd_listing(self) -> None:
+        # Before the command: what changes the card from here on may be
+        # missing in the listing.
+        self._sd_listing_requested_in = self._sd_state()
+        self.send(scpi_commands.get_sd_file_list())
+
     def _sd_listing_commands(self, *extra: ScpiMessage) -> List[ScpiMessage]:
         """Every command a listing exchange sends, whose echoes it drops."""
         return [
@@ -3784,8 +3870,11 @@ class DaqifiStreamingDevice(DaqifiDevice):
             scpi_commands.get_last_error(),
         ]
 
-    def _pop_error_reply(self, response_timeout_ms: int) -> Optional[str]:
+    def _pop_error_reply(
+        self, response_timeout_ms: int, generation: Optional[int] = None
+    ) -> Optional[str]:
         """Send one ``SYSTem:ERRor?`` and return its reply, or ``None``.
+        With ``generation``, it raises on any other connection.
 
         Waits up to ``response_timeout_ms`` for a reply and nothing else,
         so an echo, a prompt or an unsolicited ``**ERROR`` notification
@@ -3797,7 +3886,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
             return _scpi.find_system_error_reply(captured) is not None
 
         lines = self.execute_text_command(
-            lambda: self.send(scpi_commands.get_last_error()),
+            lambda: self._send_on_connection(
+                scpi_commands.get_last_error(), generation
+            ),
             response_timeout_ms=response_timeout_ms,
             completion_timeout_ms=200,
             until=_answered,
@@ -3805,9 +3896,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
         return _scpi.find_system_error_reply(lines)
 
     def _pop_error_queue(
-        self, first_reply_timeout_ms: int
+        self, first_reply_timeout_ms: int, generation: Optional[int] = None
     ) -> Tuple[List[str], bool]:
         """Pop ``SYSTem:ERRor?`` entries until ``0,"No error"``.
+        ``generation`` is as for :meth:`_pop_error_reply`.
 
         Returns ``(errors, confirmed_empty)``. The first reply gets
         ``first_reply_timeout_ms``; later ones, once the device has
@@ -3822,7 +3914,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         timeout_ms = first_reply_timeout_ms
         pops = 0
         while pops < _SD_START_MAX_ERROR_POPS:
-            reply = self._pop_error_reply(timeout_ms)
+            reply = self._pop_error_reply(timeout_ms, generation)
             if reply is None:
                 return errors, False
             pops += 1
@@ -3894,34 +3986,92 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 "Use a USB connection, or update the firmware."
             )
 
-    def _resolve_sd_file(self, file_name: str) -> Tuple[str, Optional[int]]:
-        """What to send for ``file_name``, and its size in the last listing, if
-        that listing is still good and has the file."""
-        version = FirmwareVersion.parse(self.metadata.firmware_version)
-        takes_listed_path = version is not None and version >= _SD_LISTED_PATH_SINCE
-        listed = None
-        if self._sd_listing_generation == self._connect_generation:
-            listed = find_listed_file(file_name, self._sd_card_files)
-        if listed is None:
-            if "/" in file_name and not takes_listed_path:
-                raise _folder_not_supported(file_name, self.metadata.firmware_version)
-            return file_name, None
-        if takes_listed_path:
-            return listed.path, listed.size
-        operand = path_inside_sd_directory(listed.path, self._sd_card_files)
-        if operand is None:
-            if "/" in file_name:
-                raise _folder_not_supported(file_name, self.metadata.firmware_version)
-            return file_name, listed.size
-        return operand, listed.size
+    def _sd_listing(self, state: Tuple[int, int]) -> Optional[List[SdCardFileInfo]]:
+        """The last listing, if it is of ``state``."""
+        return self._sd_card_files if self._sd_listing_state == state else None
 
-    def _sd_download_errors(self, file_name: str) -> Optional[List[str]]:
+    def _takes_listed_sd_path(self) -> bool:
+        version = FirmwareVersion.parse(self._current_firmware_version())
+        return version is not None and version >= _SD_LISTED_PATH_SINCE
+
+    def _listed_sd_path(
+        self, path: str, listing: Optional[Sequence[SdCardFileInfo]]
+    ) -> SdCardFileInfo:
+        """The entry with exactly this path, or raise: no other name with a
+        folder is sent."""
+        version = self._current_firmware_version()
+        if not version:
+            raise FeatureNotSupportedError(
+                f"{path!r} has a folder, which needs firmware v3.8.0 or later, "
+                "and this device has not reported its version since it was "
+                "connected. Call initialize() first."
+            )
+        if not self._takes_listed_sd_path():
+            raise FeatureNotSupportedError(
+                f"{path!r} has a folder, which needs firmware v3.8.0 or later; "
+                f"this device reports {version}. Update the firmware, or use "
+                "the bare name for a file directly in the SD directory."
+            )
+        if listing is None:
+            raise ValueError(
+                f"{path!r} has a folder, and there is no current listing to "
+                "check it against. List the files first."
+            )
+        for entry in listing:
+            if entry.path == path:
+                return entry
+        raise ValueError(
+            f"{path!r} is not in the listing of the SD card. Pass a path exactly "
+            "as it is listed, or a bare file name."
+        )
+
+    def _find_sd_file_to_download(
+        self, file_name: str, state: Tuple[int, int]
+    ) -> Tuple[str, Optional[int]]:
+        """What to ask for, and its size if the listing is current and has it."""
+        listing = self._sd_listing(state)
+        if "/" in file_name:
+            entry = self._listed_sd_path(file_name, listing)
+            return entry.path, entry.size
+        in_directory, elsewhere = find_listed_name(file_name, listing or ())
+        if in_directory is not None:
+            return file_name, in_directory.size
+        if len(elsewhere) > 1:
+            raise ValueError(
+                f"More than one file on the SD card matches {file_name!r}. Pass "
+                "the path of the one you mean: " + ", ".join(f.path for f in elsewhere)
+            )
+        if elsewhere and self._takes_listed_sd_path():
+            return elsewhere[0].path, elsewhere[0].size
+        return file_name, elsewhere[0].size if elsewhere else None
+
+    def _check_sd_file_to_delete(self, file_name: str, state: Tuple[int, int]) -> None:
+        """Raise unless ``file_name``, sent as it is, can only reach the file
+        it names."""
+        listing = self._sd_listing(state)
+        if "/" in file_name:
+            self._listed_sd_path(file_name, listing)
+            return
+        in_directory, elsewhere = find_listed_name(file_name, listing or ())
+        # Older firmware can't reach a subfolder. It is not told apart from a
+        # nested SD directory here, and the device refuses what it doesn't find.
+        if in_directory is None and elsewhere and self._takes_listed_sd_path():
+            raise ValueError(
+                f"{file_name!r} is only listed in a folder. To delete it, pass "
+                "its path: " + ", ".join(f.path for f in elsewhere)
+            )
+
+    def _sd_download_errors(
+        self, file_name: str, state: Tuple[int, int]
+    ) -> Optional[List[str]]:
         """What the error queue says after a download of 0 bytes, or ``None``
-        on firmware that reports nothing there."""
-        if not sd_get_reports_open_failure(self.metadata.firmware_version):
+        on firmware that reports nothing there. Raises if it would be another
+        connection's queue."""
+        version = self._current_firmware_version()
+        if self._sd_state()[0] == state[0] and not sd_get_reports_open_failure(version):
             return None
         errors, confirmed_empty = self._pop_error_queue(
-            _SD_EMPTY_DOWNLOAD_REPLY_TIMEOUT_MS
+            _SD_EMPTY_DOWNLOAD_REPLY_TIMEOUT_MS, generation=state[0]
         )
         if not confirmed_empty:
             raise_unexplained_empty_sd_download(file_name, errors)

@@ -12,17 +12,19 @@ aims to follow [Semantic Versioning](https://semver.org/).
   records into `P001`, `P002`, ... in it; the listing dropped the folder, and
   the file could not be reached by any name. `SdCardFileInfo.path` now has the
   path as the device lists it, and `download_sd_card_file`,
-  `download_sd_card_file_to_temp` and `delete_sd_card_file` accept it. A bare
-  name is looked up in the last listing. If several files have it and none is
-  certainly in the SD directory itself, `ValueError` names the paths and nothing
-  is sent.
-  Firmware before v3.8.0, or of unknown version, may read a name with a folder
-  as another file. There `FeatureNotSupportedError` is raised, and nothing is
-  sent, unless the last listing shows for certain which folder is the SD
-  directory.
-- A download or delete is not sent if the device was reconnected after the call
-  looked the file up: `DeviceNotConnectedError`. A listing from before a
-  reconnect is not used.
+  `download_sd_card_file_to_temp` and `delete_sd_card_file` accept it, exactly
+  as listed and only with a current listing; anything else with a folder raises
+  `ValueError`. A download also finds a bare name in a subfolder if only one
+  listed file has it. A delete never does: it raises `ValueError` with the path.
+- Files in subfolders can't be reached on firmware before v3.8.0, which reads a
+  name with a folder differently: such a name raises
+  `FeatureNotSupportedError`. Update the firmware. The same error comes until
+  the device has reported its version on this connection.
+- A download or delete is not sent if the device was reconnected
+  (`DeviceNotConnectedError`) or the card may have been changed by another
+  command (`RuntimeError`) since the file was looked up. Starting a stream, or a
+  raw command that sets the SD directory or changes files, also outdates the
+  listing, with its sizes.
 - A file name with spaces is listed whole, and with its size.
 
 ### Behaviour changes

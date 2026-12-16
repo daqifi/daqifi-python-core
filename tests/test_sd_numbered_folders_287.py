@@ -13,22 +13,20 @@ import io
 import itertools
 import os
 import re
+from types import SimpleNamespace
 
 import pytest
 
+from daqifi._internal.comm import ScpiMessage
 from daqifi.device import NyquistDevice
+from daqifi.devices import _may_change_sd_files
 from daqifi.exceptions import (
     DeviceNotConnectedError,
     FeatureNotSupportedError,
     SdCardFileNotFoundException,
     SdCardOperationException,
 )
-from daqifi.sdcard import (
-    END_OF_FILE_MARKER,
-    SdCardFileInfo,
-    parse_sd_card_file_list,
-    path_inside_sd_directory,
-)
+from daqifi.sdcard import END_OF_FILE_MARKER, SdCardFileInfo, parse_sd_card_file_list
 
 _spec = importlib.util.spec_from_file_location(
     "_sd_fakes_287",
@@ -53,10 +51,13 @@ class _Card(_fakes._ScriptedSerialStream):
         super().__init__()
         self.files = dict(files)
         self.directory = directory
-        self.strips = version not in ("3.7.0", "")  # firmware #747
-        self.reports = version in ("3.9.0", "3.9.1")  # firmware #914
+        self.runs(version)
         self.errors = []
         self.asked = []
+
+    def runs(self, version):
+        self.strips = version != "3.7.0"  # firmware #747
+        self.reports = version in ("3.9.0", "3.9.1")  # firmware #914
 
     def _find(self, operand):
         if self.strips and operand.startswith(self.directory + "/"):
@@ -76,7 +77,8 @@ class _Card(_fakes._ScriptedSerialStream):
             reply = self.errors.pop(0) if self.errors else '0,"No error"'
             self.feed(reply.encode() + b"\r\n")
         elif "SD:LIST?" in line:
-            rows = [f"{p} {len(b)}" for p, b in self.files.items()]
+            rows = [f"{p} {len(b)}" for p, b in self.files.items()
+                    if p.startswith(self.directory + "/")]
             self.feed("\r\n".join(rows + ["__END_OF_LIST__ OK", ""]).encode())
         elif "SD:GET" in line:
             self.asked.append(operand[1])
@@ -93,12 +95,18 @@ class _Card(_fakes._ScriptedSerialStream):
                 del self.files[path]
 
 
+def _report_version(device, version):
+    """What a status message does."""
+    device._on_status_message_received(SimpleNamespace(device_fw_rev=version))
+
+
 def _device(files=CARD, version="3.9.1", listed=True, known=True, **kw):
     transport = _fakes._ScriptedTransport()
     transport.stream = card = _Card(files, version, **kw)
     device = _fakes._UsbLikeStreamingDevice(name="sd-test", transport=transport)
     device.connect()
-    device._metadata.firmware_version = version if known else ""
+    if known:
+        _report_version(device, version)
     device._SD_INTERFACE_SETTLE_DELAY_S = 0
     device._SD_DOWNLOAD_IDLE_TIMEOUT_S = 0.5
     if listed:
@@ -143,12 +151,17 @@ def test_an_entry_made_without_a_path_has_its_name_as_path() -> None:
 # ---- download --------------------------------------------------------------
 
 
-@pytest.mark.parametrize("version", ["3.7.0", "3.8.0", "3.9.1", ""])
-def test_every_spelling_of_a_listed_file_downloads_it(version) -> None:
+def _call(device, call, name):
+    if call == "delete":
+        return device.delete_sd_card_file(name)
+    return _download(device, name)[0]
+
+
+@pytest.mark.parametrize("version", ["3.8.0", "3.9.1"])
+def test_a_listed_path_or_a_bare_name_downloads_the_file(version) -> None:
     device, _ = _device(version=version)
     for name, content in (
-        ("DAQiFi/P001/log.csv", b"in P001"),  # as listed
-        ("P001/log.csv", b"in P001"),
+        ("DAQiFi/P001/log.csv", b"in P001"),
         ("log.csv", b"in P001"),
         ("LOG.CSV", b"in P001"),
         ("DAQiFi/old.csv", b"old"),
@@ -159,16 +172,49 @@ def test_every_spelling_of_a_listed_file_downloads_it(version) -> None:
         assert result.file_name == name and result.size_verified
 
 
-def test_a_path_works_without_a_listing() -> None:
-    device, _ = _device(listed=False)
-    got, result = _download(device, "P001/log.csv")
-    assert got == b"in P001" and not result.size_verified
+@pytest.mark.parametrize("call", ["download", "delete"])
+def test_only_the_exact_path_is_taken(call) -> None:
+    device, card = _device()
+    for name in ("P001/log.csv", "daqifi/P001/log.csv", "DAQiFi//P001/log.csv",
+                 "DAQiFi/P001/LOG.CSV", "DAQiFi/gone.csv"):
+        with pytest.raises(ValueError, match="exactly as it is listed"):
+            _call(device, call, name)
+    assert card.asked == [] and card.files == CARD
+
+
+@pytest.mark.parametrize("call", ["download", "delete"])
+def test_a_path_needs_a_current_listing(call) -> None:
+    device, card = _device(listed=False)
+    with pytest.raises(ValueError, match="List the files first"):
+        _call(device, call, "DAQiFi/P001/log.csv")
+    assert card.asked == [] and card.files == CARD
+
+
+@pytest.mark.parametrize("call", ["download", "delete"])
+@pytest.mark.parametrize("version, known, hint", [
+    ("3.7.0", True, "Update the firmware"), ("3.9.1", False, "initialize"),
+])
+def test_a_folder_needs_firmware_known_to_take_it(version, known, hint, call) -> None:
+    device, card = _device(version=version, known=known)
+    for name in ("DAQiFi/P001/log.csv", "DAQiFi/old.csv"):
+        with pytest.raises(FeatureNotSupportedError, match=hint):
+            _call(device, call, name)
+    assert card.asked == [] and card.files == CARD
+    _call(device, call, "old.csv")
+    assert card.asked == ["old.csv"]
+
+
+def test_a_bare_name_on_older_firmware_is_sent_as_it_is() -> None:
+    device, card = _device(version="3.7.0")
+    with pytest.raises(SdCardOperationException):
+        _download(device, "log.csv")  # only in P001
+    assert card.asked == ["log.csv"]
 
 
 def test_a_card_with_only_numbered_folders() -> None:
     device, _ = _device({"DAQiFi/P001/log.csv": b"x1"}, version="3.8.0")
     assert _download(device, "log.csv")[0] == b"x1"
-    assert _download(device, "P001/log.csv")[0] == b"x1"
+    assert _download(device, "DAQiFi/P001/log.csv")[0] == b"x1"
 
 
 def test_another_sd_directory() -> None:
@@ -180,9 +226,11 @@ def test_another_sd_directory() -> None:
 
 
 def test_the_file_in_the_directory_itself_wins_over_a_numbered_folder() -> None:
-    device, _ = _device({"DAQiFi/P001/log.csv": b"folder", "DAQiFi/log.csv": b"top"})
+    device, card = _device({"DAQiFi/P001/log.csv": b"folder", "DAQiFi/log.csv": b"top"})
     assert _download(device, "log.csv")[0] == b"top"
-    assert _download(device, "P001/log.csv")[0] == b"folder"
+    assert _download(device, "DAQiFi/P001/log.csv")[0] == b"folder"
+    device.delete_sd_card_file("log.csv")
+    assert card.asked[-1] == "log.csv" and list(card.files) == ["DAQiFi/P001/log.csv"]
 
 
 @pytest.mark.parametrize("call", ["download", "delete"])
@@ -197,106 +245,69 @@ def test_a_name_in_several_folders_is_not_guessed(call) -> None:
     assert card.asked == [] and card.files == files
 
 
-@pytest.mark.parametrize("call", ["download", "delete"])
-def test_a_user_folder_is_not_taken_for_the_sd_directory(call) -> None:
-    files = {"DAQiFi/archive/log.csv": b"1", "DAQiFi/archive/P001/log.csv": b"2"}
-    device, card = _device(files)
-    with pytest.raises(ValueError, match="archive/log.csv, DAQiFi/archive/P001"):
-        if call == "download":
-            _download(device, "log.csv")
-        else:
-            device.delete_sd_card_file("log.csv")
-    assert card.asked == [] and card.files == files
+@pytest.mark.parametrize("name", ["log.csv", "LOG.csv"])
+def test_delete_never_looks_a_bare_name_up_in_a_folder(name) -> None:
+    device, card = _device()
+    with pytest.raises(ValueError, match="pass its path: DAQiFi/P001/log.csv"):
+        device.delete_sd_card_file(name)
+    assert card.asked == [] and card.files == CARD
 
 
 def test_a_nested_sd_directory() -> None:
-    files = {"a/b/x.csv": b"x", "a/b/P001/y.csv": b"y"}
-    device, _ = _device(files, directory="a/b")
-    for name, body in (("x.csv", b"x"), ("y.csv", b"y"), ("a/b/P001/y.csv", b"y")):
-        assert _download(device, name)[0] == body
-
-
-# Firmware before v3.8.0 puts the SD directory in front of every name, so a
-# wrong guess at that directory, or at the version, means another file.
-ROOT_AND_SUB = {"DAQiFi/log.csv": b"ROOT", "DAQiFi/DAQiFi/log.csv": b"SUB"}
-NESTED = {"a/b/x.csv": b"good", "a/b/b/x.csv": b"evil"}
-
-
-@pytest.mark.parametrize("call", ["download", "delete"])
-@pytest.mark.parametrize("files, kw, name", [
-    (NESTED, {"version": "3.7.0", "directory": "a/b"}, "a/b/x.csv"),
-    (NESTED, {"version": "3.7.0", "directory": "a/b"}, "b/x.csv"),
-    (ROOT_AND_SUB, {"known": False}, "DAQiFi/DAQiFi/log.csv"),
-    (ROOT_AND_SUB, {"version": "3.7.0"}, "DAQiFi/DAQiFi/log.csv"),
-    (ROOT_AND_SUB, {"version": "3.7.0", "listed": False}, "DAQiFi/log.csv"),
-    (ROOT_AND_SUB, {"version": "3.7.0"}, "DAQiFi/new.csv"),
-    ({"/a/x.csv": b"1", "/x.csv": b"2"}, {"version": "3.7.0", "directory": ""}, "/a/x.csv"[1:]),
-    ({"/a/x.csv": b"1", "/a/a/x.csv": b"2"}, {"version": "3.7.0", "directory": ""}, "a/a/x.csv"),
-])
-def test_an_uncertain_folder_is_refused(files, kw, name, call) -> None:
-    device, card = _device(files, **kw)
-    with pytest.raises(FeatureNotSupportedError, match="v3.8.0"):
-        if call == "download":
+    files = {"a/b/x.csv": b"x", "a/b/b/x.csv": b"evil", "a/b/P001/y.csv": b"y"}
+    device, card = _device(files, directory="a/b")
+    assert _download(device, "y.csv")[0] == b"y"
+    for name in ("x.csv", "b/x.csv"):
+        with pytest.raises(ValueError):
             _download(device, name)
-        else:
+        with pytest.raises(ValueError):
             device.delete_sd_card_file(name)
-    assert card.asked == [] and card.files == files
+    for name in list(files):
+        assert _download(device, name)[0] == files[name]
+    device.delete_sd_card_file("a/b/x.csv")
+    assert list(card.files) == ["a/b/b/x.csv", "a/b/P001/y.csv"]
 
 
-@pytest.mark.parametrize("version", ["3.7.0", ""])
-def test_the_listed_file_is_meant_whatever_its_case(version) -> None:
-    files = {"DAQiFi/log.csv": b"ROOT", "DAQiFi/daqifi/log.csv": b"SUB"}
-    device, card = _device(files, version=version)
-    assert _download(device, "daqifi/LOG.CSV")[0] == b"ROOT"
-    device.delete_sd_card_file("daqifi/LOG.CSV")
-    assert list(card.files) == ["DAQiFi/daqifi/log.csv"]
-
-
-@pytest.mark.parametrize("known", [True, False])
-@pytest.mark.parametrize("version", ["3.7.0", "3.8.0"])
-def test_a_listed_path_never_means_another_file(version, known) -> None:
+@pytest.mark.parametrize("version, known", [
+    ("3.7.0", True), ("3.7.0", False), ("3.8.0", True), ("3.8.0", False),
+])
+def test_no_name_ever_reaches_another_file(version, known) -> None:
     """Every card with up to 3 files called x.csv, in folders a and b up to 3
-    deep, below each SD directory that can be."""
+    deep, below each SD directory that can be; and every name for them."""
     device, _ = _device({}, version=version, known=known, listed=False)
-    device._sd_listing_generation = device._connect_generation
+    state = device._sd_listing_state = device._sd_state()
     below = ["/".join(p) for n in range(4) for p in itertools.product("ab", repeat=n)]
-    sent = refused = 0
+    names = ["x.csv", "X.CSV"] + [f"{b}/x.csv" for b in below if b]
+    paths_reached = set()
     for directory in ("a", "a/b", "a/a", ""):
         places = [f"{directory}/{b}/x.csv" if b else f"{directory}/x.csv" for b in below]
         for count in (1, 2, 3):
             for paths in itertools.combinations(places, count):
                 card = _Card(dict.fromkeys(paths, b""), version, directory)
                 device._sd_card_files = [SdCardFileInfo("x.csv", path=p) for p in paths]
-                for path in paths:
+                for name in names + list(paths):
+                    operands = []
                     try:
-                        operand, _ = device._resolve_sd_file(path)
-                    except FeatureNotSupportedError:
-                        refused += 1
+                        operands.append(device._find_sd_file_to_download(name, state)[0])
+                    except (FeatureNotSupportedError, ValueError):
+                        pass
+                    try:
+                        device._check_sd_file_to_delete(name, state)
+                        deletes = card._find(name)
+                    except (FeatureNotSupportedError, ValueError):
+                        deletes = None
+                    reached = {card._find(o) for o in operands} - {None}
+                    where = (directory, paths, name)
+                    if "/" in name:
+                        assert reached | {deletes} <= {name, None}, where
+                        paths_reached |= reached
                         continue
-                    sent += 1
-                    assert card._find(operand) == path, (directory, paths)
-    assert sent and bool(refused) is not (known and version == "3.8.0")
-
-
-@pytest.mark.parametrize("paths, inside", [
-    (["DAQiFi/a.csv", "DAQiFi/P001/b.csv"], ["a.csv", "P001/b.csv"]),
-    (["DAQiFi/a.csv", "daqifi/P001/b.csv"], ["a.csv", "P001/b.csv"]),
-    (["DAQiFi/a.csv", "DAQiFi/daqifi/b.csv"], ["a.csv", None]),
-    (["a/b/x.csv", "a/B/y.csv"], [None, None]),
-    (["a/x.csv", "b/x.csv"], [None, None]),
-    (["x.csv"], [None]),
-])
-def test_the_path_inside_the_sd_directory(paths, inside) -> None:
-    files = [SdCardFileInfo("x.csv", path=p) for p in paths]
-    assert [path_inside_sd_directory(p, files) for p in paths] == inside
-
-
-def test_a_bare_name_still_works_without_a_certain_directory() -> None:
-    files = {"a/b/x.csv": b"x", "a/b/y.csv": b"y"}
-    device, card = _device(files, version="3.7.0", directory="a/b")
-    assert _download(device, "x.csv")[0] == b"x"
-    device.delete_sd_card_file("x.csv")
-    assert list(card.files) == ["a/b/y.csv"]
+                    direct = f"{directory}/x.csv"
+                    assert deletes in (None, direct), where
+                    if direct in paths:
+                        assert reached <= {direct}, where
+                    assert not reached or direct in paths or len(paths) == 1, where
+    assert bool(paths_reached) is (known and version == "3.8.0")
 
 
 def test_a_listing_that_finishes_after_a_reconnect_is_not_used() -> None:
@@ -306,7 +317,6 @@ def test_a_listing_that_finishes_after_a_reconnect_is_not_used() -> None:
     def _late(*args, **kw):
         files = read(*args, **kw)
         device._connect_generation += 1  # what connect() does on another thread
-        device._sd_listing_generation = None
         card.files = {"DAQiFi/log.csv": b"second", "DAQiFi/P001/log.csv": b"archive"}
         return files
 
@@ -358,11 +368,150 @@ def test_a_reconnect_during_the_call_sends_nothing(call) -> None:
 
     device._stop_streaming_for_sd = _stop_then_reconnect
     with pytest.raises(DeviceNotConnectedError, match="reconnected"):
-        if call == "download":
-            _download(device, "log.csv")
-        else:
-            device.delete_sd_card_file("log.csv")
+        _call(device, call, "DAQiFi/P001/log.csv")
     assert card.asked == [] and card.files == SECOND_CARD
+
+
+@pytest.mark.parametrize("call", ["download", "delete"])
+@pytest.mark.parametrize("first, second", [("3.9.1", "3.7.0"), ("3.7.0", "3.9.1")])
+def test_another_device_on_the_same_object(first, second, call) -> None:
+    files = {"DAQiFi/log.csv": b"ROOT", "DAQiFi/DAQiFi/log.csv": b"SUB"}
+    device, card = _device(files, version=first)
+    device.disconnect()
+    card.runs(second)
+    device.connect()
+    for listed in (False, True):
+        if listed:
+            device.get_sd_card_files()
+        for name in files:
+            with pytest.raises(FeatureNotSupportedError, match="initialize"):
+                _call(device, call, name)
+    _report_version(device, second)
+    if second == "3.7.0":
+        for name in files:
+            with pytest.raises(FeatureNotSupportedError, match="Update the firmware"):
+                _call(device, call, name)
+        assert card.asked == [] and card.files == files
+        return
+    device.get_sd_card_files()
+    assert _call(device, call, "DAQiFi/log.csv") == (b"ROOT" if call == "download" else None)
+    assert "DAQiFi/DAQiFi/log.csv" in card.files
+    assert ("DAQiFi/log.csv" in card.files) is (call == "download")
+
+
+def test_a_version_from_the_old_reader_is_not_taken_for_the_new_device() -> None:
+    device, card = _device()
+    state = device._sd_state()
+    discard = device._discard_consumer
+
+    def _late_status(consumer):
+        _report_version(device, "3.9.1")  # generation changed, old reader still on
+        discard(consumer)
+
+    device._discard_consumer = _late_status
+    device.connect()  # without a disconnect()
+    assert device._current_firmware_version() == ""
+    assert device._sd_state() != state
+    with pytest.raises(FeatureNotSupportedError, match="initialize"):
+        device.delete_sd_card_file("DAQiFi/P001/log.csv")
+
+
+def test_a_missing_file_is_not_called_empty_after_a_reconnect() -> None:
+    device, card = _device(listed=False)
+    capture = device._execute_raw_capture
+
+    def _capture_then_reconnect(*args, **kw):
+        got = capture(*args, **kw)
+        device.disconnect()
+        device.connect()
+        card.errors = []  # the new device's
+        return got
+
+    device._execute_raw_capture = _capture_then_reconnect
+    with pytest.raises(DeviceNotConnectedError, match="reconnected"):
+        _download(device, "gone.csv")
+
+
+# ---- commands that change the card or its directory ----------------------------
+
+
+@pytest.mark.parametrize("line", [
+    'SYSTem:STORage:SD:DIRectory "OTHER"',
+    'SYST:STOR:SD:DIR "OTHER"',
+    'syst:stor:sd:dir "OTHER"',
+    ":SYST:STOR:SD:DIR 'OTHER'",
+    'SYST:STOR:SD:DIR\t"OTHER"',
+    '*IDN?;:SYST:STOR:SD:DIR "OTHER"',
+    'SYST:STOR:SD:MAXSize 0;DIR "OTHER"',
+    'SYST:STOR:SD:MAXSize 0 ; dir "OTHER"',
+    'SYST:STOR:SD:GET "a;b";DIR "OTHER"',
+    'SYST:STOR:SD:LISt? "OTHER"',
+    "SYSTem:STORage:SD:LIST? OTHER",
+    "SYST:STOR:SD:LIS? OTHER",
+    "SYSTem:STORage:SD:FORmat", "syst:stor:sd:for",
+    'SYST:STOR:SD:DELete "log.csv"', 'SYST:STOR:SD:DEL "log.csv"',
+    'SYST:STOR:SD:FILE "log.csv",1',
+    "SYST:STOR:SD:BENCHmark 1000", "SYST:STOR:SD:BENCH 1000",
+    "SYST:STR:START 100", "SYSTem:STReam:START", "SYST:STR:FOR 1;START 100",
+    "SYSTem:StartStreamData 100", "SYST:S 100",
+    "SYST:REboot", "SYST:RE", "*RST",
+])
+def test_a_command_that_may_change_the_card_outdates_the_listing(line) -> None:
+    assert _may_change_sd_files((line + "\r\n").encode())
+
+
+@pytest.mark.parametrize("line", [
+    "*IDN?", "SYSTem:ERRor?", "*CLS", "SYSTem:ECHO -1", "SYSTem:POWer:STATe 1",
+    "SYSTem:STReam:STOP", "SYSTem:STReam:FORmat 0", "SYST:STR:FOR 2",
+    "SYSTem:STReam:INTerface 0", "SYSTem:STORage:SD:ENAble 1",
+    "SYSTem:STORage:SD:LIST?", 'SYSTem:STORage:SD:GET "DIR/FILE"',
+    "SYSTem:STORage:SD:GET 'START;DIR'", "SYSTem:STORage:SD:DIRectory?",
+    "SYSTem:STORage:SD:FORmat?", "SYSTem:STORage:SD:SPACe?",
+    "SYSTem:COMMunicate:LAN:ENAbled 1", "ENAble:VOLTage:DC 1",
+])
+def test_other_commands_leave_the_listing_alone(line) -> None:
+    assert not _may_change_sd_files((line + "\r\n").encode())
+
+
+@pytest.mark.parametrize("call", ["download", "delete"])
+def test_another_sd_directory_set_by_a_raw_command(call) -> None:
+    files = {"DAQiFi/log.csv": b"old", "OTHER/log.csv": b"new",
+             "OTHER/DAQiFi/log.csv": b"sub"}
+    device, card = _device(files)
+    device.send(ScpiMessage('SYST:STOR:SD:DIR "OTHER"'))
+    card.directory = "OTHER"
+    with pytest.raises(ValueError, match="List the files first"):
+        _call(device, call, "DAQiFi/log.csv")
+    _call(device, call, "log.csv")
+    assert card.asked == ["log.csv"]
+    if call == "delete":
+        assert sorted(card.files) == ["DAQiFi/log.csv", "OTHER/DAQiFi/log.csv"]
+
+
+@pytest.mark.parametrize("call", ["download", "delete"])
+def test_a_raw_command_during_the_call_sends_nothing(call) -> None:
+    device, card = _device()
+    stop = device._stop_streaming_for_sd
+
+    def _stop_then_change(operation):
+        stop(operation)
+        device.send(ScpiMessage('SYST:STOR:SD:DIR "OTHER"'))
+
+    device._stop_streaming_for_sd = _stop_then_change
+    with pytest.raises(RuntimeError, match="List the files again"):
+        _call(device, call, "DAQiFi/P001/log.csv")
+    assert card.asked == [] and card.files == CARD
+
+
+def test_the_librarys_own_sd_calls_keep_the_listing() -> None:
+    device, card = _device()
+    for path in ("DAQiFi/P001/log.csv", "DAQiFi/P002/new.csv"):
+        assert _download(device, path)[1].size_verified
+    device.delete_sd_card_file("old.csv")  # lists again
+    assert _download(device, "DAQiFi/P001/log.csv")[1].size_verified
+    device.request_sd_card_file_list()
+    device.delete_sd_card_file("DAQiFi/P001/log.csv")
+    assert list(card.files) == ["DAQiFi/P002/new.csv"]
 
 
 def test_paths_that_are_refused() -> None:
@@ -402,8 +551,8 @@ def test_a_file_deleted_since_the_listing_is_an_error() -> None:
 
 @pytest.mark.parametrize("listed", [True, False])
 def test_an_empty_file_is_a_success(listed) -> None:
-    device, _ = _device({"DAQiFi/P001/e.csv": b""}, listed=listed)
-    got, result = _download(device, "P001/e.csv")
+    device, _ = _device({"DAQiFi/e.csv": b""}, listed=listed)
+    got, result = _download(device, "e.csv")
     assert got == b"" and result.file_size == 0 and result.size_verified is listed
 
 
@@ -413,9 +562,9 @@ def test_an_older_error_is_not_blamed_on_an_empty_file() -> None:
     assert _download(device, "e.csv")[1].file_size == 0
 
 
-@pytest.mark.parametrize("version", ["3.8.0", ""])
-def test_older_firmware_needs_the_listing_to_call_a_file_empty(version) -> None:
-    device, _ = _device({"DAQiFi/e.csv": b""}, version=version)
+@pytest.mark.parametrize("version, known", [("3.8.0", True), ("3.8.0", False)])
+def test_older_firmware_needs_the_listing_to_call_a_file_empty(version, known) -> None:
+    device, _ = _device({"DAQiFi/e.csv": b""}, version=version, known=known)
     assert _download(device, "e.csv")[1].file_size == 0
     with pytest.raises(SdCardOperationException, match="look the same"):
         _download(device, "gone.csv")
@@ -464,19 +613,20 @@ def test_a_failed_download_leaves_no_temporary_file(tmp_path, monkeypatch) -> No
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
     device, _ = _device()
     with pytest.raises(SdCardFileNotFoundException):
-        device.download_sd_card_file_to_temp("P009/gone.csv")
+        device.download_sd_card_file_to_temp("gone.csv")
     assert list(tmp_path.iterdir()) == []
+    device.download_sd_card_file_to_temp("DAQiFi/P001/log.csv")
+    (file,) = tmp_path.iterdir()
+    assert file.read_bytes() == b"in P001"
 
 
 # ---- delete ------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("version, name", [
-    ("3.8.0", "log.csv"), ("3.9.1", "DAQiFi/P001/log.csv"), ("3.9.1", "P001/log.csv"),
-])
-def test_delete_reaches_a_numbered_folder(version, name) -> None:
+@pytest.mark.parametrize("version", ["3.8.0", "3.9.1"])
+def test_delete_reaches_a_numbered_folder(version) -> None:
     device, card = _device(version=version)
-    device.delete_sd_card_file(name)
+    device.delete_sd_card_file("DAQiFi/P001/log.csv")
     assert sorted(card.files) == ["DAQiFi/P002/new.csv", "DAQiFi/old.csv"]
     assert [f.path for f in device.sd_card_files] == list(card.files)
 
