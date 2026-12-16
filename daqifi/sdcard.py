@@ -841,7 +841,8 @@ def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
         # The firmware lists "<path> <size>" (sd_card_manager.c) — the
         # first whitespace token is the path, a decimal second one the size.
         size: Optional[int] = None
-        path, path_size = split_listed_path(line)
+        # A leading space is part of the path, not of file_name.
+        path, path_size = split_listed_path(raw.rstrip())
         token_end = -1
         for sep in (" ", "\t"):
             idx = line.find(sep)

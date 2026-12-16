@@ -384,6 +384,42 @@ def test_a_name_with_dropped_characters_is_not_taken_for_another(altered, first,
     assert card.asked == ["DAQiFi/P001/caf.csv"]
 
 
+@pytest.mark.parametrize("call", ["get", "request"])
+@pytest.mark.parametrize("before", [b"", b"DAQIFI> "])
+@pytest.mark.parametrize("directory", [" Logs", "   Logs"])
+def test_an_sd_directory_with_a_leading_space(directory, before, call) -> None:
+    """Without the space, the path of the first file is that of the second."""
+    files = {f"{directory}/a.csv": b"one", f"{directory}/Logs/a.csv": b"two"}
+    device, card = _device(files, directory=directory, listed=False)
+    feed = card.feed
+    card.feed = lambda data: feed(before + data if b"__END_OF_LIST__" in data else data)
+    if call == "get":
+        device.get_sd_card_files()
+    else:
+        device.request_sd_card_file_list()
+    assert [(f.file_name, f.path) for f in device.sd_card_files] == [
+        ("a.csv", path) for path in files]
+    for path in files:
+        _refused(device, card, path, "leading or trailing whitespace")
+    _refused(device, card, "Logs/a.csv", "not in the last SD listing")
+    assert _download(device, "a.csv")[0] == b"one"
+
+
+@pytest.mark.parametrize("call", ["get", "request"])
+@pytest.mark.parametrize("name", [LOG, "DAQiFi/P001/my log.csv"])
+def test_a_prompt_in_front_of_a_path_is_not_part_of_it(name, call) -> None:
+    device, card = _device({name: b"x"}, listed=False)
+    feed = card.feed
+    card.feed = lambda data: feed(
+        b"DAQIFI> " + data if b"__END_OF_LIST__" in data else data)
+    if call == "get":
+        device.get_sd_card_files()
+    else:
+        device.request_sd_card_file_list()
+    assert [f.path for f in device.sd_card_files] == [name]
+    assert _download(device, name)[0] == b"x"
+
+
 def test_a_listing_that_failed_leaves_nothing_behind() -> None:
     device, card = _device({"DAQiFi/P001/caf.csv": b"two"}, listed=False)
     feed = card.feed

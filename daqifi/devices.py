@@ -2947,8 +2947,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # Protocol contract). Updated by ``get_sd_card_files`` and
         # ``delete_sd_card_file`` (which re-LISTs after the delete).
         self._sd_card_files: List[SdCardFileInfo] = []
-        # Lines of the last listing capture that had characters dropped, as
-        # returned, and what each was with U+FFFD in their place.
+        # Lines of the last listing that were not used as the device sent
+        # them, by what was used, and the text sent (_note_altered_line).
         self._sd_altered_lines: Dict[str, List[str]] = {}
         # The _connect_generation that listing is from.
         self._sd_listing_generation: Optional[int] = None
@@ -3598,9 +3598,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         such as the numbered folders (``P001``, ...) firmware v3.8.0 and newer
         fills. It needs that firmware, and the device must have reported its
         version on this connection. Any other name with a folder raises
-        ``ValueError``, and so does a path with characters outside ASCII. If
-        the listing gives the path a size above 0 and the download brings
-        nothing, it raises. Firmware v3.8.0 to v3.9.1 refuses a name longer
+        ``ValueError``, and so does a path with characters outside ASCII or a
+        leading space. If the listing gives the path a size above 0 and the
+        download brings nothing, it raises. Firmware v3.8.0 to v3.9.1 refuses a name longer
         than 40 characters, counted from behind the SD directory
         (``P001/...``); that download raises ``TimeoutError``.
 
@@ -3943,10 +3943,14 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
         self._sd_altered_lines = {}
         echoes = {m.data.strip() for m in sent}
+        captured = capture()
+        for raw in captured:
+            for line in _strip_prompt_prefixes([raw]):
+                self._note_altered_line(raw, line)
         lines = [
             line for line in _strip_prompt_prefixes(
                 split_glued_list_end(
-                    split_glued_error_reply(_strip_prompt_prefixes(capture()))
+                    split_glued_error_reply(_strip_prompt_prefixes(captured))
                 )
             )
             if line.strip() and line.strip() not in echoes
@@ -3994,7 +3998,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
             raise SdCardListIncompleteException(lines, "no end-of-listing marker")
         files: List[SdCardFileInfo] = []
         for line in listing:
-            # Without the dropped characters the path could be another file's.
+            # What was dropped from the line may be part of the path, which
+            # could be another file's without it.
             altered = self._sd_altered_lines.get(line)
             path = split_listed_path(altered.pop(0))[0] if altered else None
             files.extend(
@@ -4002,6 +4007,15 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 for f in parse_sd_card_file_list([line])
             )
         return files
+
+    def _note_altered_line(self, raw: str, line: str) -> None:
+        """Keep what the device sent for a reply line, without its prompt, if
+        ``line``, what is used of it, is not the same."""
+        sent = raw.rstrip()
+        if sent.upper().startswith("DAQIFI> "):
+            sent = sent[len("DAQIFI> "):]
+        if sent != line:
+            self._sd_altered_lines.setdefault(line, []).append(sent)
 
     def _execute_raw_text_capture(
         self,
@@ -4057,8 +4071,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                         continue
                     ln = rest
                 lines.append(ln)
-                if not raw.isascii():
-                    self._sd_altered_lines.setdefault(ln, []).append(raw.strip())
+                self._note_altered_line(raw, ln)
             return lines
 
         return self._execute_raw_capture(_accumulate, pre_capture=send_action)
