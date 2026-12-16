@@ -227,9 +227,12 @@ def test_a_bare_name_on_older_firmware_is_sent_as_it_is() -> None:
 
 
 def test_a_card_with_only_numbered_folders() -> None:
-    device, _ = _device({"DAQiFi/P001/log.csv": b"x1"}, version="3.8.0")
+    device, card = _device({"DAQiFi/P001/log.csv": b"x1"}, version="3.8.0")
     assert _download(device, "log.csv")[0] == b"x1"
     assert _download(device, "DAQiFi/P001/log.csv")[0] == b"x1"
+    with pytest.raises(ValueError, match="only listed in a subfolder"):
+        device.delete_sd_card_file("log.csv")
+    assert list(card.files) == ["DAQiFi/P001/log.csv"]
 
 
 def test_another_sd_directory() -> None:
@@ -275,11 +278,12 @@ def test_a_nested_sd_directory() -> None:
     for name in ("x.csv", "b/x.csv"):
         with pytest.raises(ValueError):
             _download(device, name)
-        with pytest.raises(ValueError):
-            device.delete_sd_card_file(name)
     for name in list(files):
         assert _download(device, name)[0] == files[name]
-    assert card.files == files
+    with pytest.raises(ValueError, match="only listed in a subfolder"):
+        device.delete_sd_card_file("y.csv")
+    device.delete_sd_card_file("x.csv")
+    assert list(card.files) == ["a/b/b/x.csv", "a/b/P001/y.csv"]
 
 
 @pytest.mark.parametrize("version, known", [("3.7.0", True), ("3.9.1", False)])

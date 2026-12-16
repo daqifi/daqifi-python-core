@@ -188,6 +188,8 @@ class _SdCardChangedError(_NotSentError, RuntimeError):
     """... another command may have changed the SD card or its directory."""
 
 
+# A folder the firmware makes in a full SD directory (firmware #689).
+_SD_NUMBERED_FOLDER_RE = re.compile(r"/P\d{3}/$")
 _SCPI_STRING_RE = re.compile(rb"\"[^\"]*(?:\"|$)|'[^']*(?:'|$)")
 # Commands after which an SD listing may no longer hold: another SD directory,
 # or other files in it. Full and short form; ``S`` is the short form of
@@ -4059,13 +4061,23 @@ class DaqifiStreamingDevice(DaqifiDevice):
         return file_name, size or None
 
     def _check_sd_file_to_delete(self, file_name: str, state: Tuple[int, int]) -> None:
-        """Raise if this bare name is only listed in a subfolder."""
-        in_directory, elsewhere = find_listed_name(
-            file_name, self._sd_listing(state) or ()
-        )
-        # Older firmware can't reach a subfolder. It is not told apart from a
-        # nested SD directory here, and the device refuses what it doesn't find.
-        if in_directory is None and elsewhere and self._takes_listed_sd_path():
+        """Raise if this bare name is only listed in a subfolder. The device
+        would not find it there; this says why."""
+        listing = self._sd_listing(state) or ()
+        in_directory, elsewhere = find_listed_name(file_name, listing)
+        if in_directory is not None or not elsewhere:
+            return
+
+        def _may_be_the_sd_directory(folder: str) -> bool:
+            # A nested one: everything listed is in it.
+            return not _SD_NUMBERED_FOLDER_RE.search(folder) and all(
+                f.path.startswith(folder) for f in listing
+            )
+
+        if not any(
+            _may_be_the_sd_directory(f.path[: f.path.rindex("/") + 1])
+            for f in elsewhere
+        ):
             raise ValueError(
                 f"{file_name!r} is only listed in a subfolder: "
                 + ", ".join(f.path for f in elsewhere)
