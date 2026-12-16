@@ -322,7 +322,7 @@ device = DaqifiDeviceFactory.connect_serial("/dev/ttyACM0")  # a COM port on Win
 try:
     files = device.get_sd_card_files()
     for f in files:
-        print(f.path, f.path_size)
+        print(f.path, f.size)
 except RuntimeError as e:
     print(f"Not possible right now: {e}")  # e.g. SD logging in progress
 except SdCardNotPresentException:
