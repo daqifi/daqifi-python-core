@@ -23,7 +23,12 @@ from daqifi.exceptions import (
     SdCardFileNotFoundException,
     SdCardOperationException,
 )
-from daqifi.sdcard import END_OF_FILE_MARKER, SdCardFileInfo, parse_sd_card_file_list
+from daqifi.sdcard import (
+    END_OF_FILE_MARKER,
+    SdCardFileInfo,
+    parse_sd_card_file_list,
+    path_inside_sd_directory,
+)
 
 _spec = importlib.util.spec_from_file_location(
     "_sd_fakes_287",
@@ -271,6 +276,19 @@ def test_a_listed_path_never_means_another_file(version, known) -> None:
                     sent += 1
                     assert card._find(operand) == path, (directory, paths)
     assert sent and bool(refused) is not (known and version == "3.8.0")
+
+
+@pytest.mark.parametrize("paths, inside", [
+    (["DAQiFi/a.csv", "DAQiFi/P001/b.csv"], ["a.csv", "P001/b.csv"]),
+    (["DAQiFi/a.csv", "daqifi/P001/b.csv"], ["a.csv", "P001/b.csv"]),
+    (["DAQiFi/a.csv", "DAQiFi/daqifi/b.csv"], ["a.csv", None]),
+    (["a/b/x.csv", "a/B/y.csv"], [None, None]),
+    (["a/x.csv", "b/x.csv"], [None, None]),
+    (["x.csv"], [None]),
+])
+def test_the_path_inside_the_sd_directory(paths, inside) -> None:
+    files = [SdCardFileInfo("x.csv", path=p) for p in paths]
+    assert [path_inside_sd_directory(p, files) for p in paths] == inside
 
 
 def test_a_bare_name_still_works_without_a_certain_directory() -> None:
