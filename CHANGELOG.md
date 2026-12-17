@@ -6,6 +6,15 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `SdCardFileInfo.path` is the file as the device lists it, with its folders
+  (#287). On `DaqifiStreamingDevice`, `download_sd_card_file` and
+  `download_sd_card_file_to_temp` accept it, so files in the numbered folders
+  (`P001`, ...) of a full SD directory can be downloaded. It has to be exactly a
+  path from the last listing on this connection, and the device must have
+  reported firmware v3.8.0 or later on this connection; any other name with a
+  folder raises `ValueError`, as before, and the message says what is missing.
+
 ### Behaviour changes
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
   refuses the start, instead of returning as if logging had begun. It clears

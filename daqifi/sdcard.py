@@ -798,6 +798,16 @@ def throw_if_sd_card_list_error(lines):
     # continues.
 
 
+_LISTED_SIZE_RE = re.compile(r"[ \t]+([0-9]+)$")
+
+
+def split_listed_path(line: str) -> Tuple[str, Optional[int]]:
+    """The path and size in a line of the listing. A path may contain spaces,
+    so only a decimal last token is the size."""
+    size = _LISTED_SIZE_RE.search(line)
+    return (line[: size.start()], int(size[1])) if size else (line, None)
+
+
 def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
     """Parse text lines from the device's SD-card LIST? response.
 
@@ -831,6 +841,8 @@ def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
         # The firmware lists "<path> <size>" (sd_card_manager.c) — the
         # first whitespace token is the path, a decimal second one the size.
         size: Optional[int] = None
+        # A leading space is part of the path, not of file_name.
+        path, path_size = split_listed_path(raw.rstrip())
         token_end = -1
         for sep in (" ", "\t"):
             idx = line.find(sep)
@@ -849,7 +861,10 @@ def parse_sd_card_file_list(lines: Iterable[str]) -> List["SdCardFileInfo"]:
         if any(ord(c) < 0x20 or ord(c) == 0x7F for c in file_name):
             continue
         out.append(
-            SdCardFileInfo(file_name, _try_parse_log_filename_date(file_name), size)
+            SdCardFileInfo(
+                file_name, _try_parse_log_filename_date(file_name), size,
+                path, path_size,
+            )
         )
     return out
 
@@ -861,17 +876,26 @@ class SdCardFileInfo:
     `created_date` is parsed from the filename when available; `None`
     if the parser couldn't extract it. `size` is the byte count the
     listing reported, `None` if it gave none.
+
+    `path` is the file as the device lists it, with its folders, e.g.
+    ``DAQiFi/P001/log.csv``. Without one it is `file_name`. `path_size` is
+    the byte count listed for it. The two differ from `file_name` and `size`
+    for a name with a space: `file_name` ends there, and `size` is `None`.
     """
 
     file_name: str
     created_date: Optional[datetime] = None
     size: Optional[int] = None
+    path: str = ""
+    path_size: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.file_name is None:
             raise TypeError("file_name must not be None")
         if not self.file_name.strip():
             raise ValueError("file_name must not be empty or whitespace")
+        if not self.path:
+            object.__setattr__(self, "path", self.file_name)
 
 
 @dataclass(frozen=True)

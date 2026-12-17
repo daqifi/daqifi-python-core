@@ -322,7 +322,7 @@ device = DaqifiDeviceFactory.connect_serial("/dev/ttyACM0")  # a COM port on Win
 try:
     files = device.get_sd_card_files()
     for f in files:
-        print(f.file_name, f.size)
+        print(f.path, f.size)
 except RuntimeError as e:
     print(f"Not possible right now: {e}")  # e.g. SD logging in progress
 except SdCardNotPresentException:
@@ -336,6 +336,22 @@ except SdCardOperationException as e:
 finally:
     device.disconnect()
 ```
+
+`f.path` is the file with its folders, as the device lists it. Once the SD
+directory has 64 entries, firmware v3.8.0 and newer records into folders `P001`,
+`P002`, ... in it, e.g. `DAQiFi/P001/log.csv`. To download such a file, pass
+`f.path` to `download_sd_card_file()`. It has to be exactly a path from the last
+listing on this connection, and the device must have reported firmware v3.8.0 or
+later on it (`initialize()` asks for the version). Any other name with a folder
+raises `ValueError`, and so does a path with characters outside ASCII or a
+leading space. Firmware v3.8.0 to v3.9.1 can't return a file whose name is
+longer than 40 characters, `P001/` included; the download then raises
+`TimeoutError`.
+
+A bare `f.file_name` is sent as it is, and the device looks for it directly in
+the SD directory. Files in subfolders can't be deleted through this library yet.
+After setting another SD directory with a raw command, list the files again
+before downloading by path.
 
 Listing, downloading and deleting refuse while this session is logging to
 the SD card; stop logging first. `is_logging_to_sd_card` and
