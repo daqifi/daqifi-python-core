@@ -30,6 +30,7 @@ class TestSimpleCommands:
             (scpi_commands.disable_storage_sd, "SYSTem:STORage:SD:ENAble 0"),
             (scpi_commands.get_sd_file_list, "SYSTem:STORage:SD:LIST?"),
             (scpi_commands.format_sd_card, "SYSTem:STORage:SD:FORmat"),
+            (scpi_commands.get_sd_format_status, "SYSTem:STORage:SD:FORmat?"),
             (scpi_commands.get_sd_max_file_size, "SYSTem:STORage:SD:MAXSize?"),
             (scpi_commands.get_sd_benchmark_results, "SYSTem:STORage:SD:BENCHmark?"),
             (scpi_commands.get_stream_interface, "SYSTem:STReam:INTerface?"),

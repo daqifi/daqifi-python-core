@@ -94,6 +94,11 @@ def disable_storage_sd() -> ScpiMessage:
     return ScpiMessage("SYSTem:STORage:SD:ENAble 0")
 
 
+def get_storage_sd_enabled() -> ScpiMessage:
+    """Query whether SD storage is on: ``1`` or ``0`` (firmware v3.5.0)."""
+    return ScpiMessage("SYSTem:STORage:SD:ENAble?")
+
+
 def get_sd_file_list() -> ScpiMessage:
     return ScpiMessage("SYSTem:STORage:SD:LIST?")
 
@@ -174,6 +179,12 @@ def delete_sd_file(file_name: str) -> ScpiMessage:
 def format_sd_card() -> ScpiMessage:
     """Destructively format the SD card."""
     return ScpiMessage("SYSTem:STORage:SD:FORmat")
+
+
+def get_sd_format_status() -> ScpiMessage:
+    """Query the format: ``<status>,<percent>``, status 0 idle, 1 running,
+    2 done, -1 failed. The device forgets a 2 or -1 once it has been read."""
+    return ScpiMessage("SYSTem:STORage:SD:FORmat?")
 
 
 def set_sd_max_file_size(num_bytes: int) -> ScpiMessage:

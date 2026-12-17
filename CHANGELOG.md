@@ -24,6 +24,20 @@ aims to follow [Semantic Versioning](https://semver.org/).
   back, as `stop_sd_card_logging` does, and cached SD file sizes are dropped
   once `START` is sent. If this session is streaming when it is called, the
   stream is stopped first. An idle start's commands are otherwise unchanged.
+- `DaqifiStreamingDevice.format_sd_card` now waits until the device has
+  finished formatting, then turns SD storage off and checks that the device
+  did it (#237). It used to return at once; the device refuses `SD:ENAble 0`
+  during a format, so SD storage stayed on and the refusal went unnoticed.
+  Firmware with daqifi/daqifi-nyquist-firmware#1529 refuses a stream over
+  WiFi while SD storage is on. The wait grows with the card (about 13 s for
+  32 GB, 94 s for 256 GB) and ends after 10 minutes at most, or after 60 s
+  without an answer. A refused, failed, unfinished or
+  unanswered format, or one whose result was lost, now raises
+  `SdCardOperationException`, and a missing card `SdCardNotPresentException`.
+  It still stops a running stream and doesn't
+  resume it. The call takes the device's exchange lock for the whole wait, so
+  other queries on the same device wait too. Not changed:
+  `NyquistDevice.sd_format()`, where the caller turns SD on and off.
 - `NyquistDevice.connect()` releases its port on ANY exception, interrupts
   included (`KeyboardInterrupt`, `SystemExit`), and re-raises it unchanged
   (#289). An interrupt in the echo-disable, the `*IDN?`, channel setup or the

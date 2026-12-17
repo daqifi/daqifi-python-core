@@ -72,7 +72,13 @@ class _ScriptedSerialStream:
         self._lock = threading.Lock()
         # A real device always answers SYSTem:ERRor?, which the SD listing
         # sends as its end-of-reply terminator (#188).
-        self.response_map = {b"SYSTem:ERRor?": b'0,"No error"\r\n'}
+        self.response_map = {
+            b"SYSTem:ERRor?": b'0,"No error"\r\n',
+            # format_sd_card polls this until the format is over (#237).
+            b"SD:FORmat?": b"2,100\r\n",
+            # And then asks whether SD storage is off.
+            b"SD:ENAble?": b"0\r\n",
+        }
         self.response_map.update(response_map or {})
         # Cap bytes returned per ``read()`` call so tests can force
         # multi-chunk delivery of a single response (exercises the
