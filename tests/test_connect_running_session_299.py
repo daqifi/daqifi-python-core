@@ -5,15 +5,17 @@ then refuses setup commands (-221) until the stream stops, so the next
 connect() used to fail or come up half-configured. The policy (coordinator
 decision B):
 
-- connect() listens SILENTLY first (r6). The firmware writes nothing to
-  USB unasked, so bytes that keep arriving are a stream pouring into THIS
-  port: it is stopped (None/True) or the open is refused (False). What is
-  heard is never parsed. A stop is confirmed only after the port goes
-  quiet, by clean reads;
-- on a quiet port the state is read with stream-safe queries in clean
-  reply windows (two agreeing if anything was heard): a USB stream to this
-  port (bit 4 with SYSTem:STReam:INTerface? at USB or USB+SD) is stopped;
-  an UNKNOWN state is stopped only by stop_running=True;
+- connect() listens SILENTLY first. The firmware writes nothing to USB
+  unasked and streams at 1 Hz or faster, so bytes that come back after a
+  gap (or never pause) are a stream pouring into THIS port: it is stopped
+  (None/True) or the open is refused (False). What is heard is never
+  parsed. A stop is confirmed only after 2.5 s of silence (r8);
+- a query is written only to a port proven silent (1.2 s with nothing
+  heard, 2.5 s after a leftover), so any byte in its window but the echo,
+  a prompt or the reply is an anomaly: UNKNOWN, never parsed (r8). A USB
+  stream to this port (bit 4 with SYSTem:STReam:INTerface? at USB or
+  USB+SD) is stopped; an UNKNOWN state is stopped only by
+  stop_running=True;
 - an SD-only recording or another transport's stream is left alone: the
   session is reported (session_active), the echo setter and the metadata
   query run as usual (firmware answers both mid-session, fw#1635), and
@@ -72,6 +74,14 @@ def pb_frame(codes, ts=123456789, extra=None, raw_tail=b""):
         extra(msg)
     body = msg.SerializeToString() + raw_tail
     return _varint(len(body)) + body
+
+
+def codes_for_bytes(data):
+    """sint32 codes whose zigzag varints are exactly ``data`` (each byte
+    below 0x80 is a one-byte varint), so a frame's packed field 2 holds
+    those bytes verbatim."""
+    assert all(b < 0x80 for b in data)
+    return [b // 2 if b % 2 == 0 else -(b + 1) // 2 for b in data]
 
 
 def mask_field(mask):
@@ -294,12 +304,12 @@ def _open(monkeypatch, board, stop_running=None, probe=True):
 
 def test_a_usb_stream_pouring_in_is_stopped_before_any_query(monkeypatch):
     """r6: bytes that keep arriving while nothing was sent are a stream to
-    this port. STOP is the first write; the port must go quiet, and only
-    then is the state read, with clean windows (two agreeing: bytes were
-    heard)."""
+    this port. STOP is the first write; the port must stay silent 2.5 s,
+    and only then is the state read. Bytes heard may have queued an error,
+    so the queue is popped (r8)."""
     board = _Board(usb_stream=True)
     iface = _open(monkeypatch, board)
-    assert board.written == [STOP, COND, COND, ECHO]
+    assert board.written == [STOP, COND, ERRQ, ECHO]
     assert iface.session_streaming_here_at_open is False
     assert iface.session_stream_pouring_at_open is False
     assert iface.session_bytes_at_open > 0
@@ -337,9 +347,8 @@ def test_a_stream_to_another_transport_is_left_running(monkeypatch, interface):
 
 @pytest.mark.parametrize("interface", [0, 3])
 def test_a_slow_usb_stream_between_packets_is_stopped(monkeypatch, interface):
-    """Review M2: a 1 Hz stream sends nothing in the listen windows, but
-    the board measures with a USB interface, so the stream is to this port
-    and was left behind."""
+    """Review M2: nothing arrives, but the board measures with a USB
+    interface, so the stream is to this port and was left behind."""
     board = _Board(measuring=True, interface=interface)
     iface = _open(monkeypatch, board)
     assert board.written == [COND, IFACE, STOP, COND, ECHO]
@@ -359,15 +368,15 @@ def test_a_slow_usb_stream_is_kept_with_stop_running_false(monkeypatch):
 def test_a_digit_line_inside_the_reply_is_never_taken_and_never_stops(
         monkeypatch):
     """Review L1: a frame whose samples hold a digits-only line lands
-    before every reply. Every window is noisy, so nothing is parsed and the
-    state is UNKNOWN: bytes alone never STOP by default, and the setup that
-    would write into the stream is skipped."""
+    before the reply on a proven port: an anomaly, so nothing is parsed and
+    the state is UNKNOWN (r8): it never STOPs by default, and the setup
+    that would write into the stream is skipped."""
     noise = pb_frame(codes_for_bytes(b"\r\n1040\r\n"))
     board = _Board(measuring=True, interface=1,
                    packet_after={COND.strip(): noise, IFACE.strip(): noise})
     iface = _open(monkeypatch, board)
     assert STOP not in board.written
-    assert set(board.written) == {COND}
+    assert set(board.written) == {COND, ERRQ}   # the anomaly may have queued
     assert iface.session_condition_at_open is None
     assert iface.session_streaming_here_at_open is None
     assert iface.session_stream_pouring_at_open is True
@@ -694,15 +703,37 @@ def test_r6_connect_false_with_a_pouring_port_raises_and_releases_it(
     assert board.is_open is False
 
 
-def test_a_sample_is_never_taken_for_the_identity(monkeypatch):
-    """Re-gate #5: a CSV row of a slow stream kept on this port lands
-    before the *IDN? reply. That window is noisy and is retried; the
-    identity comes from clean windows."""
-    board = _Board(measuring=True, interface=0, reply_delay_polls=3,
-                   once_after={b"*IDN?": b"12.500,1.25,3.50\r\n"})
-    dev, _ = _connect(monkeypatch, board, stop_running=False)
-    assert dev._device_info["idn"] == IDN_LINE
-    assert dev.session_active is True
+#: Bytes that land before the *IDN? reply and must never be the identity.
+IDN_DECOYS = {
+    "csv": b"12.500,1.25,3.50\r\n",
+    "frame-daqifi": bytes.fromhex(
+        "1908c6ecd8e30412084441516946692c0a2a020000aa0202ffff"),
+    "frame-digits-identity": pb_frame(codes_for_bytes(
+        b"\r\n1040\r\nDAQiFi,Nq9,EVIL,99-99\r\n7\r\n")),
+    "binary-identity": b"\x12\x05\r\nDAQiFi,Nq9,EVIL,99-99\r\n",
+    "short": b"DAQiFi,partial\r\n",
+    "blank": b"DAQiFi,Nq1,,01-02\r\n",
+    "invalid-frame": pb_frame(codes_for_bytes(b"DAQiFi,Nq9,EVIL,99\r\n"),
+                              raw_tail=b"\x0d\x00\x00\x00\x00"),
+}
+
+
+@pytest.mark.parametrize("decoy", list(IDN_DECOYS), ids=list(IDN_DECOYS))
+def test_a_decoy_is_never_taken_for_the_identity(monkeypatch, decoy):
+    """Re-gate #5, r3 #6, r5: with a slow stream kept on this port, bytes
+    land before the *IDN? reply. On a proven port that is an anomaly: the
+    identity is unreadable and connect raises, never taking the decoy."""
+    board = _Board(measuring=True, interface=0, idn_delay_polls=20,
+                   once_after={b"*IDN?": IDN_DECOYS[decoy]})
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    monkeypatch.setattr(NyquistDevice, "refresh_metadata",
+                        lambda self, timeout=2.0: None)
+    with pytest.raises(DAQiFiConnectionError, match="identity") as info:
+        NyquistDevice.connect("FAKEPORT", stop_running=False)
+    assert "stop_running=True" in str(info.value)
+    assert info.value.session_stream_pouring is True
+    assert board.measuring is True
+    assert board.is_open is False
 
 
 @pytest.mark.parametrize("bad", [0, 1, "yes"])
@@ -804,27 +835,14 @@ def test_r3_4_a_refused_probe_leaves_no_error_queued(monkeypatch):
 def test_r3_5_an_ignored_stop_keeps_a_slow_usb_stream_here(monkeypatch):
     """r3 #5: after an ignored STOP the state is read again (bit 4, then
     the interface), so the stream is still known to be here: the identity
-    comes from a clean window, never from a CSV row, and nothing is set
-    up."""
+    comes from a reply window, and nothing is set up."""
     board = _Board(measuring=True, interface=0, stop_works=False,
-                   once_after={b"*IDN?": b"12.500,1.25,3.50\r\n"},
                    idn_delay_polls=30)
     dev, calls = _connect(monkeypatch, board)
     assert dev._device_info["idn"] == IDN_LINE
     assert dev.session_active is True
     assert ECHO not in board.written
     assert calls == []
-
-
-def test_r3_6_a_binary_frame_holding_daqifi_is_not_the_identity(monkeypatch):
-    """r3 #6: a protobuf frame whose samples spell `DAQiFi,\\n`, landing
-    before the *IDN? reply of a slow stream kept on this port."""
-    frame = bytes.fromhex("1908c6ecd8e30412084441516946692c0a2a020000aa0202ffff")
-    board = _Board(measuring=True, interface=0, reply_delay_polls=5,
-                   once_after={b"*IDN?": frame})
-    dev, _ = _connect(monkeypatch, board, stop_running=False)
-    assert dev._device_info["idn"] == IDN_LINE
-    assert dev.session_active is True
 
 
 def test_r3_7_an_echo_failure_does_not_hide_a_confirmed_stop(monkeypatch):
@@ -844,14 +862,6 @@ def test_r3_7_an_echo_failure_does_not_hide_a_confirmed_stop(monkeypatch):
 # between whole stream writes (V). Each write is assumed to hold whole
 # DaqifiOutMessage frames (I; the hardware run is its check). These boards
 # send real frames and put each reply right after one.
-
-def codes_for_bytes(data):
-    """sint32 codes whose zigzag varints are exactly ``data`` (each byte
-    below 0x80 is a one-byte varint), so a frame's packed field 2 holds
-    those bytes verbatim."""
-    assert all(b < 0x80 for b in data)
-    return [b // 2 if b % 2 == 0 else -(b + 1) // 2 for b in data]
-
 
 class _PacedBoard(_Board):
     """A board streaming real 8-channel frames at ``rate`` bytes/s of wall
@@ -921,9 +931,10 @@ def test_r4_default_connect_stops_a_real_usb_stream_at_any_rate(
     digit tail for candidates, the state read UNKNOWN, and the default
     stopped 3/5 at 20 kB/s down to 0/5 at 800 kB/s. r6: the silent listen
     finds the stream pouring in, STOP is the first write (no reply is ever
-    parsed during the stream), and it stops 5/5 at every rate."""
+    parsed during the stream), and it stops at every rate. Two seeds: what
+    is heard is never parsed, so the frames' content no longer matters."""
     results = []
-    for seed in range(5):
+    for seed in range(2):
         board = _PacedBoard(rate, seed, usb_stream=True, mask=mask)
         dev, _ = _connect(monkeypatch, board)
         results.append((board.written[0] == STOP,
@@ -931,7 +942,7 @@ def test_r4_default_connect_stops_a_real_usb_stream_at_any_rate(
                         dev.session_stopped_at_connect,
                         dev.session_condition))
         dev._comm.close()
-    assert results == [(True, False, True, 0)] * 5, results
+    assert results == [(True, False, True, 0)] * 2, results
 
 
 def test_r4_an_sd_only_recording_with_no_bytes_is_left_running(
@@ -1002,7 +1013,7 @@ def test_r6_an_ignored_stop_on_a_slow_stream_raises_from_stop_session(
     assert dev.session_active is True
 
 
-def test_r5_digits_and_daqifi_inside_a_frame_are_never_a_reply(monkeypatch):
+def test_r5_digits_and_daqifi_inside_a_frame_are_never_a_reply():
     """A frame whose packed samples spell a digit line and a whole identity
     line lands before a reply: neither is read."""
     inside = b"\r\n1040\r\nDAQiFi,Nq9,EVIL,99-99\r\n7\r\n"
@@ -1011,12 +1022,6 @@ def test_r5_digits_and_daqifi_inside_a_frame_are_never_a_reply(monkeypatch):
         "noisy", None)
     assert classify_reply_window(frame + IDN_LINE.encode() + b"\r\n",
                                  "*IDN?", REPLY_IDN) == ("noisy", None)
-    board = _Board(measuring=True, interface=0, reply_delay_polls=4,
-                   once_after={COND.strip(): frame, b"*IDN?": frame})
-    dev, _ = _connect(monkeypatch, board, stop_running=False)
-    assert dev._device_info["idn"] == IDN_LINE
-    assert dev.session_condition == 16
-    assert dev.session_active is True
 
 
 def test_r6_a_window_holding_any_frame_byte_is_noisy_never_parsed():
@@ -1051,9 +1056,9 @@ def test_r5_a_csv_usb_stream_is_read_and_stopped(monkeypatch):
                          ids=["ERROR", "plain-ERROR"])
 def test_r5_a_refused_probe_on_a_noisy_port_leaves_no_error(
         monkeypatch, answers):
-    """An error line seen only in noisy windows (a slow stream's frame
-    lands before every reply) is a refusal too: it is popped, so the
-    retries do not leave six -113s queued."""
+    """A frame lands before the refusal on a proven port: an anomaly, so
+    the state is UNKNOWN, and anything it may have queued is popped once
+    the port is proven silent again (r8)."""
     board = _Board(measuring=True, interface=0, answers_cond=answers,
                    packet_after={COND.strip(): CHUNK})
     iface = _open(monkeypatch, board)
@@ -1135,9 +1140,10 @@ def test_r5_pattern_1_at_100_hz_is_read_and_stopped(
     assert board.usb_stream is False
 
 
-def test_r5_an_unreadable_port_raises_with_the_stream_named(monkeypatch):
-    """Bytes heard, state unknown, and no identity: connect() raises, says
-    a stream may still reach the port, and carries what it found."""
+def test_r5_an_unreadable_port_raises_with_what_it_found(monkeypatch):
+    """A pouring stream stopped and proven silent, then the state and the
+    identity unreadable: connect() raises and carries what it found. The
+    port was proven silent, so no stream is reported as reaching it (r8)."""
     board = _Board(usb_stream=True, answers_cond=False,
                    idn_delay_polls=10 ** 9)
     monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
@@ -1146,9 +1152,9 @@ def test_r5_an_unreadable_port_raises_with_the_stream_named(monkeypatch):
     with pytest.raises(DAQiFiConnectionError) as info:
         NyquistDevice.connect("FAKEPORT")
     err = info.value
-    assert err.session_stream_pouring is True
+    assert board.written[0] == STOP
+    assert err.session_stream_pouring is False
     assert err.session_condition is None
-    assert "stop_running=True" in str(err)
     assert board.is_open is False                 # the port is released
 
 
@@ -1170,10 +1176,10 @@ def test_r5_short_frames_with_field_76_still_stop(monkeypatch, code):
     assert dev.session_condition == 0
 
 
-def test_r6_a_stale_value_before_the_query_is_discarded(monkeypatch):
-    """A leftover reply (`0`) arriving just after the listen ends, before
-    the first query, is drained by the silence required before each write:
-    it is never read as the (slower) reply."""
+def test_r6_a_stale_value_before_the_reply_is_never_read(monkeypatch):
+    """A stale `0` arriving just after the listen ends lands in the first
+    window ahead of the (slower) reply. The reply right behind it makes the
+    window an anomaly (r8): UNKNOWN, never 0."""
     board = _Board(sd_logging=True, reply_delay_polls=10)
     listen = SerialInterface._listen
 
@@ -1183,33 +1189,9 @@ def test_r6_a_stale_value_before_the_query_is_discarded(monkeypatch):
         return found
     monkeypatch.setattr(SerialInterface, "_listen", listen_then_leftover)
     iface = _open(monkeypatch, board)
-    assert iface.session_condition_at_open == 1024
-    assert board.written[:2] == [COND, COND]    # heard: two agreeing
+    assert iface.session_condition_at_open is None
+    assert iface.session_active_at_open is None
     assert STOP not in board.written
-
-
-def test_r5_the_listen_window_began_inside_a_line(monkeypatch):
-    """What the listen heard began mid-row ("77", the rest of the row in
-    the next read): that row is not a reply, so one more read is not
-    needed to outvote it."""
-    board = _Board(sd_logging=True, packet_after={COND.strip(): b"\r\n"})
-    board.late_once = b"77"               # arrives in the listen window
-    iface = _open(monkeypatch, board)
-    assert iface.session_condition_at_open == 1024
-    assert board.written == [COND, COND, ECHO, ERRQ]
-
-
-@pytest.mark.parametrize("decoy", [
-    b"\x12\x05\r\nDAQiFi,Nq9,EVIL,99-99\r\n",   # behind binary
-    b"DAQiFi,partial\r\n",                      # too few fields
-    b"DAQiFi,Nq1,,01-02\r\n",                   # a blank field
-    b"12.500,1.25,3.50\r\n",                    # a CSV row
-], ids=["binary", "short", "blank", "csv"])
-def test_r5_only_a_whole_clean_identity_is_taken(monkeypatch, decoy):
-    board = _Board(measuring=True, interface=0, idn_delay_polls=20,
-                   once_after={b"*IDN?": decoy})
-    dev, _ = _connect(monkeypatch, board, stop_running=False)
-    assert dev._device_info["idn"] == IDN_LINE
 
 
 def test_r5_a_reply_at_the_end_of_the_bytes_is_not_waited_past(monkeypatch):
@@ -1219,18 +1201,7 @@ def test_r5_a_reply_at_the_end_of_the_bytes_is_not_waited_past(monkeypatch):
     start = time.monotonic()
     value, _ = iface._read_state(Q, 0xFFFF)
     assert value == 1024
-    assert time.monotonic() - start < 0.6
-
-
-def test_r5_an_identity_inside_an_invalid_frame_is_not_taken(monkeypatch):
-    """14 channels whose small codes spell a whole identity line, in a
-    frame that fails validation: its first bytes make the window noisy."""
-    inside = b"DAQiFi,Nq9,EVIL,99\r\n"
-    bad = pb_frame(codes_for_bytes(inside), raw_tail=b"\x0d\x00\x00\x00\x00")
-    board = _Board(measuring=True, interface=0, idn_delay_polls=20,
-                   once_after={b"*IDN?": bad})
-    dev, _ = _connect(monkeypatch, board, stop_running=False)
-    assert dev._device_info["idn"] == IDN_LINE
+    assert time.monotonic() - start < 0.6    # the 0.1 s tail, not the cap
 
 
 # ============================== r6: silent listen, clean windows (#299)
@@ -1284,22 +1255,6 @@ class _SlowStream(_Board):
         return _Board.in_waiting.fget(self)
 
 
-@pytest.mark.parametrize("hz", [1, 3])
-def test_r6_a_slow_stream_takes_the_query_path_and_is_stopped(
-        monkeypatch, hz):
-    """Gaps longer than the quiet window: the bytes heard are discarded,
-    the state is read with two agreeing clean windows (bytes were heard),
-    and the stream to this port is stopped."""
-    board = _SlowStream(hz, reply_delay_polls=2)
-    dev, _ = _connect(monkeypatch, board)
-    assert board.written[:2] == [COND, COND]
-    assert board.written.index(IFACE) < board.written.index(STOP)
-    assert dev._comm.session_bytes_at_open > 0
-    assert dev.session_stopped_at_connect is True
-    assert dev.session_condition == 0
-    assert board.measuring is False
-
-
 def test_r6_a_10_hz_stream_pours_and_is_stopped_first(monkeypatch):
     """No 0.3 s gap for 1.5 s: pouring, so STOP is the first write."""
     board = _SlowStream(10)
@@ -1309,31 +1264,14 @@ def test_r6_a_10_hz_stream_pours_and_is_stopped_first(monkeypatch):
     assert iface.session_condition_at_open == 0
 
 
-@pytest.mark.parametrize("kw, cond", [(dict(), 0),
-                                      (dict(sd_logging=True), 1024)],
-                         ids=["idle", "sd-only"])
-def test_r6_stale_leftovers_then_silence_are_not_a_stream(
-        monkeypatch, kw, cond):
-    """Leftovers trickling in over 0.2 s, then silence: not a stream, so no
-    STOP; the state is read with two agreeing clean windows."""
-    board = _Board(**kw)
-    t0 = time.monotonic()
-    board._timed = [[t0, CHUNK], [t0 + 0.1, CHUNK], [t0 + 0.2, CHUNK]]
-    iface = _open(monkeypatch, board)
-    assert STOP not in board.written
-    assert board.written[:2] == [COND, COND]
-    assert iface.session_bytes_at_open == 3 * len(CHUNK)
-    assert iface.session_condition_at_open == cond
-
-
 @pytest.mark.parametrize("late_s", [1.25, 1.55],
                          ids=["auditor", "into-the-confirm-window"])
 def test_r6_f0_a_late_reply_never_confirms_an_ignored_stop(
         monkeypatch, late_s):
     """r5 #0: a measuring WiFi board ignores STOP; the interface reply
     comes after its read timed out, and the condition reply after STOP is
-    300 ms late. The late `1` is drained, or, landing in the confirming
-    window, needs a second clean read to agree: it never reads as idle."""
+    300 ms late. The late `1` is matched as the owed reply, never read as a
+    condition: it never reads as idle."""
     board = _Board(measuring=True, interface=1, stop_works=False,
                    timed={IFACE.strip(): [late_s], COND.strip(): [0, 0.3]})
     iface = _open(monkeypatch, board, stop_running=True)
@@ -1345,9 +1283,9 @@ def test_r6_f0_a_late_reply_never_confirms_an_ignored_stop(
 
 def test_r6_f1_a_cut_frame_whose_length_byte_is_lf_is_never_read(
         monkeypatch):
-    """r5 #1, impossible by construction: nothing heard unasked is parsed,
-    and a window holding any frame byte is noisy. The auditor's 2 Hz
-    one-channel stream, each frame cut after its first 5 bytes."""
+    """r5 #1, impossible by construction: nothing heard unasked is parsed.
+    The auditor's 2 Hz one-channel stream, each frame cut after its first
+    5 bytes: it pours, and is stopped before any query."""
     assert pb_frame([100], ts=1 << 30) == bytes.fromhex(
         "0a0880808080041202c801")
     board = _SlowStream(2, split=5, step=21_000_000, reply_delay_polls=2)
@@ -1376,11 +1314,10 @@ F3_ROW = b"42000000,1.25,42000000,3.50\r\n"
 def test_r6_f3_measuring_with_the_interface_unknown_is_treated_as_pouring(
         monkeypatch):
     """r5 #3: firmware refuses INTerface? while measuring. The port may
-    still be poured into, so the identity comes from clean windows only
-    (never the CSV row), and the echo setter and metadata are skipped."""
+    still be poured into, so the identity comes from a reply window, and
+    the echo setter and metadata are skipped."""
     board = _CondButNoInterface(measuring=True, interface=0,
-                                idn_delay_polls=30,
-                                once_after={b"*IDN?": F3_ROW})
+                                idn_delay_polls=30)
     dev, calls = _connect(monkeypatch, board, stop_running=False)
     assert dev._device_info["idn"] == IDN_LINE
     assert dev._comm.session_stream_pouring_at_open is True
@@ -1390,8 +1327,8 @@ def test_r6_f3_measuring_with_the_interface_unknown_is_treated_as_pouring(
 
 def test_r6_f3_a_row_before_every_identity_reply_raises_never_taken(
         monkeypatch):
-    """The auditor's board: the row lands before EVERY *IDN? reply. No
-    window is clean, so connect raises rather than take the row."""
+    """The auditor's board: the row lands before EVERY *IDN? reply, an
+    anomaly: connect raises rather than take the row."""
     board = _CondButNoInterface(measuring=True, interface=0,
                                 idn_delay_polls=30,
                                 packet_after={b"*IDN?": F3_ROW})
@@ -1480,10 +1417,9 @@ def test_r6_a_junk_byte_before_an_error_word_is_noisy_not_a_refusal():
 # ================== r7: one outstanding query, unasked bytes, error pops
 
 def test_r7_f0_a_retried_stop_session_never_takes_a_late_reply(monkeypatch):
-    """r6 #0: the first stop_session() leaves its interface query
-    unanswered; the second must not take that late `1` as its condition.
-    The query stays outstanding on the instance, and nothing is asked until
-    its line arrives."""
+    """r6 #0: an interface reply comes after its read timed out; it is
+    matched as the owed reply and never taken as a condition, here or in
+    the retried stop_session()."""
     board = _Board(measuring=True, interface=1, stop_works=False)
     dev, _ = _connect(monkeypatch, board)
     board.timed = {IFACE.strip(): [1.55], COND.strip(): [0, 0.3]}
@@ -1525,24 +1461,10 @@ class _TailAfterReply(_Board):
         super()._handle(line)
 
 
-def test_r7_f2_a_frame_tail_after_a_clean_reply_is_never_the_interface(
-        monkeypatch):
-    """r6 #2: bytes after the reply line in the same read count as heard,
-    so the interface needs two agreeing clean reads."""
-    assert _TailAfterReply.FRAME[-2:] == b"1\n"
-    board = _TailAfterReply(measuring=True, interface=0,
-                            timed={IFACE.strip(): [0.05] * 6})
-    dev, calls = _connect(monkeypatch, board)
-    assert STOP in board.written
-    assert dev.session_stopped_at_connect is True
-    assert calls == [2.0]
-
-
 def test_r7_f3_a_byte_in_the_last_pre_query_sleep_is_not_the_reply(
         monkeypatch):
-    """r6 #3: a leftover `1` arriving 398 ms after verify, inside the last
-    sleep of the pre-query silence: the port is polled again before the
-    write, so it is drained, never read as the condition."""
+    """r6 #3: a leftover `1` arriving 398 ms after verify lands in the
+    listen: heard, then 2.5 s of silence, never read as the condition."""
     board = _Board(sd_logging=True, reply_delay_polls=3)
 
     def verify(port):
@@ -1559,8 +1481,8 @@ def test_r7_f3_a_byte_in_the_last_pre_query_sleep_is_not_the_reply(
 
 
 def test_r7_f4_a_stream_that_pours_after_an_ignored_stop_raises(monkeypatch):
-    """r6 #4: quiet at first (the 5 Hz stream starts at 0.7 s), USB, so
-    STOP; it is ignored and the port never goes quiet: connect raises
+    """r6 #4: the 5 Hz stream starts at 0.7 s, inside the listen, so it
+    pours; STOP is ignored and the port never goes quiet: connect raises
     instead of returning on a stream still running."""
     board = _SlowStream(5, first_s=0.7, stop_works=False)
     monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
@@ -1582,7 +1504,7 @@ def test_r7_f5_an_unterminated_identity_fragment_is_not_the_identity(
 
 def test_r7_f6_a_timed_out_refused_probe_leaves_no_error(monkeypatch):
     """r6 #6: the condition probe's error reply comes after its read timed
-    out. Its -113 is popped at the end of connect."""
+    out; matched as the owed reply, its -113 is popped (r7 #3)."""
     board = _Board(answers_cond="error", timed={COND.strip(): [1.06]})
     dev, _ = _connect(monkeypatch, board)
     assert board.errq == []
@@ -1605,8 +1527,8 @@ def test_r7_f6_a_refused_setter_after_a_timed_out_probe_is_popped(
 
 
 def test_r7_f6_a_stale_error_heard_on_an_idle_board_is_popped(monkeypatch):
-    """An error marker heard unasked on a board read as idle: an error may
-    be queued, so it is popped."""
+    """Bytes heard unasked (here an error line) on a board read as idle: an
+    error may be queued, so it is popped."""
     board = _Board()
     board.errq.append(-113)
     board.late_once = b"**ERROR: -113, Undefined header\r\n"
@@ -1616,15 +1538,16 @@ def test_r7_f6_a_stale_error_heard_on_an_idle_board_is_popped(monkeypatch):
 
 
 def test_r7_f7_a_printable_frame_tail_does_not_hide_an_error(monkeypatch):
-    """r6 #7: the frame before the error reply ends in `5`, so the run
-    reads `5**ERROR: ...`; the marker is found anywhere in it and the
-    queue is popped."""
+    """r6 #7: the frame before the error reply ends in `5`. On a proven
+    port that is an anomaly: the state and the identity are unreadable, so
+    connect raises, and the queue is popped first (r8)."""
     board = _Board(answers_cond="error",
                    packet_after={COND.strip(): pb_frame([3400])})
     assert pb_frame([3400])[-1:] == b"5"
-    dev, _ = _connect(monkeypatch, board)
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    with pytest.raises(DAQiFiConnectionError, match="identity"):
+        NyquistDevice.connect("FAKEPORT")
     assert board.errq == []
-    dev.power_up()
 
 
 def test_r7_a_reply_never_received_blocks_every_later_query(monkeypatch):
@@ -1632,9 +1555,11 @@ def test_r7_a_reply_never_received_blocks_every_later_query(monkeypatch):
     nothing else is asked; the state is unreadable, and a stop is not
     confirmed."""
     board = _Board(sd_logging=True, timed={COND.strip(): [60, 60, 60]})
-    board.late_once = CHUNK               # heard: a timeout is retried
+    board.late_once = CHUNK
     iface = _open(monkeypatch, board)
-    assert board.written == [COND]        # bytes heard, state unknown
+    # Owed, so no other query is asked; the port was proven silent, so the
+    # echo setter goes out.
+    assert board.written == [COND, ECHO]
     assert iface.session_condition_at_open is None
     board.written.clear()
     assert iface.stop_running_session() is None
@@ -1645,7 +1570,7 @@ def test_r7_f6_an_error_left_before_a_timed_out_probe_is_popped(monkeypatch):
     """A probe query timed out (its late reply is a value, the board is
     idle): an error may be queued, so the queue is popped anyway."""
     board = _Board(timed={COND.strip(): [1.06]})
-    board.late_once = CHUNK               # heard: the timeout is retried
+    board.late_once = CHUNK
     board.errq.append(-200)
     dev, _ = _connect(monkeypatch, board)
     assert dev.session_active is False
@@ -1663,3 +1588,596 @@ def test_r7_f6_a_setter_refused_by_a_board_of_unknown_state_is_popped(
     assert dev.session_active is None
     assert board.refused
     assert board.errq == []
+
+
+# ======================= r8: queries only on a port proven silent (#299)
+#
+# The firmware writes nothing to USB unasked and streams at 1 Hz or faster
+# (V), so a port silent for longer than a frame period carries no stream
+# (I). A query is written only to such a port; nothing heard is parsed.
+
+class _FrameStream(_SlowStream):
+    """_SlowStream sending ``frame`` every time."""
+
+    def __init__(self, hz, frame, **kw):
+        super().__init__(hz, **kw)
+        self.frame = frame
+
+    def _next_frame(self):
+        return self.frame
+
+
+def test_r8_f0_a_frame_ending_in_1_lf_never_confirms_an_ignored_stop(
+        monkeypatch):
+    """r7 #0, the auditor's board: a 1 Hz stream of frames ending `1\\n`
+    that ignores STOP, connected with stop_running=False, then two
+    stop_session() calls with late replies. A 1 Hz stream now pours (its
+    bytes come back after a gap), so stop_running=False refuses the open;
+    the board is never read as idle."""
+    frame = pb_frame([3192, 5])
+    assert frame.endswith(b"1\n")
+    board = _FrameStream(1, frame, stop_works=False)
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    monkeypatch.setattr(NyquistDevice, "refresh_metadata",
+                        lambda self, timeout=2.0: None)
+    refused = None
+    try:
+        dev = NyquistDevice.connect("FAKEPORT", stop_running=False)
+    except DAQiFiConnectionError as exc:
+        refused = exc
+    else:
+        board.next_at = time.monotonic() + 0.54
+        board.timed = {IFACE.strip(): [0.20, 0.35, 0.65],
+                       COND.strip(): [0, 0.30]}
+        for _ in range(2):
+            try:
+                dev.stop_session()
+            except CommandError:
+                pass
+            assert dev.session_active is not False   # it still measures
+    assert board.measuring is True
+    assert refused is not None and refused.session_stream_pouring is True
+    assert STOP not in board.written
+
+
+@pytest.mark.parametrize("stop_running", [None, True])
+def test_r8_f1_a_printable_frame_tail_never_wedges_a_slow_stream(
+        monkeypatch, stop_running):
+    """r7 #1: a 1 Hz stream of one-channel frames ending in `'`, the
+    first 0.53 s in. It pours, so it is stopped before any query."""
+    frame = pb_frame([2500])
+    assert frame[-1:] == b"'"
+    board = _FrameStream(1, frame, first_s=0.53, reply_delay_polls=7)
+    dev, _ = _connect(monkeypatch, board, stop_running=stop_running)
+    assert board.written[0] == STOP
+    assert board.measuring is False
+    assert dev.session_stopped_at_connect is True
+    assert dev.session_condition == 0
+
+
+def test_r8_f2_a_reply_cut_by_the_cap_still_completes(monkeypatch):
+    """r7 #2: `1024` arrives just before the 1 s cap and its CRLF 70 ms
+    after. The cut reply is kept, so its line completes and the query is
+    no longer owed: the state is read, and a stop confirmed."""
+    board = _Board(sd_logging=True, split=(4, 1),
+                   timed={COND.strip(): [0.98, 1.05]})
+    dev, _ = _connect(monkeypatch, board)
+    assert dev.session_condition == 1024
+    assert dev.session_active is True
+    dev.stop_session()
+    assert dev.session_active is False
+    assert board.sd_logging is False
+
+
+def test_r8_f3_a_late_refusal_of_the_interface_query_is_popped(monkeypatch):
+    """r7 #3: SYSTem:STReam:INTerface? times out and its **ERROR comes
+    at 1.06 s, after the read. The late error is popped before connect
+    returns, so power_up() after stop_session() reads only its own."""
+    board = _CondButNoInterface(measuring=True, interface=0,
+                                timed={IFACE.strip(): [1.06]})
+    dev, _ = _connect(monkeypatch, board)
+    dev.stop_session()
+    dev.power_up()                        # must not raise CommandError
+    assert board.errq == []
+
+
+class _NumericRefusal(_SlowStream):
+    """SYSTem:STReam:INTerface? is unknown: -113 is queued and the reply,
+    in the numeric form, comes 0.4 s later, behind a frame."""
+
+    def _handle(self, line):
+        if line == IFACE.strip():
+            self._line = line
+            self.errq.append(-113)
+            self._rx += CHUNK
+            self._timed.append([time.monotonic() + 0.4,
+                                b'-113,"Undefined header"\r\n'])
+            return
+        super()._handle(line)
+
+
+def test_r8_f4_numeric_refusals_on_a_slow_stream_leave_no_error(
+        monkeypatch):
+    """r7 #4, the auditor's board: a 2 Hz stream from 0.8 s whose
+    interface query is refused in the numeric form, a frame before each
+    reply. It pours, so it is stopped first; no refusal is left queued."""
+    board = _NumericRefusal(2, first_s=0.8)
+    dev, _ = _connect(monkeypatch, board)
+    dev.stop_session()
+    dev.power_up()                        # must not raise CommandError
+    assert board.errq == []
+
+
+def test_r8_f4_a_numeric_refusal_behind_a_frame_is_popped(monkeypatch):
+    """r7 #4 with no stream to pour: the interface window holds a frame,
+    an anomaly, and the numeric refusal comes later. What it queued is
+    popped once the port is proven silent again."""
+    board = _NumericRefusal(1, measuring=True, interface=0)
+    board.measuring = True
+    board.next_at = float("inf")          # no frames
+    iface = _open(monkeypatch, board)
+    assert iface.session_streaming_here_at_open is None
+    assert board.errq == []
+    assert STOP not in board.written
+
+
+def _verify_then_query(query):
+    """A verify callback that reads *IDN?, then writes ``query`` and
+    returns without reading its reply."""
+    def verify(port):
+        port.write(IDN)
+        assert identity_line(port.readline().decode().strip())
+        port.write(query)
+        return True
+    return verify
+
+
+def test_r8_f5_a_verify_reply_in_flight_is_never_the_condition(
+        monkeypatch):
+    """r7 #5: the verify callback leaves an interface query whose reply
+    `1` comes 0.45 s later. It lands in the guard before the first query
+    (marking the port, then proven silent), never in a reply window."""
+    board = _Board(measuring=True, interface=1,
+                   timed={IFACE.strip(): [0.45], COND.strip(): [0.13]})
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    iface = SerialInterface("FAKEPORT")
+    iface.verify = _verify_then_query(IFACE)
+    iface.probe_session = True
+    assert iface.open() is True
+    assert iface.session_bytes_at_open > 0
+    assert iface.session_condition_at_open == 16
+    assert iface.session_active_at_open is True
+    assert STOP not in board.written
+
+
+@pytest.mark.parametrize("before", ["recording", "idle"])
+def test_r8_f6_an_unconfirmed_stop_leaves_session_active_unknown(
+        monkeypatch, before):
+    """r7 #6: STOP sent, the condition unreadable: session_active is None,
+    not what connect read, in both directions."""
+    board = _Board(sd_logging=(before == "recording"))
+    dev, _ = _connect(monkeypatch, board)
+    assert dev.session_active is (before == "recording")
+    if before == "idle":
+        board.sd_logging = True           # started elsewhere
+        board.stop_works = False          # and STOP is ignored
+    board.answers_cond = False
+    monkeypatch.setattr(SerialInterface, "SESSION_STOP_CONFIRM_S", 0.5)
+    with pytest.raises(CommandError, match="not confirmed"):
+        dev.stop_session()
+    assert dev.session_active is None
+    assert dev.session_condition is None
+
+
+# ------------------------------------------------ r8: the new rules, one each
+
+@pytest.mark.parametrize("hz", [1, 3])
+def test_r8_a_slow_stream_pours_and_is_stopped_before_any_query(
+        monkeypatch, hz):
+    """Its bytes come back after a gap: a stream to this port. STOP is the
+    first write, then 2.5 s of silence, then the state."""
+    board = _SlowStream(hz)
+    iface = _open(monkeypatch, board)
+    assert board.written[:2] == [STOP, COND]
+    assert board.measuring is False
+    assert iface.session_stopped_at_open is True
+    assert iface.session_condition_at_open == 0
+
+
+def test_r8_a_1_hz_frame_after_0_8_s_is_still_heard(monkeypatch):
+    """The silent listen is 1.2 s, longer than the 1 s frame period: a
+    1 Hz stream whose first frame comes 0.85 s into the listen is heard
+    and stopped, never met inside a reply window."""
+    board = _SlowStream(1, first_s=0.95)
+    iface = _open(monkeypatch, board)
+    assert board.written[0] == STOP
+    assert iface.session_stopped_at_open is True
+
+
+@pytest.mark.parametrize("kw, cond", [(dict(), 0),
+                                      (dict(sd_logging=True), 1024)],
+                         ids=["idle", "sd-only"])
+def test_r8_one_leftover_burst_is_not_a_stream(monkeypatch, kw, cond):
+    """One burst (three chunks within 0.2 s), then silence: a leftover. No
+    STOP; the port is proven after 2.5 s of silence and read once."""
+    board = _Board(**kw)
+    t0 = time.monotonic()
+    board._timed = [[t0, CHUNK], [t0 + 0.1, CHUNK], [t0 + 0.2, CHUNK]]
+    start = time.monotonic()
+    iface = _open(monkeypatch, board)
+    assert STOP not in board.written
+    assert board.written[0] == COND and board.written.count(COND) == 1
+    assert iface.session_bytes_at_open == 3 * len(CHUNK)
+    assert iface.session_condition_at_open == cond
+    assert time.monotonic() - start >= 2.5
+
+
+def test_r8_a_second_burst_after_a_gap_is_a_stream(monkeypatch):
+    """Two bursts 0.6 s apart: the bytes came back, so a stream."""
+    board = _Board(sd_logging=True)
+    t0 = time.monotonic()
+    board._timed = [[t0 + 0.2, CHUNK], [t0 + 0.8, CHUNK]]
+    iface = _open(monkeypatch, board)
+    assert board.written[0] == STOP
+    assert iface.session_stopped_at_open is True
+
+
+def test_r8_a_late_byte_in_the_guard_marks_the_port(monkeypatch):
+    """A byte 1.0 s into the listen (after 0.3 s, inside the guard) is
+    heard: the port must then stay silent for 2.5 s before the query."""
+    board = _Board(sd_logging=True)
+
+    def verify(port):
+        port._timed.append([time.monotonic() + 1.0, b"7\r\n"])
+        return True
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    iface = SerialInterface("FAKEPORT")
+    iface.verify = verify
+    iface.probe_session = True
+    start = time.monotonic()
+    assert iface.open() is True
+    assert iface.session_bytes_at_open == 3
+    assert iface.session_condition_at_open == 1024
+    assert time.monotonic() - start >= 3.5
+    assert STOP not in board.written
+
+
+def test_r8_a_quiet_port_costs_only_the_listen_and_the_guard(monkeypatch):
+    """Nothing heard: the first query follows 1.2 s of silence, no more."""
+    board = _Board()
+    start = time.monotonic()
+    iface = _open(monkeypatch, board)
+    took = time.monotonic() - start
+    assert board.written == [COND, ECHO]
+    assert iface.session_condition_at_open == 0
+    assert 1.2 <= took < 2.0
+
+
+@pytest.mark.parametrize("stop_running, stopped", [(None, False),
+                                                   (True, True)])
+def test_r8_an_anomaly_in_a_reply_window_is_unknown(
+        monkeypatch, stop_running, stopped):
+    """A frame byte inside the condition window of a proven port: the read
+    is UNKNOWN, never parsed; nothing is stopped by default, and an
+    explicit True stops."""
+    board = _Board(sd_logging=True, packet_after={COND.strip(): CHUNK})
+    iface = _open(monkeypatch, board, stop_running=stop_running)
+    assert (STOP in board.written) is stopped
+    assert board.sd_logging is not stopped
+    if not stopped:
+        assert iface.session_condition_at_open is None
+        assert iface.session_active_at_open is None
+        assert iface.session_stream_pouring_at_open is True
+
+
+def test_r8_a_byte_right_after_a_clean_reply_is_an_anomaly(monkeypatch):
+    """A frame in the same read as the reply line: the read is UNKNOWN."""
+    board = _TailAfterReply(measuring=True, interface=1)
+    iface = _open(monkeypatch, board)
+    assert iface.session_condition_at_open is None
+    assert STOP not in board.written
+
+
+def test_r8_silence_is_proven_again_after_a_timeout(monkeypatch):
+    """The condition reply is cut by the cap (`10` at 0.5 s, `24` at 1.2 s)
+    and matched as the owed reply. Before the next query the port must be
+    silent 2.5 s, so a stray line 1 s later is judged, not read: it takes
+    the match back, the query is owed again, and the read is UNKNOWN."""
+    board = _Board(sd_logging=True, split=(2, 1),
+                   timed={COND.strip(): [0.5, 1.2]})
+    real_write = board.write
+
+    def write(data):
+        n = real_write(data)
+        if data == COND and board.written.count(COND) == 1:
+            board._timed.append([time.monotonic() + 2.2, b"0\r\n"])
+        return n
+    board.write = write
+    iface = _open(monkeypatch, board)
+    assert board.written.count(COND) == 1
+    assert iface.session_condition_at_open is None
+    assert iface.probe_may_have_left_errors is True
+
+
+def test_r8_an_owed_reply_is_waited_for_then_asked_again(monkeypatch):
+    """A reply cut by the cap completes as the owed reply; after 2.5 s of
+    silence the query is asked again and read."""
+    board = _Board(sd_logging=True, split=(2, 1),
+                   timed={COND.strip(): [0.5, 1.2]})
+    start = time.monotonic()
+    iface = _open(monkeypatch, board)
+    assert board.written[:2] == [COND, COND]
+    assert iface.session_condition_at_open == 1024
+    assert time.monotonic() - start >= 1.2 + 1.2 + 2.5
+
+
+def test_r8_a_reply_owed_after_an_anomaly_is_never_waited_for(monkeypatch):
+    """A stray line lands before the condition reply (an anomaly), and a
+    reply-shaped `0` comes 0.5 s later. The owed reply can no longer be
+    told apart, so nothing waits for it: the state and the identity stay
+    unreadable on this connection, and connect raises."""
+    board = _Board(sd_logging=True, packet_after={COND.strip(): b"\x00\r\n"})
+    real_write = board.write
+
+    def write(data):
+        n = real_write(data)
+        if data == COND:
+            board._timed.append([time.monotonic() + 0.5, b"0\r\n"])
+        return n
+    board.write = write
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    monkeypatch.setattr(NyquistDevice, "refresh_metadata",
+                        lambda self, timeout=2.0: None)
+    with pytest.raises(DAQiFiConnectionError, match="identity"):
+        NyquistDevice.connect("FAKEPORT")
+    assert board.written.count(IDN) == 0
+    assert STOP not in board.written
+
+
+def test_r8_a_1_hz_stream_that_ignores_stop_is_not_confirmed(monkeypatch):
+    """After STOP the port must stay silent 2.5 s, longer than the 1 s
+    frame period, so a 1 Hz stream that ignores STOP is never confirmed."""
+    board = _SlowStream(1, stop_works=False)
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    with pytest.raises(DAQiFiConnectionError, match="did not stop"):
+        NyquistDevice.connect("FAKEPORT")
+    assert board.written == [STOP]
+    assert board.is_open is False
+
+
+class _LingeringStop(_SlowStream):
+    """STOP takes 2 s to stop the stream (an SD close, say)."""
+
+    stop_at = None
+
+    def _handle(self, line):
+        if line == STOP.strip():
+            self._line = line
+            self.stop_at = time.monotonic() + 2.0
+            return
+        super()._handle(line)
+
+    @property
+    def in_waiting(self):
+        if self.stop_at is not None and time.monotonic() >= self.stop_at:
+            self.measuring = self.usb_stream = False
+        return _SlowStream.in_waiting.fget(self)
+
+
+def test_r8_a_stream_that_takes_2_s_to_stop_is_waited_out(monkeypatch):
+    """The silence after STOP may begin up to 6 s later (the firmware's
+    SD close bound plus margin)."""
+    board = _LingeringStop(10)
+    start = time.monotonic()
+    iface = _open(monkeypatch, board)
+    assert board.written[0] == STOP
+    assert iface.session_stopped_at_open is True
+    assert time.monotonic() - start >= 2.0 + 2.5
+
+
+def test_r8_an_sd_close_holding_the_confirm_reply_2_s_is_waited_out(
+        monkeypatch):
+    """The firmware may hold SCPI up to 5 s closing the file after STOP. The
+    2.5 s proof of silence absorbs part of it; the condition reply that
+    follows can still be ~2 s late, and stop_session() waits for it rather
+    than calling the stop unconfirmed."""
+    board = _Board(sd_logging=True, timed={COND.strip(): [0, 2.0]})
+    dev, _ = _connect(monkeypatch, board)
+    assert dev.session_active is True
+    dev.stop_session()
+    assert dev.session_condition == 0
+    assert dev.session_active is False
+
+
+def test_r8_errors_the_probe_could_not_pop_are_popped_by_connect(
+        monkeypatch):
+    """A leftover burst on an idle board may have left errors queued; the
+    probe pops at most SESSION_ERROR_POPS per drain. When more are queued
+    than it may pop, connect pops the rest even though no session is
+    running, so the next setter's SYSTem:ERRor? reads only its own."""
+    board = _Board()
+    board.errq.extend([-113] * 60)
+    t0 = time.monotonic()
+    board._timed = [[t0, CHUNK], [t0 + 0.1, CHUNK]]
+    dev, _ = _connect(monkeypatch, board)
+    assert dev.session_active is False
+    assert board.written.count(STOP) == 0
+    assert board.errq == []
+    assert board.written.count(STOP) == 0
+    assert board.errq == []
+
+
+def test_r8_a_refused_condition_after_stop_is_popped(monkeypatch):
+    """Firmware that does not know STATus:OPERation:CONDition? answers -113
+    and queues it. stop_session() cannot confirm the stop and says so, but
+    the -113 its own read queued is popped, so power_up()'s SYSTem:ERRor?
+    reads only its own result."""
+    board = _Board(sd_logging=True, answers_cond="error")
+    dev, _ = _connect(monkeypatch, board)
+    assert board.errq == []
+    with pytest.raises(CommandError):
+        dev.stop_session()
+    assert board.errq == []
+    dev.power_up()                        # must not raise CommandError
+
+
+def test_r8_open_pops_what_one_read_could_not(monkeypatch):
+    """SerialInterface on its own (no NyquistDevice to drain after it): a
+    leftover heard on an idle board, with more errors queued than one drain
+    may pop. open() keeps popping at the end of its probe until the queue
+    reads empty, and then reports nothing left to pop."""
+    board = _Board()
+    board.errq.extend([-113] * 30)
+    t0 = time.monotonic()
+    board._timed = [[t0, CHUNK], [t0 + 0.1, CHUNK]]
+    iface = _open(monkeypatch, board)
+    assert iface.session_active_at_open is False
+    assert board.errq == []
+    assert iface.probe_may_have_left_errors is False
+
+
+class _GarbledFirstCond(_Board):
+    """A host that died mid-write left half a command in the firmware's
+    input buffer: our first condition query lands on the end of it, so the
+    line is undefined (-113, queued). The board is busy, so that refusal
+    comes after the read timed out; the retry is answered normally."""
+
+    garbled = False
+
+    def _handle(self, line):
+        if line == COND.strip() and not self.garbled:
+            self.garbled = True
+            self._line = line
+            self._unknown()
+            return
+        super()._handle(line)
+
+
+def test_r8_a_late_refusal_of_a_timed_out_read_is_popped(monkeypatch):
+    """The timed-out read marked the queue, so the late -113 is popped even
+    though the retry read the condition cleanly. An idle board: nothing
+    else in open() pops the queue there (a session's echo setter does)."""
+    board = _GarbledFirstCond(timed={COND.strip(): [1.06]})
+    iface = _open(monkeypatch, board)
+    assert board.garbled is True
+    assert iface.session_condition_at_open == 0
+    assert board.errq == []
+    assert iface.probe_may_have_left_errors is False
+
+
+class _WholeFrameAfterReply(_TailAfterReply):
+    """The condition reply, then a whole frame 50 ms later in one read. The
+    frame begins and ends with a line feed, so it splits into blank lines
+    and one complete binary line with no rest left over."""
+
+    def _handle(self, line):
+        if line == COND.strip():
+            self._line = line
+            self._rx += b"%d\r\n" % (16 if self.measuring else 0)
+            self._timed.append([time.monotonic() + 0.05, self.FRAME])
+            return
+        _Board._handle(self, line)
+
+
+def test_r8_a_whole_binary_line_after_a_clean_reply_is_an_anomaly(
+        monkeypatch):
+    """A complete line holding bytes no reply holds is stream data, not
+    filler: the read is UNKNOWN."""
+    assert _WholeFrameAfterReply.FRAME.endswith(b"\n")
+    board = _WholeFrameAfterReply(measuring=True, interface=1)
+    iface = _open(monkeypatch, board)
+    assert iface.session_condition_at_open is None
+    assert STOP not in board.written
+
+
+def test_r8_a_late_reply_behind_its_echo_is_matched(monkeypatch):
+    """Echo on: the condition read times out, and the echo and reply come
+    1.5 s later, outside any window. The echo is filler and the reply is
+    matched as the one owed, so the read succeeds rather than turning
+    UNKNOWN."""
+    board = _Board(sd_logging=True, echo=True,
+                   timed={COND.strip(): [1.5]})
+    iface = _open(monkeypatch, board)
+    assert iface.session_condition_at_open == 1024
+    assert iface.session_active_at_open is True
+    assert STOP not in board.written
+
+
+def test_r8_a_query_after_a_timed_out_read_waits_for_proven_silence(
+        monkeypatch):
+    """Every condition reply is 1.5 s late, so each read times out and its
+    reply comes outside the window, until the read budget runs out. The
+    error-queue pop that follows is still a query, so it is written only
+    after SESSION_PROVE_S of silence since the last late reply: a timeout
+    leaves the port unproven even once its reply has come."""
+    board = _Board(sd_logging=True,
+                   timed={COND.strip(): [1.5] * 8})
+    stamps = []
+    real_write = board.write
+
+    def write(data):
+        stamps.append((time.monotonic(), bytes(data)))
+        return real_write(data)
+    board.write = write
+    iface = _open(monkeypatch, board)
+    assert iface.session_condition_at_open is None
+    last_reply = max(t for t, d in stamps if d == COND) + 1.5
+    first_pop = min(t for t, d in stamps if d == ERRQ)
+    assert first_pop - last_reply >= SerialInterface.SESSION_PROVE_S - 0.05
+
+
+def test_r8_a_stream_that_starts_after_the_listen_and_ignores_stop_raises(
+        monkeypatch):
+    """The port is silent through the listen; the stream (a START the last
+    host sent as it died) begins at 2 s, after the board was read as
+    streaming to USB and STOP was sent. STOP is ignored and the port never
+    goes quiet: connect raises instead of returning on a running stream."""
+    board = _SlowStream(5, first_s=2.0, stop_works=False)
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    with pytest.raises(DAQiFiConnectionError, match="did not stop"):
+        NyquistDevice.connect("FAKEPORT")
+    assert board.written[:3] == [COND, IFACE, STOP]
+    assert board.is_open is False
+
+
+def test_r8_an_out_of_range_interface_is_unknown(monkeypatch):
+    """SYSTem:STReam:INTerface? answers 0-3; a 7 is not a value this board
+    gives, so the interface is UNKNOWN, and a measuring board whose
+    interface is unknown may be streaming here."""
+    board = _Board(measuring=True, interface=7)
+    iface = _open(monkeypatch, board, stop_running=False)
+    assert iface.session_condition_at_open == 16
+    assert iface.session_streaming_here_at_open is None
+    assert iface.session_stream_pouring_at_open is True
+    assert STOP not in board.written
+
+
+class _CondTerminatorLate(_Board):
+    """The first condition reply's digits arrive at once but its line break
+    is held back until the test releases it: the read gives up with the
+    reply owed and its first part kept."""
+
+    held = False
+
+    def _handle(self, line):
+        if line == COND.strip() and not self.held:
+            self.held = True
+            self._line = line
+            self._rx += b"%d" % (1024 if self.sd_logging else 0)
+            return
+        super()._handle(line)
+
+
+def test_r8_stop_session_keeps_the_part_of_an_owed_reply_already_read(
+        monkeypatch):
+    """connect() could not read the condition: `1024` came, its line break
+    did not. stop_session() keeps that part, so when the line break lands
+    during the stop's proof of silence it completes the owed reply, and
+    the stop is confirmed rather than waiting on a reply already here."""
+    board = _CondTerminatorLate(sd_logging=True)
+    dev, _ = _connect(monkeypatch, board)
+    assert dev.session_condition is None
+    board._timed.append([time.monotonic() + 0.5, b"\r\n"])
+    dev.stop_session()
+    assert dev.session_condition == 0
+    assert dev.session_active is False

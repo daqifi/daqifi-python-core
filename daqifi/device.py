@@ -254,31 +254,58 @@ class NyquistDevice:
                 refuses setup commands while one runs.
 
                 - ``None`` (default): stop it only if it is a stream to
-                  THIS port. connect() first listens without sending
-                  anything: the firmware writes nothing to USB unasked, so
-                  bytes that keep arriving (no 0.3 s gap for 1.5 s) are a
-                  stream pouring into this port, and it is stopped. What is
-                  heard is never parsed. Otherwise the state is read with
-                  the stream-safe ``STATus:OPERation:CONDition?`` (bit 4
-                  measuring, bit 10 SD logging) and, while measuring,
+                  THIS port. A query is written only to a port proven
+                  silent for longer than one stream frame period (timing
+                  contract below), so no reply is ever read out of bytes a
+                  stream may share, and nothing heard is parsed. Bytes
+                  that come back after a gap, or never pause, are a stream
+                  pouring into this port, and it is stopped. On a proven
+                  port the state is read with the stream-safe
+                  ``STATus:OPERation:CONDition?`` (bit 4 measuring, bit 10
+                  SD logging) and, while measuring,
                   ``SYSTem:STReam:INTerface?``; measuring at USB or USB+SD
-                  is a (slow) stream to this port, and it is stopped. If
-                  the state cannot be read, nothing is stopped
+                  is a stream to this port, and it is stopped. Any byte in
+                  a reply window but the echo, a prompt or the reply makes
+                  the state unreadable, and then nothing is stopped
                   (:attr:`session_condition` and :attr:`session_active`
-                  are then None: unknown, not idle). An SD-only
-                  recording, or a stream to another transport, is left
-                  running: :attr:`session_active` is then True, the echo
-                  setter and the metadata query run as usual (the firmware
-                  answers both during a session), and :meth:`stop_session`
-                  ends it when the caller decides to. A stop is confirmed
-                  only once the port has gone quiet and a clean read of the
-                  condition shows no session.
+                  are None: unknown, not idle). An SD-only recording, or a
+                  stream to another transport, is left running:
+                  :attr:`session_active` is then True, the echo setter and
+                  the metadata query run as usual (the firmware answers
+                  both during a session), and :meth:`stop_session` ends it
+                  when the caller decides to. A stop counts only after
+                  2.5 s of silence and a read of the condition showing no
+                  session.
                 - ``True``: always send the stop before anything else.
-                - ``False``: never stop. A slow stream to this port is
-                  kept, and only ``*IDN?`` is asked: the echo setter and
-                  the metadata query are skipped until
-                  :meth:`stop_session`. A stream POURING into the port
-                  makes connect() raise instead (see below).
+                - ``False``: never stop. A stream kept on this port (one
+                  the state names but that sends nothing) gets only
+                  ``*IDN?``: the echo setter and the metadata query are
+                  skipped until :meth:`stop_session`. A stream POURING
+                  into the port makes connect() raise instead (see below).
+
+                Timing contract (#299). The firmware writes nothing to USB
+                unasked, and its slowest stream is 1 Hz (firmware source).
+                From that it is inferred, not measured on hardware, that a
+                port silent for longer than a second carries no stream.
+
+                - connect() first listens 1.2 s without writing
+                  (``SESSION_QUIET_S`` 0.3 s + ``VERIFY_GUARD_S`` 0.9 s).
+                  Silence throughout proves the port. The guard also
+                  catches replies to `verify` still in flight.
+                - If anything is heard, it listens on: 2.5 s of silence
+                  (``SESSION_PROVE_S``) is a leftover and proves the port;
+                  bytes again after a 0.3 s gap, or no 0.3 s gap for 1.5 s
+                  (``SESSION_POUR_S``), are a stream to this port.
+                - A stop needs 2.5 s of silence after
+                  ``SYSTem:STReam:STOP`` within 8.5 s (the firmware's 5 s
+                  SD close plus margin); otherwise connect() raises.
+                - A query whose reply does not come stays owed; no other
+                  is written until a whole line answering it arrives, and
+                  then the port must be silent 2.5 s again.
+                - Added latency: 1.2 s on every connect (0.9 s more than
+                  before); up to 4 s more when bytes were heard (2.5 s for
+                  a leftover); a stop adds 2.5 s, and so does each reply
+                  that times out.
 
                 Residuals (#299):
 
@@ -287,6 +314,15 @@ class NyquistDevice:
                 - With ``stop_running=False`` and a stream pouring into the
                   port, connect() raises ConnectionError: the board cannot
                   be identified without stopping the stream.
+                - A reply to `verify` that comes more than 1.2 s after it
+                  returns lands in the first reply window, where the real
+                  reply right behind it makes the read unknown; two
+                  replies left in flight more than 0.3 s apart read as a
+                  stream, and the default stops it.
+                - After an anomaly while a reply is owed, that reply can
+                  no longer be told apart: the state, the identity and a
+                  stop's confirmation stay unreadable on this connection
+                  (connect() raises), until it is connected again.
 
         Returns:
             Connected NyquistDevice instance
@@ -568,9 +604,11 @@ class NyquistDevice:
         (#299), then finish the setup :meth:`connect` skipped: the echo
         setter and the metadata query (best-effort, as in connect).
 
-        Sends the stream-safe ``SYSTem:STReam:STOP``, waits for the port
-        to go quiet (up to 6 s), and confirms with clean reads of
-        ``STATus:OPERation:CONDition?`` after that silence.
+        Sends the stream-safe ``SYSTem:STReam:STOP``, requires 2.5 s of
+        silence on the port (within 8.5 s), and confirms with a read of
+        ``STATus:OPERation:CONDition?`` after that silence. When the stop
+        is not confirmed, :attr:`session_active` is None (unknown); when
+        the port keeps pouring, True.
 
         Do not use it to stop a stream this object started with
         :meth:`create_stream`: call that manager's ``stop()``, which also
@@ -597,7 +635,9 @@ class NyquistDevice:
                 "STOP was sent but the stream did not stop: the port never "
                 "went quiet")
         if cond is None:
-            # Review L4: no readable condition is not a confirmed stop.
+            # Review L4: no readable condition is not a confirmed stop, and
+            # whatever was known before the STOP no longer holds (r7 #6).
+            self._session_active = None
             raise CommandError(
                 "STOP was sent but STATus:OPERation:CONDition? gave no "
                 "readable reply, so the stop is not confirmed")

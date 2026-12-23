@@ -97,16 +97,8 @@ _TEXT_BYTES = frozenset(range(0x20, 0x7f)) | {0x09, 0x0a, 0x0d}
 #: The console prompt, in any case (firmware variants print ``DAQiFi>``
 #: and ``daqifi>``; scpi.find_system_error_reply strips it the same way).
 _PROMPT = "DAQIFI>"
-#: The SCPI error marker, anywhere in a text run (``**ERROR``, ``ERROR``):
-#: where it shows, an error may have been queued, and popping one that was
-#: not costs only a query (r6 #7).
-_ERROR_MARKER = re.compile(rb"(?i)error")
-#: Splits a line at every byte a reply never holds.
-_NON_TEXT_SPLIT = re.compile(rb"[^\x09\x0a\x0d\x20-\x7e]")
-#: What trails a reply: prompts and blanks. No stream sample is only this
-#: (a frame holds its 0x08 tag, a CSV row its digits).
+#: The most of an unterminated line kept outside a query window.
 _UNASKED_KEEP = 4096
-_UNASKED_FILLER = re.compile(rb"(?i)daqifi>|[\t\r\n ]")
 
 
 def _strip_prompt(line: str) -> str:
@@ -1657,20 +1649,26 @@ class SerialInterface:
         # is still pouring in, or the state is unknown on a port that is not
         # quiet. The echo setter and the metadata query are skipped then.
         self.session_stream_pouring_at_open: bool = False
-        # #299 r6: within one probe, whether any byte arrived unasked (a
-        # value then needs two agreeing clean reads), whether a query timed
-        # out (the queue is popped before connect returns), and whether a
-        # SCPI error was seen outside a clean window (it is popped).
-        self._session_heard = False
-        self._timed_out = False
-        self._noisy_error_seen = False
-        # Across the whole connect: an error marker was seen anywhere.
-        self._error_seen = False
+        # #299 r8 (see the timing contract in the #299 probe section).
+        # _proven: the port was proven silent and nothing since has made it
+        # doubtful, so a query may be written. _matched: the kind a late
+        # reply cleared since the last proof (taken back by an anomaly).
+        self._proven = False
+        self._matched: Optional[str] = None
+        # An anomaly came while a reply was owed: that reply can no longer
+        # be told apart, so it stays owed until the next open().
+        self._owed_lost = False
+        # Anything that may have queued an error (bytes heard unasked, an
+        # anomaly, a timeout or a refusal): popped after the read, and
+        # before open() returns (r7 #3, #4).
+        self._may_have_errors = False
+        # Within one probe: an anomaly was seen.
+        self._anomaly_seen = False
         # The kind of the one query whose reply has not come, or None. Kept
         # on the instance, never reset per call (r6 #0).
         self._outstanding: Optional[str] = None
-        # The unterminated end of the bytes last noted as unasked.
-        self._unasked = b""
+        # The unterminated end of the bytes read outside a query window.
+        self._rxbuf = b""
         # stop_running_session(): the port never went quiet after STOP.
         self.last_stop_left_port_pouring = False
         # send_command(): the last reply's bytes as read (r6 #5).
@@ -1939,42 +1937,70 @@ class SerialInterface:
 
     # ---- #299: a session someone else left running ------------------------
     #
-    # The firmware writes nothing to USB unasked: the CDC open handler
-    # (UsbCdc.c, SET_CONTROL_LINE_STATE) sends nothing, and the only other
-    # writers answer input (SCPI replies, echo, a requested SD GET, the WiFi
-    # bridge) or are the stream (streaming.c). So before anything is sent,
-    # a byte on the port is either a live stream to THIS port or a stale
-    # host-side leftover, and a leftover stops arriving. The probe listens
-    # SILENTLY first and never parses what it hears (r6).
+    # TIMING CONTRACT (r8). A query is written only to a port PROVEN silent
+    # for longer than one stream frame period, so no reply is ever read out
+    # of bytes a stream may share.
+    #
+    # V (firmware main, r6): the CDC open handler (UsbCdc.c,
+    # SET_CONTROL_LINE_STATE) writes nothing; the only USB writers are the
+    # stream (streaming.c), SCPI replies and echo, a requested SD GET and the
+    # WiFi bridge; SCPI is answered in order; and the slowest stream is 1 Hz
+    # (SCPIInterface.c refuses a lower rate).
+    # I (from that V; no hardware run has tested it): a stream to this port
+    # writes at least once a second, so a port silent for longer carries
+    # none. After a query to such a port, the only bytes that can come are
+    # its echo, the prompt and its reply, or the late reply to an earlier
+    # query of ours.
+    #
+    # 1. Listen without writing (_listen). No byte for SESSION_QUIET_S +
+    #    VERIFY_GUARD_S (1.2 s, over the 1 s frame period): proven silent.
+    #    The guard also catches replies to the caller's verify callback that
+    #    were still in flight.
+    # 2. A byte heard: listen on. SESSION_PROVE_S of silence is a leftover,
+    #    and proves the port silent. Bytes again after a SESSION_QUIET_S gap,
+    #    or one run of bytes lasting SESSION_POUR_S, are a stream to this
+    #    port (POURING). Bounded: at most 1.2 + 1.5 + 2.5 s.
+    # 3. POURING: stop_running=False refuses the open. Otherwise STOP, then
+    #    SESSION_PROVE_S of silence within SESSION_STOP_QUIET_TIMEOUT_S +
+    #    SESSION_PROVE_S, or the STOP was not honoured.
+    # 4. On a proven port, any byte that is not the echo, the prompt or the
+    #    reply is an anomaly: the read is UNKNOWN, never parsed, and nothing
+    #    is stopped by default. A query whose reply does not come stays owed
+    #    (one at a time); its late reply, matched as a whole line, is the
+    #    only unasked byte the port may carry. After a timeout or an anomaly
+    #    the port is proven silent again before the next query.
     #
     # The port is opened with ``exclusive=True``: on Windows the OS refuses
     # a second opener. On POSIX that lock is advisory (re-gate #4).
-    #: Silence that ends the listen, and that a port must keep after STOP.
+    #: The silent listen, and the gap that ends a run of bytes.
     SESSION_QUIET_S = 0.3
-    #: Bytes arriving with no SESSION_QUIET_S gap for this long: a stream
-    #: pours into this port. The firmware's slowest stream is 1 Hz
-    #: (SCPIInterface.c refuses a lower rate), so a stream slower than
-    #: 1/SESSION_QUIET_S leaves gaps and is read on the query path.
+    #: More silence before the first query: replies to the caller's verify
+    #: callback still in flight land here and mark the port (r7 #5), and the
+    #: two together outlast the 1 s frame period.
+    VERIFY_GUARD_S = 0.9
+    #: Silence that proves a port carries no stream, once anything was
+    #: heard: the 1 s frame period plus margin.
+    SESSION_PROVE_S = 2.5
+    #: One run of bytes with no SESSION_QUIET_S gap this long: a stream.
     SESSION_POUR_S = 1.5
-    #: Silence required before each query; what arrives first is discarded.
-    SESSION_PRE_QUIET_S = 0.1
     #: How long the port may take to go quiet after STOP (the firmware's 5 s
-    #: SD close bound, plus margin).
+    #: SD close bound, plus margin); SESSION_PROVE_S of silence comes on top.
     SESSION_STOP_QUIET_TIMEOUT_S = 6.0
     #: How long the condition read after a STOP may wait for its reply. STOP
     #: holds the SCPI task up to 500 x 10 ms while the SD manager closes the
     #: file (firmware SCPI_PerformStreamingStop), and only then is the query
     #: answered; 1 s of margin on top (r3 #3).
     SESSION_STOP_CONFIRM_S = 6.0
-    #: How long a query whose reply did not come may still be waited for
-    #: before the next query is written (see _await_outstanding).
-    SESSION_OUTSTANDING_WAIT_S = 2.0
+    #: After a reply line, how long its window stays open: a byte other
+    #: than a prompt in that time makes the read an anomaly (a stale line
+    #: read first is caught by the real reply right behind it).
+    SESSION_REPLY_TAIL_S = 0.1
     #: How many times one query may be asked, and the time all of them may
-    #: take together (see _read_state).
+    #: take together, a new proof of silence after a timeout included.
     SESSION_READ_TRIES = 6
-    SESSION_READ_BUDGET_S = 4.0
-    #: SYSTem:ERRor? pops after a refused query: the error queue holds 17
-    #: entries (SCPI_ERROR_QUEUE_SIZE), plus the empty reply.
+    SESSION_READ_BUDGET_S = 6.0
+    #: SYSTem:ERRor? pops: the error queue holds 17 entries
+    #: (SCPI_ERROR_QUEUE_SIZE), plus the empty reply.
     SESSION_ERROR_POPS = 18
     #: STATus:OPERation:CONDition? bits (firmware wiki, OPER condition table).
     OPER_COND_MEASURING = 1 << 4
@@ -1988,6 +2014,10 @@ class SerialInterface:
     _USB_INTERFACES = (0, 3)
     _ERROR_QUERY = "SYSTem:ERRor?"
     _IDN_QUERY = "*IDN?"
+    #: What the board echoes back while its echo is on.
+    _ECHOES = frozenset(c.upper() for c in (
+        _OPER_COND_QUERY, _STOP_COMMAND, _INTERFACE_QUERY, _ERROR_QUERY,
+        _IDN_QUERY, "SYSTem:ECHO -1"))
 
     def _drain_now(self) -> bytes:
         """Read and discard whatever is waiting; the bytes."""
@@ -1999,99 +2029,132 @@ class SerialInterface:
             pass
         return b""
 
-    def _note_unasked(self, data: bytes) -> None:
-        """Account for bytes nobody's query window holds (r6). A whole line
-        that answers the query still outstanding (see _await_outstanding)
-        is that late reply and clears it. Anything else but a prompt and
-        line breaks marks the probe as having heard bytes unasked (r6 #2),
-        and an error marker anywhere means an error may be queued (r6 #7).
-        Lines are judged by their text after the last non-text byte, the
-        way a reply follows a stream write; that text is never a value."""
-        buf = self._unasked + data
-        lines = re.split(rb"\r\n|\r|\n", buf)
-        self._unasked = lines[-1][-_UNASKED_KEEP:]
-        for raw_line in lines[:-1]:
-            text = _NON_TEXT_SPLIT.split(raw_line)[-1]
-            if _ERROR_MARKER.search(raw_line):
-                self._noisy_error_seen = self._error_seen = True
-            piece = _strip_prompt(text.decode("ascii"))
-            kind = self._outstanding
-            if kind is not None and piece and (
-                    _answers(piece, kind) or _ERROR_MARKER.search(text)):
-                self._outstanding = None
-                if _UNASKED_FILLER.sub(b"", raw_line[:-len(text)] if text
-                                       else raw_line):
-                    self._session_heard = True
-                continue
-            if _UNASKED_FILLER.sub(b"", raw_line):
-                self._session_heard = True
-        if _UNASKED_FILLER.sub(b"", lines[-1]):
-            self._session_heard = True
+    def _anomaly(self) -> None:
+        """A byte a proven-silent port cannot carry. The port is no longer
+        proven, and a reply matched since the last proof is taken back (its
+        query is owed again). A reply owed now can no longer be told apart:
+        it stays owed until the next open(), and the probe reads UNKNOWN
+        meanwhile. An error may have been queued."""
+        self._proven = False
+        self._anomaly_seen = True
+        self._may_have_errors = True
+        self._rxbuf = b""
+        if self._matched is not None:
+            self._outstanding, self._matched = self._matched, None
+        if self._outstanding is not None:
+            self._owed_lost = True
 
-    def _wait_quiet(self, quiet_s: float, timeout_s: float) -> bool:
-        """Read and discard until nothing has arrived for ``quiet_s``.
-        False when ``timeout_s`` passes first. The port is polled once more
-        right before reporting silence, so a byte that came during the last
-        sleep restarts the wait (r6 #3). What is discarded goes through
-        _note_unasked."""
+    def _judge(self, data: bytes) -> None:
+        """Account for bytes read outside a query window. Whole lines only:
+        an echo, a prompt or a blank line is filler; a line that answers the
+        owed query is its late reply (taken back if an anomaly follows
+        before the next proof); anything else is an anomaly. A late reply
+        needs no mark of its own (r7 #3, #4): a reply is owed only after its
+        read timed out or turned noisy, both of which marked the queue for
+        popping, and the mark stays until the queue reads empty. An
+        unterminated rest waits for its line break, unless it holds a byte
+        no reply holds."""
+        lines = re.split(rb"\r\n|\r|\n", self._rxbuf + data)
+        self._rxbuf = lines[-1][-_UNASKED_KEEP:]
+        for raw in lines[:-1]:
+            if any(b not in _TEXT_BYTES for b in raw):
+                self._anomaly()
+                continue
+            piece = _strip_prompt(raw.decode("ascii"))
+            if not piece or piece.upper() in self._ECHOES:
+                continue
+            kind = self._outstanding
+            if kind is None or not _answers(piece, kind):
+                self._anomaly()
+                continue
+            self._outstanding, self._matched = None, kind
+        if any(b not in _TEXT_BYTES for b in self._rxbuf):
+            self._anomaly()
+
+    def _read_more(self) -> bool:
+        """One poll: judge what arrived (see _judge). Whether anything did."""
+        got = self._drain_now()
+        if got:
+            self._judge(got)
+            return True
+        time.sleep(0.01)
+        return False
+
+    def _silence(self, quiet_s: float, timeout_s: float) -> bool:
+        """Read until nothing has arrived for ``quiet_s``; False when
+        ``timeout_s`` passes first. What arrives is judged (_judge). The
+        port is polled once more right before silence is reported, so a
+        byte that came during the last sleep restarts the wait (r6 #3)."""
         start = last = time.monotonic()
         while True:
             now = time.monotonic()
-            got = self._drain_now()
-            if got:
-                self._note_unasked(got)
+            if self._read_more():
                 last = time.monotonic()
             elif now - last >= quiet_s:
-                # Polled just now and nothing came: only now can silence
-                # be reported.
                 return True
             if now - start >= timeout_s:
                 return False
-            if not got:
-                time.sleep(0.01)
 
-    def _await_outstanding(self) -> bool:
-        """At most one query is outstanding (r6 #0, #1). A query whose reply
-        did not come stays outstanding on this instance, across
-        stop_session() calls, until a line answering it arrives; no query
-        is written meanwhile. Waits up to SESSION_OUTSTANDING_WAIT_S for
-        that line (the caller's pre-query silence follows). False when it
-        never comes: the state is then unreadable, never guessed."""
-        deadline = time.monotonic() + self.SESSION_OUTSTANDING_WAIT_S
-        while self._outstanding is not None:
-            if time.monotonic() >= deadline:
+    def _proof(self) -> None:
+        """The port was silent for SESSION_PROVE_S: no stream reaches it
+        (see the timing contract), and what was matched stands."""
+        self._proven = True
+        self._matched = None
+        self._rxbuf = b""
+
+    def _ready(self, budget_s: float, lost_ok: bool = False) -> bool:
+        """Whether a query may be written now. Only on a proven port with no
+        reply owed; otherwise the owed reply is waited for, then
+        SESSION_PROVE_S of silence proves the port again, within
+        ``budget_s``. False: no query is written, the read is UNKNOWN. A
+        reply owed after an anomaly is never waited for; ``lost_ok`` (the
+        error-queue pops, whose replies decide no state) writes past it."""
+        def owed():
+            return self._outstanding is not None and not self._owed_lost
+
+        if self._owed_lost and not lost_ok:
+            return False
+        if self._proven and not owed():
+            return True
+        end = time.monotonic() + budget_s
+        while owed():
+            if time.monotonic() >= end:
                 return False
-            got = self._drain_now()
-            if got:
-                self._note_unasked(got)
-            else:
-                time.sleep(0.01)
+            self._read_more()
+        if not self._silence(self.SESSION_PROVE_S, end - time.monotonic()):
+            return False
+        if owed() or (self._owed_lost and not lost_ok):
+            return False                       # an anomaly took it back
+        self._proof()
         return True
 
     def _listen(self):
-        """Listen without writing -> (pouring, bytes heard). Quiet for
-        SESSION_QUIET_S ends it; bytes with no such gap for SESSION_POUR_S
-        are a stream pouring into this port. Nothing heard is parsed."""
+        """Listen without writing -> (verdict, bytes heard): ``"silent"``,
+        ``"leftover"`` or ``"pouring"`` (see the timing contract). What is
+        heard is never parsed."""
         start = time.monotonic()
-        first = last = None
+        run_start = last = None
         count = 0
         while True:
             now = time.monotonic()
-            if last is None and now - start >= self.SESSION_QUIET_S:
-                return False, count
-            if last is not None and now - last >= self.SESSION_QUIET_S:
-                return False, count          # a leftover, or a slow stream
-            if first is not None and now - first >= self.SESSION_POUR_S:
-                return True, count
+            if last is None:
+                if now - start >= self.SESSION_QUIET_S + self.VERIFY_GUARD_S:
+                    return "silent", 0
+            elif now - last >= self.SESSION_PROVE_S:
+                return "leftover", count
             data = self._drain_now()
-            got = len(data)
-            if got:
-                self._note_unasked(data)
-                count += got
-                last = time.monotonic()
-                first = first or last
+            if not data:
+                time.sleep(0.01)
                 continue
-            time.sleep(0.01)
+            count += len(data)
+            now = time.monotonic()
+            if last is not None and now - last >= self.SESSION_QUIET_S:
+                return "pouring", count      # it came back: a stream
+            if run_start is None:
+                run_start = now
+            last = now
+            if now - run_start >= self.SESSION_POUR_S:
+                return "pouring", count      # it never stopped: a stream
 
     def _write_line(self, command: str) -> None:
         """Write one command and wait, bounded, for it to leave (#262). A
@@ -2110,161 +2173,111 @@ class SerialInterface:
             raise _OpenDrainFailed(str(exc)) from exc
 
     def _query_window(self, query: str, kind: str, cap_s: float):
-        """Write ``query`` on a quiet port and read its reply window ->
-        (status, line): see classify_reply_window, plus ``"timeout"`` when
-        no reply line came within ``cap_s`` (and ``"silent"`` when nothing
-        at all came). A noisy window is read to its reply line, so that
-        reply cannot reach the next window, but it is never parsed."""
+        """Write ``query`` on a proven port and read its reply window ->
+        (status, line): ``"clean"`` with the reply line (see
+        classify_reply_window), ``"anomaly"`` (a byte that is not the echo,
+        a prompt or the reply, before the reply line or within
+        SESSION_REPLY_TAIL_S after it: never parsed) or ``"timeout"`` (no
+        reply line within ``cap_s``). After an anomaly or a timeout the
+        query is owed; a reply cut by the cap is kept, so its line can still
+        complete (r7 #2)."""
         self._write_line(query)
-        self._unasked = b""
-        buf = bytearray()
+        buf = bytearray(self._rxbuf)
+        self._rxbuf = b""
         start = time.monotonic()
         while time.monotonic() - start < cap_s:
-            got = b""
-            try:
-                pending = self._serial.in_waiting
-                if pending:
-                    got = self._serial.read(pending)
-            except (serial.SerialException, OSError):
-                break
+            got = self._drain_now()
             if not got:
                 time.sleep(0.01)
                 continue
             buf += got
             status, line, end = _classify_window(bytes(buf), query, kind)
             if status == "clean":
-                # Bytes after the reply line in the same read are not the
-                # reply: they count as heard (r6 #2).
-                if end < len(buf):
-                    self._note_unasked(bytes(buf[end:]))
+                # What follows the reply line, for SESSION_REPLY_TAIL_S, is
+                # judged too: anything but a prompt makes it an anomaly.
+                tail = bytes(buf[end:])
+                until = time.monotonic() + self.SESSION_REPLY_TAIL_S
+                while time.monotonic() < until:
+                    tail += self._drain_now()
+                    time.sleep(0.01)
+                self._judge(tail)
+                if not self._proven:
+                    return "anomaly", None
                 return status, line
             if status == "noisy":
-                self._session_heard = True
-                # Read on to the reply line (or the cap), unparsed.
-                return self._finish_noisy(buf, query, kind, start, cap_s)
-        self._outstanding = kind
-        return ("timeout" if buf else "silent"), None
-
-    def _finish_noisy(self, buf, query, kind, start, cap_s):
-        """After a noisy byte: read until a line that answers ``query``
-        ends (it is the reply, unread so far), or the cap. Records an error
-        line, so a refusal on a noisy port is still popped. A reply lands
-        right after a whole stream write, on the same line as its frame,
-        so each line is judged by its text after its last non-text byte.
-        That text only ends the read and schedules a pop; it is never
-        taken as a value."""
-        seen = 0
-        while True:
-            lines = re.split(rb"\r\n|\r|\n", bytes(buf))
-            for raw_line in lines[seen:-1]:
-                text = _NON_TEXT_SPLIT.split(raw_line)[-1]
-                piece = _strip_prompt(text.decode("ascii"))
-                # The marker anywhere in the run, not only at line start:
-                # a frame's printable tail can precede it (r6 #7).
-                marked = bool(_ERROR_MARKER.search(text))
-                if marked:
-                    self._noisy_error_seen = self._error_seen = True
-                if marked or (piece and _answers(piece, kind)):
-                    return "noisy", None
-            seen = max(seen, len(lines) - 1)
-            if time.monotonic() - start >= cap_s:
                 self._outstanding = kind
-                return "noisy", None
-            got = b""
-            try:
-                pending = self._serial.in_waiting
-                if pending:
-                    got = self._serial.read(pending)
-            except (serial.SerialException, OSError):
-                return "noisy", None
-            if got:
-                buf += got
-            else:
-                time.sleep(0.01)
-
-    def _quiet_before_query(self, budget_s: float) -> bool:
-        """Before a query: no query outstanding (_await_outstanding), then
-        SESSION_PRE_QUIET_S of silence. False when either fails."""
-        if not self._await_outstanding():
-            return False
-        quiet_s = self.SESSION_PRE_QUIET_S
-        return self._wait_quiet(quiet_s, max(budget_s, quiet_s))
+                self._anomaly()
+                return "anomaly", None
+        self._outstanding = kind
+        self._proven = False
+        self._may_have_errors = True
+        self._rxbuf = bytes(buf)[-_UNASKED_KEEP:]
+        return "timeout", None
 
     def _read_state(self, query: str, hi: int, kind: str = REPLY_INT,
                     budget_s: Optional[float] = None, cap_s: float = 1.0):
         """Ask ``query`` -> (value, refused). Value is the integer (or, for
         REPLY_IDN, the identity line), None when it cannot be read: UNKNOWN,
-        never "no session".
+        never "no session". A SCPI error line is ``refused``.
 
-        Each attempt waits for silence, writes, and reads one reply window
-        (see _query_window). Only a CLEAN window is parsed. If this probe
-        heard any byte it did not ask for (a stream slower than
-        SESSION_QUIET_S leaves gaps, or bytes after a reply), a value needs
-        two clean attempts that agree; on a port silent throughout, one
-        clean attempt is enough. A query that timed out stays outstanding,
-        and nothing more is asked until its line arrives (r6 #0, #1). A SCPI error line in a
-        clean window is ``refused``. A query nothing at all answers, on a
-        silent port, is asked once. Bounded by SESSION_READ_TRIES and
-        ``budget_s``."""
+        Each attempt waits until a query may be written (_ready) and reads
+        one reply window (_query_window). A timeout is asked again, once
+        its reply has come and the port is proven again; an anomaly or an
+        out-of-range value ends it with UNKNOWN. Bounded by
+        SESSION_READ_TRIES and ``budget_s``."""
         budget = self.SESSION_READ_BUDGET_S if budget_s is None else budget_s
         deadline = time.monotonic() + budget
-        prev = None
         for _ in range(self.SESSION_READ_TRIES):
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not self._quiet_before_query(remaining):
+            if remaining <= 0 or not self._ready(remaining):
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             status, line = self._query_window(query, kind,
                                               min(cap_s, remaining))
-            if status in ("silent", "timeout"):
-                # Its reply may still arrive: the query stays outstanding
-                # and no other is written until that line has come (see
-                # _await_outstanding).
-                asked_once = status == "silent" and not self._session_heard
-                self._timed_out = True
-                if asked_once:
-                    return None, False
+            if status == "timeout":
                 continue
             if status != "clean":
-                continue
+                break
             if _is_error_line(line):
+                self._may_have_errors = True
                 return None, True
             if kind == REPLY_IDN:
-                value = line
-            else:
-                value = int(line)
-                if not 0 <= value <= hi:
-                    continue
-            if not self._session_heard or value == prev:
+                return line, False
+            value = int(line)
+            if 0 <= value <= hi:
                 return value, False
-            prev = value
+            self._anomaly()
+            break
         return None, False
 
     def _drain_probe_errors(self) -> None:
-        """Pop what a refused query queued, until the queue reads empty, so
-        the next caller's SYSTem:ERRor? sees only its own errors (r3 #4).
-        Bounded by SESSION_ERROR_POPS; a reply that does not parse ends it."""
-        self._noisy_error_seen = False
+        """Pop SYSTem:ERRor? until the queue reads empty, so the next
+        caller's SYSTem:ERRor? sees only its own errors (r3 #4). Bounded by
+        SESSION_ERROR_POPS; a reply that does not parse ends it. Only an
+        empty queue clears the marks that called for it."""
         for _ in range(self.SESSION_ERROR_POPS):
-            if not self._quiet_before_query(self.SESSION_READ_BUDGET_S):
+            if not self._ready(self.SESSION_READ_BUDGET_S, lost_ok=True):
                 return
             status, line = self._query_window(self._ERROR_QUERY, REPLY_ERRQ,
                                               1.0)
-            if status == "noisy":
-                continue
             reply = (find_system_error_reply([line]) if status == "clean"
                      else None)
-            if reply is None or reply.startswith("0,"):
+            if reply is None:
+                return
+            if reply.startswith("0,"):
+                self._may_have_errors = False
                 return
 
     def _state(self, query: str, hi: int, **kw):
-        """_read_state, then pop the error a refusal (clean, or seen in a
-        noisy window) queued."""
-        self._noisy_error_seen = False
-        value, refused = self._read_state(query, hi, **kw)
-        if refused or (value is None and self._noisy_error_seen):
+        """_read_state, then pop what may have been queued: a refusal, a
+        late reply carrying an error (r7 #3), a timeout, bytes heard. A
+        reply still owed is waited for first (_ready), so it, and an error
+        in it, is read before the pop and never swallowed later by open()'s
+        echo setter (r6 #6)."""
+        value, _ = self._read_state(query, hi, **kw)
+        if self._may_have_errors:
             self._drain_probe_errors()
         return value
 
@@ -2289,17 +2302,23 @@ class SerialInterface:
             return cond, None
         return cond, iface in self._USB_INTERFACES
 
-    def _stop_and_wait_quiet(self) -> bool:
-        """Send the stream-safe STOP, then wait for the port to go quiet.
-        False when it never does: the STOP was not honoured."""
+    def _stop_and_prove(self) -> bool:
+        """Send the stream-safe STOP, then require SESSION_PROVE_S of
+        silence within SESSION_STOP_QUIET_TIMEOUT_S + SESSION_PROVE_S. False
+        when it never comes: the STOP was not honoured."""
         self._write_line(self._STOP_COMMAND)
-        return self._wait_quiet(self.SESSION_QUIET_S,
-                                self.SESSION_STOP_QUIET_TIMEOUT_S)
+        if not self._silence(self.SESSION_PROVE_S,
+                             self.SESSION_STOP_QUIET_TIMEOUT_S
+                             + self.SESSION_PROVE_S):
+            self._proven = False
+            return False
+        self._proof()
+        return True
 
     def query_identity(self) -> Optional[str]:
         """``*IDN?`` read as a reply window (see _read_state): the whole
-        identity line, or None. For a port a slow stream may still reach,
-        where a plain query could take a sample for the identity."""
+        identity line, or None. For a port a stream may still reach, where
+        a plain query could take a sample for the identity."""
         if not self.is_open():
             raise RuntimeError("Serial port not open")
         value, _ = self._read_state(self._IDN_QUERY, 0, kind=REPLY_IDN)
@@ -2323,36 +2342,35 @@ class SerialInterface:
         """Find a session left running, stop it if ``stop_running`` says
         to, and record what was found. Returns whether open() should send
         the echo setter: always, except while a stream may still reach
-        this port. Raises _SessionPouring when open() must refuse.
+        this port. Raises _SessionPouring when open() must refuse. See the
+        timing contract above.
 
-        1. Listen silently (_listen). Bytes with no SESSION_QUIET_S gap
-           for SESSION_POUR_S: a stream pours into this port. Then
-           ``stop_running=False`` refuses the open (the board cannot be
-           identified without stopping the stream); otherwise STOP is
-           sent, the port must go quiet, and only clean reads after that
-           silence confirm the state.
-        2. Otherwise (silence, or bytes that stopped: a leftover or a slow
-           stream) read the state with the stream-safe queries, two
-           agreeing clean reads if anything was heard. Stop when
-           ``stop_running`` is True, or None and the state says a stream to
-           this port. UNKNOWN is stopped only by True.
+        1. Listen (_listen). POURING: ``stop_running=False`` refuses the
+           open (the board cannot be identified without stopping the
+           stream); otherwise STOP, prove silence, and read the state.
+        2. Otherwise (silent, or a leftover) the port is proven: read the
+           state with the stream-safe queries. Stop when ``stop_running``
+           is True, or None and the state says a stream to this port.
+           UNKNOWN is stopped only by True.
         """
-        self._session_heard = False
-        self._timed_out = False
-        self._noisy_error_seen = False
-        self._error_seen = False
-        pouring, count = self._listen()
+        self._proven = self._owed_lost = False
+        self._matched = self._outstanding = None
+        self._rxbuf = b""
+        self._may_have_errors = False
+        self._anomaly_seen = False
+        verdict, count = self._listen()
         self.session_bytes_at_open = count
-        self._session_heard = count > 0
+        self._may_have_errors = count > 0
         session_bits = self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING
-        if pouring:
+        if verdict == "pouring":
             if self.stop_running is False:
                 raise _SessionPouring(self._pouring_error(stopped=False))
             found, stop = True, True
-            if not self._stop_and_wait_quiet():
+            if not self._stop_and_prove():
                 raise _SessionPouring(self._pouring_error(stopped=True))
             cond, streaming_here = self._session_state(after_stop=True)
         else:
+            self._proof()
             # Asked even when stop_running is True, so that
             # session_stopped_at_open can say whether a session was there
             # to stop (re-gate #7).
@@ -2361,13 +2379,10 @@ class SerialInterface:
             stop = self.stop_running is True or (
                 self.stop_running is None and streaming_here is True)
             if stop:
-                if not self._stop_and_wait_quiet():
-                    # The port never went quiet: STOP was not honoured
-                    # (r6 #4).
+                if not self._stop_and_prove():
                     raise _SessionPouring(self._pouring_error(stopped=True))
                 # What was read before the stop no longer describes the
-                # board; a slow stream that ignored STOP still leaves gaps,
-                # so the state read says whether it stopped (r3 #5).
+                # board (r3 #5).
                 cond, streaming_here = self._session_state(after_stop=True)
         active = None if cond is None else bool(cond & session_bits)
         # Only a session that was there, and is confirmed gone (re-gate #7).
@@ -2375,43 +2390,43 @@ class SerialInterface:
         self.session_condition_at_open = cond
         self.session_active_at_open = active
         self.session_streaming_here_at_open = streaming_here
-        # A stream may still reach this port: one to it, or measuring (or
-        # bytes heard) with the interface unknown (r5 #3).
+        # A stream may still reach this port: one to it, or the interface
+        # unknown while measuring (r5 #3) or after an anomaly.
         measuring = cond is not None and bool(cond & self.OPER_COND_MEASURING)
         pouring = streaming_here is True or (
-            streaming_here is None and (measuring or self._session_heard))
+            streaming_here is None and (measuring or self._anomaly_seen))
         self.session_stream_pouring_at_open = pouring
-        # A reply still owed is waited for now, so the echo setter's drain
-        # cannot swallow it (and an error in it) unread (r6 #6).
-        self._await_outstanding()
+        # A reply still owed here outlasted the read's own error pop, which
+        # waited for it (see _state); it is left for the caller to pop.
+        if self._may_have_errors and (self._outstanding is None
+                                      or self._owed_lost):
+            self._drain_probe_errors()
         return not pouring
 
     @property
     def probe_may_have_left_errors(self) -> bool:
-        """Whether the last probe may have left an error queued: a query
-        timed out or is still owed, or an error marker was seen outside a
-        clean window. The caller then pops the queue (r6 #6)."""
-        return bool(self._timed_out or self._error_seen
-                    or self._outstanding is not None)
+        """Whether the last probe may have left an error queued that it
+        could not pop: a reply is still owed, or the queue was not read
+        empty after something that may have queued one. The caller then
+        pops the queue (r6 #6)."""
+        return bool(self._may_have_errors or self._outstanding is not None)
 
     def stop_running_session(self) -> Optional[int]:
         """Stop whatever session the board is running, whoever started it.
-        Sends STOP and waits for the port to go quiet (up to
-        SESSION_STOP_QUIET_TIMEOUT_S); then reads STATus:OPERation:CONDition?
-        with clean reads only (two agreeing when stream bytes were drained
-        after the STOP), waiting out the firmware's SD close (r3 #3). Disables the echo once the board confirms it is
-        idle, and returns that condition. None when the port never went
-        quiet (``last_stop_left_port_pouring`` is then True) or the
-        condition cannot be read. A failure of the echo setter is recorded
-        in ``last_echo_error`` and does not hide the confirmed stop (r3
-        #7). Raises RuntimeError when the port is not open."""
+        Sends STOP and requires SESSION_PROVE_S of silence (within
+        SESSION_STOP_QUIET_TIMEOUT_S + SESSION_PROVE_S); then reads
+        STATus:OPERation:CONDition? on the proven port, waiting out the
+        firmware's SD close (r3 #3). Disables the echo once the board
+        confirms it is idle, and returns that condition. None when the port
+        never went quiet (``last_stop_left_port_pouring`` is then True) or
+        the condition cannot be read. A failure of the echo setter is
+        recorded in ``last_echo_error`` and does not hide the confirmed stop
+        (r3 #7). Raises RuntimeError when the port is not open."""
         if not self.is_open():
             raise RuntimeError("Serial port not open")
-        # Bytes drained after the STOP mark the port (see _wait_quiet).
-        self._session_heard = False
-        self._timed_out = False
-        self._noisy_error_seen = False
-        self.last_stop_left_port_pouring = not self._stop_and_wait_quiet()
+        if self._outstanding is None:
+            self._rxbuf = b""      # the rest of a reply still owed is kept
+        self.last_stop_left_port_pouring = not self._stop_and_prove()
         if self.last_stop_left_port_pouring:
             return None
         cond, _ = self._session_state(after_stop=True)
@@ -2624,6 +2639,10 @@ class SerialInterface:
             # Send command with CR terminator
             cmd_bytes = (command + "\r").encode('ascii')
             self._serial.write(cmd_bytes)
+            # #299 r8: its reply may still be in flight when this returns,
+            # so the probe proves the port silent again before its next
+            # query.
+            self._proven = False
             # #263: bounded, no flush(). A stall raises SerialTimeoutException,
             # which the handler below reports as a RuntimeError.
             self._drain_bounded(self.send_drain_timeout)
