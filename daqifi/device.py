@@ -4,6 +4,7 @@ Main device controller for DAQiFi Nyquist devices.
 Provides high-level API for device interaction.
 """
 
+import re
 import threading
 from typing import Callable, Dict, Any, Optional, Union, List
 from ._internal.comm import (DataSample, SerialInterface, PowerState, DeviceMetadata,
@@ -162,6 +163,9 @@ class NyquistDevice:
         self._variant = BoardVariant.UNKNOWN
         self._device_info: Dict[str, Any] = {}
         self._connected = False
+        # #299: what connect() found running on the board (see connect()).
+        self._session_active = False
+        self._session_condition: Optional[int] = None
         # Sizes from the last sd_list_files(); empty until one runs.
         # Optional[int]: None means "that listing did not state a size"
         # (the old listing format), a different fact from a listed 0, an
@@ -214,7 +218,8 @@ class NyquistDevice:
 
     @classmethod
     def connect(cls, port_or_info: Union[str, DeviceInfo], baudrate: int = 115200,
-                verify: Optional[Callable[[Any], bool]] = None) -> 'NyquistDevice':
+                verify: Optional[Callable[[Any], bool]] = None,
+                stop_running: Optional[bool] = None) -> 'NyquistDevice':
         """
         Connect to a Nyquist device.
 
@@ -243,12 +248,37 @@ class NyquistDevice:
                 Passing a callable here removes the window entirely, because
                 verification and the first write happen on the same handle.
 
+            stop_running: What to do with a session the board is already
+                running when this connects (#299) -- a stream a previous
+                script left behind, or an SD recording. Firmware v3.10.0
+                refuses setup commands while one runs.
+
+                - ``None`` (default): stop it only if it is a USB stream to
+                  THIS port, heard as bytes arriving before anything is sent.
+                  The port is opened exclusively, so nobody else can be
+                  reading that stream: it was left behind. An SD-only
+                  recording, or a stream to another transport, is left
+                  running: :attr:`session_active` is then True, the echo
+                  setter and the metadata query are skipped (the firmware
+                  would refuse them), and :meth:`stop_session` ends it when
+                  the caller decides to.
+                - ``True``: always send the stop before anything else.
+                - ``False``: never stop. With a USB stream running, nothing
+                  but ``*IDN?`` is asked, and its reply is found inside the
+                  stream.
+
+                The running session is detected with the stream-safe
+                ``STATus:OPERation:CONDition?`` (bit 4 measuring, bit 10 SD
+                logging). On firmware that does not answer it, only a USB
+                stream can be detected.
+
         Returns:
             Connected NyquistDevice instance
 
         Raises:
             ConnectionError: If connection fails
             DeviceVerificationError: If `verify` returned falsy
+            TypeError: If `stop_running` is not None, True or False
 
         Example:
             # Connect by port
@@ -258,6 +288,9 @@ class NyquistDevice:
             info = DeviceFinder.discover_first()
             device = NyquistDevice.connect(info)
         """
+        if stop_running is not None and not isinstance(stop_running, bool):
+            raise TypeError("stop_running must be None, True or False, not %r"
+                            % (stop_running,))
         # Extract port from DeviceInfo if provided
         if isinstance(port_or_info, DeviceInfo):
             port = port_or_info.port
@@ -270,6 +303,8 @@ class NyquistDevice:
         # so no constructor signature changes and the hook reaches the one
         # place that can honour it: before the first library write.
         device._comm.verify = verify
+        device._comm.probe_session = True      # #299
+        device._comm.stop_running = stop_running
         device._connect()
         return device
 
@@ -309,10 +344,19 @@ class NyquistDevice:
             raise DAQiFiConnectionError(f"Failed to open serial port {self._comm.port}")
 
         self._connected = True
+        # `is True` / isinstance: only what open() actually recorded counts.
+        self._session_active = self._comm.session_active_at_open is True
+        cond = self._comm.session_condition_at_open
+        self._session_condition = cond if isinstance(cond, int) else None
 
         try:
             # Query device identification
             idn = self._comm.send_query(scpi_commands.get_idn().data)
+            # #299: with stop_running=False and a USB stream running, the
+            # reply arrives inside the stream; take the identity line only.
+            m = re.search(r"DAQiFi,[^\r\n]*", idn, re.IGNORECASE)
+            if m is not None:
+                idn = m.group(0).strip()
             self._device_info["idn"] = idn
 
             # Parse variant from IDN
@@ -351,13 +395,19 @@ class NyquistDevice:
             # contract — without this entry a transient I/O hiccup
             # during SYSInfoPB? would abort an otherwise-successful
             # connect via the outer except below.
-            try:
-                self.refresh_metadata(timeout=2.0)
-                self._last_metadata_refresh_error = None
-            except (CommandError, DAQiFiConnectionError, RuntimeError) as exc:
-                # Observability hook — see `last_metadata_refresh_error`.
-                # Behavior remains best-effort: connect still succeeds.
-                self._last_metadata_refresh_error = exc
+            if self._session_active:
+                # #299: SYSInfoPB? is refused (-221) while a session runs.
+                self._last_metadata_refresh_error = CommandError(
+                    "metadata not read: the board is running a session "
+                    "(see session_active); call stop_session() first")
+            else:
+                try:
+                    self.refresh_metadata(timeout=2.0)
+                    self._last_metadata_refresh_error = None
+                except (CommandError, DAQiFiConnectionError, RuntimeError) as exc:
+                    # Observability hook — see `last_metadata_refresh_error`.
+                    # Behavior remains best-effort: connect still succeeds.
+                    self._last_metadata_refresh_error = exc
 
         except Exception as e:
             self._connected = False
@@ -408,6 +458,67 @@ class NyquistDevice:
         if self._connected:
             self._comm.close()
             self._connected = False
+
+    @property
+    def session_active(self) -> bool:
+        """True when the board is running a session this object did not
+        start and did not stop: an SD-only recording, a stream to another
+        transport, or (with ``stop_running=False``) a USB stream. Set by
+        :meth:`connect`, cleared by :meth:`stop_session` (#299). While it is
+        True the firmware refuses setup commands with -221."""
+        return self._session_active
+
+    @property
+    def session_condition(self) -> Optional[int]:
+        """``STATus:OPERation:CONDition?`` as last read by :meth:`connect`
+        or :meth:`stop_session`, or None when it was not read or did not
+        parse (#299). Bit 4 = measuring, bit 10 = SD logging."""
+        return self._session_condition
+
+    @property
+    def session_stopped_at_connect(self) -> bool:
+        """True when :meth:`connect` stopped a session it found (#299)."""
+        return self._comm.session_stopped_at_open is True
+
+    def stop_session(self) -> None:
+        """Stop the board's stream or SD recording, whoever started it
+        (#299), then finish the setup :meth:`connect` skipped: the echo
+        setter and the metadata query (best-effort, as in connect).
+
+        Sends the stream-safe ``SYSTem:STReam:STOP``, reads until the
+        stream's tail has drained, and confirms with
+        ``STATus:OPERation:CONDition?``.
+
+        Do not use it to stop a stream this object started with
+        :meth:`create_stream`: call that manager's ``stop()``, which also
+        ends its reader thread. Stopping underneath a running manager leaves
+        the manager reading a port that has gone quiet.
+
+        Raises:
+            DAQiFiConnectionError: not connected.
+            CommandError: the stop could not be sent, or the board still
+                reports a session afterwards.
+        """
+        if not self._connected:
+            raise DAQiFiConnectionError("Not connected")
+        try:
+            cond = self._comm.stop_running_session()
+        except Exception as e:
+            raise CommandError(f"Failed to stop the session: {e}") from e
+        self._session_condition = cond
+        if cond is not None and cond & (SerialInterface.OPER_COND_MEASURING
+                                        | SerialInterface.OPER_COND_SD_LOGGING):
+            self._session_active = True
+            raise CommandError(
+                "the board still reports a session after STOP "
+                f"(STATus:OPERation:CONDition? = {cond})")
+        self._session_active = False
+        self._forget_sd_file_sizes()   # a recording may have changed the card
+        try:
+            self.refresh_metadata(timeout=2.0)
+            self._last_metadata_refresh_error = None
+        except (CommandError, DAQiFiConnectionError, RuntimeError) as exc:
+            self._last_metadata_refresh_error = exc
 
     @property
     def is_connected(self) -> bool:

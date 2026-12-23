@@ -69,6 +69,28 @@ OPEN_DRAIN_TIMEOUT_S = 1.0
 SEND_DRAIN_TIMEOUT_S = 5.0
 
 
+def parse_oper_condition(raw: Any, query: str = "STATus:OPERation:CONDition?"
+                         ) -> Optional[int]:
+    """The integer reply to STATus:OPERation:CONDition? in ``raw``, or None.
+
+    #299: open() asks this before the echo is disabled, so the bytes can
+    hold the echoed command and a prompt around the value. Only a line that
+    is a bare non-negative integer counts; with several, the last wins (the
+    reply follows its echo). Pure."""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw).decode("latin-1")
+    text = (raw or "").replace(query, "\n")
+    value = None
+    for line in text.replace("\r", "\n").split("\n"):
+        line = line.strip()
+        for prompt in ("DAQiFi>", "DAQIFI>"):
+            if line.startswith(prompt):
+                line = line[len(prompt):].strip()
+        if line and all('0' <= ch <= '9' for ch in line):
+            value = int(line)
+    return value
+
+
 def drain_output_bounded(port, deadline_s: float) -> None:
     """Wait, BOUNDED, for ``port``'s OS output queue to empty. No ``flush()``.
 
@@ -1459,6 +1481,20 @@ class SerialInterface:
         # parameter — because that is the shape the one existing write-free
         # lever already uses. See open() for the contract (#259).
         self.verify: Optional[Callable[[Any], bool]] = None
+        # #299: look for a session already running on the board before
+        # writing anything of our own, and decide whether to stop it. Off by
+        # default so discovery's probes stay as they are; NyquistDevice turns
+        # it on. `stop_running`: None = stop only a USB stream to THIS port
+        # (nobody else can be reading it), True = always stop, False = never.
+        # See _settle_running_session for what each one does on the wire.
+        self.probe_session: bool = False
+        self.stop_running: Optional[bool] = None
+        # What the last open() found (reset at the start of every open()).
+        self.session_bytes_at_open: int = 0
+        self.session_stopped_at_open: bool = False
+        self.session_condition_at_open: Optional[int] = None
+        self.session_active_at_open: bool = False
+        self.echo_disable_skipped: bool = False
         # Why the last close() could not drain, if it could not. close()
         # never raises: a dying device must not turn a finished session into
         # a teardown traceback. The fault is recorded here and close()
@@ -1561,6 +1597,11 @@ class SerialInterface:
         if self.timeout is not None and self.timeout > 0:
             write_timeout = self.timeout
         self.last_open_error = None
+        self.session_bytes_at_open = 0
+        self.session_stopped_at_open = False
+        self.session_condition_at_open = None
+        self.session_active_at_open = False
+        self.echo_disable_skipped = False
         try:
             self._serial = serial.Serial(
                 port=self.port,
@@ -1645,7 +1686,16 @@ class SerialInterface:
             # stall the same way. Release the handle and report it, as the
             # other refusals do — never continue into a session on it.
             try:
-                self._send_disable_echo()
+                # #299: on firmware v3.10.0 a running session refuses the
+                # echo setter (-221), so settle the session first and skip
+                # the setter while one is still running.
+                send_echo = True
+                if self.probe_session:
+                    send_echo = self._settle_running_session()
+                if send_echo:
+                    self._send_disable_echo()
+                else:
+                    self.echo_disable_skipped = True
             except _OpenDrainFailed as drain_exc:
                 if self._cancelled():
                     return self._refuse_open(None)
@@ -1683,6 +1733,126 @@ class SerialInterface:
             self.release()
             self._serial = None
             raise
+
+    # ---- #299: a session someone else left running ------------------------
+    #: How long open() listens, before writing anything of its own, for bytes
+    #: nobody asked for. On a DAQiFi board the only source of those is a USB
+    #: stream to this port, which nobody else can be reading (the port is
+    #: opened exclusively), so it was left behind. 0.3 s covers one packet of
+    #: a 10 Hz stream with margin; a slower stream can be missed here, which
+    #: is why STATus:OPERation:CONDition? is the authoritative check.
+    SESSION_PROBE_WINDOW_S = 0.3
+    #: After a STOP, read until the port has been quiet this long ...
+    SESSION_STOP_QUIET_S = 0.2
+    #: ... or this much time has passed (the firmware flushes what it holds).
+    SESSION_STOP_CAP_S = 3.0
+    #: STATus:OPERation:CONDition? bits (firmware wiki, OPER condition table).
+    OPER_COND_MEASURING = 1 << 4
+    OPER_COND_SD_LOGGING = 1 << 10
+    _OPER_COND_QUERY = "STATus:OPERation:CONDition?"
+    _STOP_COMMAND = "SYSTem:STReam:STOP"
+
+    def _collect(self, cap_s: float, quiet_s: Optional[float] = None,
+                 min_s: float = 0.0) -> bytes:
+        """Read what arrives for up to ``cap_s``. With ``quiet_s``, stop
+        early once nothing has arrived for that long (and ``min_s`` has
+        passed). Monotonic deadlines; a read error ends the collection."""
+        out = bytearray()
+        start = time.monotonic()
+        last = start
+        while True:
+            now = time.monotonic()
+            if now - start >= cap_s:
+                break
+            if (quiet_s is not None and now - start >= min_s
+                    and now - last >= quiet_s):
+                break
+            try:
+                pending = self._serial.in_waiting
+                if pending:
+                    out += self._serial.read(pending)
+                    last = time.monotonic()
+                    continue
+            except (serial.SerialException, OSError):
+                break
+            time.sleep(0.01)
+        return bytes(out)
+
+    def _write_line(self, command: str) -> None:
+        """Write one command and wait, bounded, for it to leave (#262)."""
+        self._serial.write((command + "\r\n").encode("ascii"))
+        try:
+            self._drain_bounded(self.open_drain_timeout)
+        except OSError as exc:
+            raise _OpenDrainFailed(str(exc)) from exc
+
+    def _stop_and_drain(self) -> None:
+        """Send the stream-safe STOP, then read until the stream's tail has
+        drained, and clear what is left so it cannot reach the next reply."""
+        self._write_line(self._STOP_COMMAND)
+        self._collect(self.SESSION_STOP_CAP_S, quiet_s=self.SESSION_STOP_QUIET_S,
+                      min_s=0.1)
+        try:
+            self._serial.reset_input_buffer()
+        except (serial.SerialException, OSError):
+            pass
+
+    def _query_oper_condition(self) -> Optional[int]:
+        """STATus:OPERation:CONDition? as an int, or None when no reply
+        parses (older firmware, a lost reply). Echo may still be ON here, so
+        the reply is parsed by parse_oper_condition, never taken raw."""
+        self._write_line(self._OPER_COND_QUERY)
+        raw = self._collect(1.0, quiet_s=0.15, min_s=0.1)
+        return parse_oper_condition(raw, self._OPER_COND_QUERY)
+
+    def _settle_running_session(self) -> bool:
+        """Find a session left running, stop it if ``stop_running`` says
+        to, and record what was found. Returns whether open() should send
+        the echo setter (not while a session still runs: v3.10.0 refuses it
+        with -221 and the refusal would wait in the error queue).
+
+        1. Listen SESSION_PROBE_WINDOW_S without writing. Bytes = a USB
+           stream to this port.
+        2. Stop when ``stop_running`` is True, or when it is None and step 1
+           heard a stream. False never stops.
+        3. Unless a USB stream is still pouring in (a reply would be buried
+           in it), ask STATus:OPERation:CONDition?: bit 4 (measuring) or
+           bit 10 (SD logging) means a session is running -- an SD-only
+           recording, or a stream to another transport, which the default
+           leaves alone.
+        """
+        heard = self._collect(self.SESSION_PROBE_WINDOW_S)
+        self.session_bytes_at_open = len(heard)
+        streaming_here = bool(heard)
+        stop = self.stop_running is True or (
+            self.stop_running is None and streaming_here)
+        if stop:
+            self._stop_and_drain()
+            self.session_stopped_at_open = True
+            streaming_here = False
+        if streaming_here:
+            # stop_running=False with a USB stream running: nothing can be
+            # read reliably, and nothing is changed.
+            self.session_active_at_open = True
+            return False
+        cond = self._query_oper_condition()
+        self.session_condition_at_open = cond
+        active = cond is not None and bool(
+            cond & (self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING))
+        self.session_active_at_open = active
+        return not active
+
+    def stop_running_session(self) -> Optional[int]:
+        """Stop whatever session the board is running, whoever started it,
+        then disable the echo (open() skips that while a session runs) and
+        return STATus:OPERation:CONDition? read afterwards (None when it
+        does not parse). Raises RuntimeError when the port is not open."""
+        if not self.is_open():
+            raise RuntimeError("Serial port not open")
+        self._stop_and_drain()
+        self._send_disable_echo()
+        self.echo_disable_skipped = False
+        return self._query_oper_condition()
 
     def _send_disable_echo(self) -> None:
         """Send ``SYSTem:ECHO -1`` raw, bypassing send_command's

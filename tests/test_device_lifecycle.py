@@ -169,7 +169,9 @@ def test_a_partial_frame_in_the_parser_isnt_cut_before_the_status_query() -> Non
 
 
 # Echo off, stream stop, power on, protobuf format, stream interface.
-_SETUP = ["SYSTem:ECHO", "SYSTem:STReam:STOP", "SYSTem:POWer:STATe 1",
+# #299: STOP first, so a board left streaming is stopped before the echo
+# setter it would refuse.
+_SETUP = ["SYSTem:STReam:STOP", "SYSTem:ECHO", "SYSTem:POWer:STATe 1",
           "SYSTem:STReam:FORmat", "SYSTem:STReam:INTerface", "SYSTem:SYSInfoPB?"]
 
 

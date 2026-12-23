@@ -16,6 +16,18 @@ aims to follow [Semantic Versioning](https://semver.org/).
   folder raises `ValueError`, as before, and the message says what is missing.
 
 ### Behaviour changes
+- `NyquistDevice.connect()` now handles a board that is already running a
+  session (#299). Firmware v3.10.0 refuses setup commands while one runs. By
+  default a USB stream to the port being opened, which is left behind by a
+  script that died mid-stream, is stopped with `SYSTem:STReam:STOP` before
+  anything else is sent. An SD-only recording, or a stream to another
+  transport, is left running: `session_active` is then `True`, the echo
+  setter and the metadata query are skipped, and `stop_session()` ends the
+  session. `connect(..., stop_running=True)` always stops; `False` never
+  stops. The session is detected with the stream-safe
+  `STATus:OPERation:CONDition?`, which `connect()` now sends before
+  `SYSTem:ECHO -1`. `DaqifiStreamingDevice` sends `SYSTem:STReam:STOP` before
+  the echo setter instead of after it. Discovery probes are unchanged.
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
   refuses the start, instead of returning as if logging had begun. It clears
   the error queue first with `*CLS` (which also clears the event status
