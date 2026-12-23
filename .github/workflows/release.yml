@@ -44,26 +44,67 @@ jobs:
         with:
           python-version: "3.12"
 
-      # The tag must name the version being built: a release tagged v0.3.0 on a
-      # commit that still says 0.2.0 would upload 0.2.0 under the wrong release.
+      - name: Install the build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "build==1.6.1" "twine==7.0.0" "packaging==26.4"
+
+      # The tag must name exactly the version that gets uploaded. A release
+      # tagged v0.3.0 on a commit that still says 0.2.0 would upload 0.2.0, and
+      # a version setuptools rewrites on the way (PEP 440 normalization turns
+      # "0.3.0-1" into "0.3.0.post1", a final release) would upload something
+      # the tag never named. So the version must already be in canonical
+      # PEP 440 form, the tag must be "v" + it, and a GitHub prerelease must
+      # carry a PEP 440 prerelease version (a, b, rc, dev) and a full release
+      # must not, or pip would install a prerelease as stable.
       - name: Check the tag against daqifi/version.py
         env:
           TAG: ${{ github.event.release.tag_name }}
+          GITHUB_PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
-          version=$(python -c 'import runpy; print(runpy.run_path("daqifi/version.py")["__version__"])')
-          if [ "$TAG" != "v$version" ]; then
-            echo "::error::release tag '$TAG' does not match daqifi/version.py ('$version'); expected 'v$version'"
-            exit 1
-          fi
-          echo "tag $TAG matches version $version"
+          python - <<'PY'
+          import os
+          import runpy
+          import sys
 
+          from packaging.version import InvalidVersion, Version
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          tag = os.environ["TAG"]
+          github_prerelease = os.environ["GITHUB_PRERELEASE"] == "true"
+          raw = runpy.run_path("daqifi/version.py")["__version__"]
+          try:
+              version = Version(raw)
+          except InvalidVersion:
+              fail(f"daqifi/version.py has {raw!r}, which is not a PEP 440 version")
+          if str(version) != raw:
+              fail(f"daqifi/version.py has {raw!r}; PEP 440 makes it {str(version)!r}, so write that")
+          if tag != f"v{raw}":
+              fail(f"release tag {tag!r} does not match daqifi/version.py {raw!r}; expected 'v{raw}'")
+          if version.is_prerelease != github_prerelease:
+              kind = "a prerelease" if github_prerelease else "a full release"
+              fail(f"the GitHub release is {kind}, but {raw!r} is "
+                   f"{'not ' if github_prerelease else ''}a PEP 440 prerelease")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"VERSION={raw}\n")
+          print(f"tag {tag} matches version {raw}")
+          PY
+
+      # Exactly the two files named for that version, and nothing else.
       - name: Build the sdist and wheel
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install "build==1.6.1" "twine==7.0.0"
           python -m build
           python -m twine check --strict dist/*
           ls -l dist
+          expected=$(printf '%s\n' "daqifi-${VERSION}-py3-none-any.whl" "daqifi-${VERSION}.tar.gz")
+          actual=$(ls dist | LC_ALL=C sort)
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::dist/ holds '${actual}', expected '${expected}'"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
