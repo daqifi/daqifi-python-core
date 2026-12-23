@@ -6,14 +6,12 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Added
-- `SdCardFileInfo.path` is the file as the device lists it, with its folders
-  (#287). On `DaqifiStreamingDevice`, `download_sd_card_file` and
-  `download_sd_card_file_to_temp` accept it, so files in the numbered folders
-  (`P001`, ...) of a full SD directory can be downloaded. It has to be exactly a
-  path from the last listing on this connection, and the device must have
-  reported firmware v3.8.0 or later on this connection; any other name with a
-  folder raises `ValueError`, as before, and the message says what is missing.
+## [0.3.0] - TBD
+
+Upgrade before Nyquist firmware v3.10.0. With 0.2.0, a device that refuses an
+SD log start still looks as if it is recording, and `format_sd_card` leaves SD
+storage on, which v3.10.0 then gives as its reason to refuse a stream over WiFi.
+Both are fixed here (#303).
 
 ### Behaviour changes
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
@@ -32,11 +30,13 @@ aims to follow [Semantic Versioning](https://semver.org/).
   running). On any failure the stream interface and protobuf format are put
   back, as `stop_sd_card_logging` does, and cached SD file sizes are dropped
   once `START` is sent. If this session is streaming when it is called, the
-  stream is stopped first. An idle start's commands are otherwise unchanged.
+  stream is stopped first. An idle start's commands are otherwise unchanged
+  (#286).
 - `DaqifiStreamingDevice.format_sd_card` now waits until the device has
   finished formatting, then turns SD storage off and checks that the device
-  did it (#237). It used to return at once; the device refuses `SD:ENAble 0`
-  during a format, so SD storage stayed on and the refusal went unnoticed.
+  did it (#237, #293). It used to return at once; the device refuses
+  `SD:ENAble 0` during a format, so SD storage stayed on and the refusal went
+  unnoticed.
   Firmware with daqifi/daqifi-nyquist-firmware#1529 refuses a stream over
   WiFi while SD storage is on. The wait grows with the card (about 13 s for
   32 GB, 94 s for 256 GB) and ends after 10 minutes at most, or after 60 s
@@ -49,25 +49,44 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `NyquistDevice.sd_format()`, where the caller turns SD on and off.
 - `NyquistDevice.connect()` releases its port on ANY exception, interrupts
   included (`KeyboardInterrupt`, `SystemExit`), and re-raises it unchanged
-  (#289). An interrupt in the echo-disable, the `*IDN?`, channel setup or the
-  metadata query used to leave the port open and exclusively held, with no
-  device returned to close it. On an interrupt the port is closed without
+  (#289, #291). An interrupt in the echo-disable, the `*IDN?`, channel setup
+  or the metadata query used to leave the port open and exclusively held, with
+  no device returned to close it. On an interrupt the port is closed without
   writing `SYSTem:ECHO 1`. `SerialInterface.open()` releases the same way.
   Ordinary failures are unchanged: `close()`, then `ConnectionError`.
 
 ### Added
-- `SerialInterface.release()`: close the port without writing to it.
+- `SdCardFileInfo.path` is the file as the device lists it, with its folders
+  (#287, #297). On `DaqifiStreamingDevice`, `download_sd_card_file` and
+  `download_sd_card_file_to_temp` accept it, so files in the numbered folders
+  (`P001`, ...) of a full SD directory can be downloaded. It has to be exactly a
+  path from the last listing on this connection, and the device must have
+  reported firmware v3.8.0 or later on this connection; any other name with a
+  folder raises `ValueError`, as before, and the message says what is missing.
 - `overwrite=False` on `start_sd_card_logging`, `set_sd_logging_file_name`
   and `NyquistDevice.sd_set_logging`. `True` sends
   `SYSTem:STORage:SD:FILE "<name>",1`, the overwrite grant that firmware #1124
   requires before a log may replace a file already on the card. Firmware
   without #1124 answers the grant with -108, which raises at `SD:FILE`.
-  The .NET counterpart is daqifi/daqifi-core#1086.
+  The .NET counterpart is daqifi/daqifi-core#1086 (#286).
 - `SdCardLoggingRefusedException` (a `SdCardOperationException`), with `step`
-  (`"SD:FILE"`, `"configuration"` or `"START"`).
+  (`"SD:FILE"`, `"configuration"` or `"START"`) (#286).
+- `SerialInterface.release()`: close the port without writing to it (#291).
 - `execute_text_command(..., *, until=None)`: when given, the capture returns
   as soon as `until(lines)` is true, otherwise when `response_timeout_ms` runs
-  out, regardless of quiet gaps. The default is unchanged.
+  out, regardless of quiet gaps. The default is unchanged (#286).
+
+### Works with firmware
+Nyquist firmware v3.10.0. Older firmware still works, with gaps: SD file
+operations over WiFi need v3.7.0 or later, downloads by listed path need
+v3.8.0 or later, and `overwrite=True` needs v3.10.0
+(daqifi/daqifi-nyquist-firmware#1124). No minimum firmware is enforced.
+
+### Known issues
+The known issues listed under 0.2.0 still apply: the SD download head-of-file
+framing loss (#260), a download after a timed-out one returning the previous
+file's bytes (#268), and the settings erase on a firmware update with an older
+bootloader.
 
 ## [0.2.0] - 2026-11-19
 
