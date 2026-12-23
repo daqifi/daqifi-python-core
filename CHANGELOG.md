@@ -10,8 +10,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 Upgrade before Nyquist firmware v3.10.0. With 0.2.0, a device that refuses an
 SD log start still looks as if it is recording, and `format_sd_card` leaves SD
-storage on, which v3.10.0 then gives as its reason to refuse a stream over WiFi.
-Both are fixed here (#303).
+storage on, so v3.10.0 then refuses the next stream over WiFi. Both are fixed
+here (#303).
 
 ### Behaviour changes
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
@@ -83,10 +83,13 @@ v3.8.0 or later, and `overwrite=True` needs v3.10.0
 (daqifi/daqifi-nyquist-firmware#1124). No minimum firmware is enforced.
 
 ### Known issues
-The known issues listed under 0.2.0 still apply: the SD download head-of-file
-framing loss (#260), a download after a timed-out one returning the previous
-file's bytes (#268), and the settings erase on a firmware update with an older
-bootloader.
+- The known issues listed under 0.2.0 still apply: the SD download
+  head-of-file framing loss (#260), a download after a timed-out one returning
+  the previous file's bytes (#268), and the settings erase on a firmware update
+  with an older bootloader.
+- `start_streaming()` over WiFi reports that the device is streaming when
+  firmware v3.10.0 refuses the START because SD storage is on (-221). Turn SD
+  storage off first, as `format_sd_card` now does. Tracked in #300.
 
 ## [0.2.0] - 2026-11-19
 
