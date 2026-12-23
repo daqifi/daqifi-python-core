@@ -7,7 +7,7 @@ Provides high-level API for device interaction.
 import threading
 from typing import Callable, Dict, Any, Optional, Union, List
 from ._internal.comm import (DataSample, SerialInterface, PowerState, DeviceMetadata,
-                             find_identity_line,
+                             find_identity_line, reply_has_error,
                              SEND_DRAIN_TIMEOUT_S, drain_output_bounded)
 import time
 
@@ -253,35 +253,45 @@ class NyquistDevice:
                 script left behind, or an SD recording. Firmware v3.10.0
                 refuses setup commands while one runs.
 
-                - ``None`` (default): stop it only if it is a stream to
-                  THIS port. A query is written only to a port proven
-                  silent for longer than one stream frame period (timing
-                  contract below), so no reply is ever read out of bytes a
-                  stream may share, and nothing heard is parsed. Bytes
-                  that come back after a gap, or never pause, are a stream
-                  pouring into this port, and it is stopped. On a proven
-                  port the state is read with the stream-safe
+                **0.3.0: connect() never stops a session on its own.** An
+                earlier, never-released revision of #299 made the default
+                (None) send ``SYSTem:STReam:STOP`` to a stream pouring into
+                this port, which also ended any SD recording running with
+                it; that is reversed. Only ``stop_running=True`` stops
+                anything.
+
+                - ``None`` (default) or ``False``: never stop. connect()
+                  first listens without writing (timing contract below).
+                  A stream pouring into the port makes it raise
+                  :class:`~daqifi.exceptions.StreamRunningError` ("a stream
+                  is running on this port; pass stop_running=True to stop
+                  it") before it writes a single byte; the port is released
+                  and the stream left as it was. On a quiet port it reads
+                  the state with the stream-safe
                   ``STATus:OPERation:CONDition?`` (bit 4 measuring, bit 10
                   SD logging) and, while measuring,
-                  ``SYSTem:STReam:INTerface?``; measuring at USB or USB+SD
-                  is a stream to this port, and it is stopped. Any byte in
-                  a reply window but the echo, a prompt or the reply makes
-                  the state unreadable, and then nothing is stopped
-                  (:attr:`session_condition` and :attr:`session_active`
-                  are None: unknown, not idle). An SD-only recording, or a
-                  stream to another transport, is left running:
-                  :attr:`session_active` is then True, the echo setter and
+                  ``SYSTem:STReam:INTerface?``, then connects and reports
+                  it: :attr:`session_active` is True for an SD recording or
+                  a stream to another transport, and :meth:`stop_session`
+                  ends it when the caller decides to. The echo setter and
                   the metadata query run as usual (the firmware answers
-                  both during a session), and :meth:`stop_session` ends it
-                  when the caller decides to. A stop counts only after
-                  2.5 s of silence and a read of the condition showing no
-                  session.
-                - ``True``: always send the stop before anything else.
-                - ``False``: never stop. A stream kept on this port (one
-                  the state names but that sends nothing) gets only
-                  ``*IDN?``: the echo setter and the metadata query are
-                  skipped until :meth:`stop_session`. A stream POURING
-                  into the port makes connect() raise instead (see below).
+                  both during a session), except while a stream to this
+                  port may still reach it (state names USB, or measuring
+                  with the interface unknown): then only ``*IDN?`` is read,
+                  from a clean reply window, until :meth:`stop_session`.
+                  When the state cannot be read (a byte other than the
+                  echo, a prompt or the reply in a reply window),
+                  :attr:`session_condition` and :attr:`session_active` are
+                  None: unknown, not idle. ``None`` and ``False`` behave the
+                  same.
+                - ``True``: stop whatever runs, whoever started it, and
+                  confirm it, or raise. STOP is sent, the port must then be
+                  silent 2.5 s (within 8.5 s), and a read of the condition
+                  after that silence must show no session. If the port
+                  never goes quiet, the condition cannot be read, or it
+                  still shows a session, connect() raises ConnectionError
+                  and releases the port. A stream on USB+SD stops its SD
+                  recording too.
 
                 Timing contract (#299). The firmware writes nothing to USB
                 unasked, and its slowest stream is 1 Hz (firmware source).
@@ -296,12 +306,12 @@ class NyquistDevice:
                   (``SESSION_PROVE_S``) is a leftover and proves the port;
                   bytes again after a 0.3 s gap, or no 0.3 s gap for 1.5 s
                   (``SESSION_POUR_S``), are a stream to this port.
-                - A stop needs 2.5 s of silence after
-                  ``SYSTem:STReam:STOP`` within 8.5 s (the firmware's 5 s
-                  SD close plus margin); otherwise connect() raises.
                 - A query whose reply does not come stays owed; no other
-                  is written until a whole line answering it arrives, and
-                  then the port must be silent 2.5 s again.
+                  probe query is written until a whole line answering it
+                  arrives, and then the port must be silent 2.5 s again. A
+                  plain query (``send_query``) not answered in time is owed
+                  for 6 s from its write (the firmware's longest hold is
+                  its 5 s SD close).
                 - Added latency: 1.2 s on every connect (0.9 s more than
                   before); up to 4 s more when bytes were heard (2.5 s for
                   a leftover); a stop adds 2.5 s, and so does each reply
@@ -309,33 +319,40 @@ class NyquistDevice:
 
                 Residuals (#299):
 
-                - A USB+SD session whose host went away pours into the
-                  port, so the default stop also ends its SD recording.
-                - With ``stop_running=False`` and a stream pouring into the
-                  port, connect() raises ConnectionError: the board cannot
-                  be identified without stopping the stream.
                 - A reply to `verify` that comes more than 1.2 s after it
-                  returns lands in the first reply window, where the real
-                  reply right behind it makes the read unknown; two
-                  replies left in flight more than 0.3 s apart read as a
-                  stream, and the default stops it.
-                - After an anomaly while a reply is owed, that reply can
-                  no longer be told apart: the state, the identity and a
-                  stop's confirmation stay unreadable on this connection
-                  (connect() raises), until it is connected again.
+                  returns can land in the first reply window and be read
+                  as the condition or the interface, so the reported state
+                  can be wrong; two parts of one reply left in flight more
+                  than 0.3 s apart read as a stream, and connect() raises
+                  StreamRunningError (nothing is stopped). Read `verify`'s
+                  replies in full before returning from it.
+                - After an anomaly while a reply is owed, or when a probe
+                  reply never comes, the state, the identity and a stop's
+                  confirmation stay unreadable on this connection
+                  (connect() or :meth:`stop_session` raises, after the
+                  STOP went out), until it is connected again or, for a
+                  plain query's reply, 6 s after that query.
+                - A reply to a plain query more than 6 s late can be read
+                  as the next probe query's reply: one 8.6 s late, with a
+                  condition reply 0.42 s slow, confirmed a stop the
+                  recording had ignored. The firmware's longest hold is
+                  5 s.
 
         Returns:
             Connected NyquistDevice instance
 
         Raises:
-            ConnectionError: If connection fails. When a stream pours
-                into the port and ``stop_running=False``, or the stream
-                does not stop after the stop command, or a stream may still
-                reach the port and setup then fails, the error says so and
-                carries ``session_stream_pouring`` (True) and
-                ``session_condition`` (None when unread); retry with
-                ``stop_running=True`` to stop the stream first. The port is
-                released, and the stream is left as it was (#299).
+            StreamRunningError: A stream pours into the port and
+                ``stop_running`` is not True. Nothing was written; the port
+                is released and the stream left as it was (#299).
+            ConnectionError: If connection fails. With
+                ``stop_running=True``, when the stop is not confirmed (the
+                port never went quiet, the condition could not be read, or
+                it still shows a session). Also when a stream may still
+                reach the port and setup then fails; the error says so. The
+                #299 errors carry ``session_stream_pouring`` and
+                ``session_condition`` (None when unread). The port is
+                released.
             DeviceVerificationError: If `verify` returned falsy
             TypeError: If `stop_running` is not None, True or False
 
@@ -410,16 +427,20 @@ class NyquistDevice:
         cond = self._comm.session_condition_at_open
         self._session_condition = cond if isinstance(cond, int) else None
 
+        idn_refused = False
         try:
             # Query device identification
             if self._comm.session_stream_pouring_at_open is True:
-                # #299: a stream may still reach this port (kept by
-                # stop_running=False, or measuring with its interface
-                # unknown): only a clean reply window counts, never a
+                # #299: a stream may still reach this port (the state names
+                # USB on a port that went quiet, or measuring with its
+                # interface unknown): only a clean reply window counts, never a
                 # sample (re-gate #5, r5 #3).
                 idn = self._comm.query_identity()
             else:
                 reply = self._comm.send_query(scpi_commands.get_idn().data)
+                # r8 #8: a refusal here queued an error that a successful
+                # retry below would otherwise leave for the next setter.
+                idn_refused = reply_has_error(reply)
                 raw = getattr(self._comm, "last_reply_raw", None)
                 if isinstance(raw, (bytes, bytearray)):
                     # Only a line whose terminator arrived (r6 #5); a reply
@@ -480,8 +501,8 @@ class NyquistDevice:
                 # (fw#1635).
                 self._last_metadata_refresh_error = CommandError(
                     "metadata not read: a stream may still reach this port "
-                    "(kept by stop_running=False, or measuring with its "
-                    "interface unknown); call stop_session() first")
+                    "(the state names USB, or measuring with its interface "
+                    "unknown); call stop_session() first")
             else:
                 try:
                     self.refresh_metadata(timeout=2.0)
@@ -490,7 +511,7 @@ class NyquistDevice:
                     # Observability hook — see `last_metadata_refresh_error`.
                     # Behavior remains best-effort: connect still succeeds.
                     self._last_metadata_refresh_error = exc
-                if (self._session_active is not False
+                if (self._session_active is not False or idn_refused
                         or self._comm.probe_may_have_left_errors is True):
                     # r5 #4, r6 #6: firmware between fw#1353 and fw#1635
                     # refuses mid-session setters and queries with -221,
@@ -570,13 +591,12 @@ class NyquistDevice:
     def session_active(self) -> Optional[bool]:
         """True when the board is running a session this object did not
         start and did not stop: an SD-only recording, a stream to another
-        transport, or (with ``stop_running=False``) a USB stream. False when
+        transport, or a USB stream connect() was not told to stop. False when
         the board reported no session. None when :meth:`connect` could not
         read the state (:attr:`session_condition` is then None too): a
         session may be running, so treat it as possibly True; ``if
         device.session_active:`` alone reads that as no session. Set by
-        :meth:`connect`, set to True or False by :meth:`stop_session`
-        (#299). While a session runs, firmware v3.10.0 refuses
+        :meth:`connect` and :meth:`stop_session` (#299). While a session runs, firmware v3.10.0 refuses
         configuration setters with -221; queries such as the metadata query
         are answered.
 
@@ -595,8 +615,9 @@ class NyquistDevice:
 
     @property
     def session_stopped_at_connect(self) -> bool:
-        """True when :meth:`connect` found a session, sent the stop, and the
-        board then reported no session (#299)."""
+        """True when :meth:`connect` (with ``stop_running=True``, the only
+        way it stops anything) found a session, sent the stop, and the board
+        then reported no session (#299)."""
         return self._comm.session_stopped_at_open is True
 
     def stop_session(self) -> None:
@@ -627,6 +648,10 @@ class NyquistDevice:
         try:
             cond = self._comm.stop_running_session()
         except Exception as e:
+            # The STOP may have gone out: what was known before no longer
+            # holds (r8 #6).
+            self._session_active = None
+            self._session_condition = None
             raise CommandError(f"Failed to stop the session: {e}") from e
         self._session_condition = cond
         if self._comm.last_stop_left_port_pouring:

@@ -131,6 +131,28 @@ with NyquistDevice.connect("/dev/ttyACM0") as device:
     # Device automatically disconnects on exit
 ```
 
+### A Board Already Running a Session
+
+`connect()` never stops a stream or an SD recording on its own (changed in
+0.3.0). If a stream is pouring into the port, it writes nothing and raises
+`StreamRunningError`; pass `stop_running=True` to stop it (this also ends an
+SD recording running with it). On a quiet port it connects and reports what
+is running:
+
+```python
+from daqifi import NyquistDevice, StreamRunningError
+
+try:
+    device = NyquistDevice.connect("/dev/ttyACM0")
+except StreamRunningError:
+    # Stop it, then confirm: raises ConnectionError if the stop is not confirmed
+    device = NyquistDevice.connect("/dev/ttyACM0", stop_running=True)
+
+# session_active: True (e.g. an SD recording), False, or None (unknown)
+if device.session_active is not False and want_to_end_it:
+    device.stop_session()   # raises CommandError if the stop is not confirmed
+```
+
 ### DAC Control (NQ3 Only)
 
 ```python

@@ -48,6 +48,27 @@ class DeviceVerificationError(ConnectionError):
         )
 
 
+class StreamRunningError(ConnectionError):
+    """``NyquistDevice.connect()`` found a stream pouring into the port and
+    was not told to stop it (#299). connect() never stops a stream on its
+    own: it writes nothing of its own to the port (a ``verify`` callable's
+    writes are the caller's), releases it, and raises this. Pass
+    ``stop_running=True`` to stop the stream, which also ends any SD
+    recording that runs with it.
+
+    ``session_stream_pouring`` is True and ``session_condition`` None (the
+    state was not read), as on the other #299 connect errors.
+    """
+
+    def __init__(self, port: str):
+        self.port = port
+        self.session_stream_pouring = True
+        self.session_condition = None
+        super().__init__(
+            f"a stream is running on {port}; pass stop_running=True to "
+            f"stop it (this library wrote nothing to the port)")
+
+
 class DeviceNotFoundError(DAQiFiError):
     """Device not found during discovery"""
     pass

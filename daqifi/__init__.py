@@ -89,6 +89,7 @@ from .exceptions import (
     ExchangeTimeoutError,
     SerialPortConnectError,
     SerialPortConnectFailure,
+    StreamRunningError,
 )
 
 # Public API exports
@@ -133,5 +134,6 @@ __all__ = [
     'DeliveryFaultError',
     'ExchangeTimeoutError',
     'SerialPortConnectError',
+    'StreamRunningError',
     'SerialPortConnectFailure',
 ]
