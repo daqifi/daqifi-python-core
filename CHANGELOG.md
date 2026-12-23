@@ -20,19 +20,26 @@ aims to follow [Semantic Versioning](https://semver.org/).
   session (#299). The session is found from the board's own state, read with
   the stream-safe `STATus:OPERation:CONDition?` and, while it is measuring,
   `SYSTem:STReam:INTerface?`; both are sent before `SYSTem:ECHO -1`, and are
-  read in-band even while a stream pours into the port. By default a USB
+  read in-band even while a stream pours into the port: the received bytes
+  are walked as length-delimited `DaqifiOutMessage` frames, complete frames
+  are skipped, and only a whole text line between them that is nothing but an
+  integer counts as the reply. By default a USB
   stream to the port being opened (interface USB or USB+SD), left behind by a
   script that died mid-stream, is stopped with `SYSTem:STReam:STOP`. An
   SD-only recording, or a stream to another transport, is left running and
   reported (`session_active` is `True`); the echo setter and the metadata
   query run as usual, and `stop_session()` ends the session when the caller
   decides to. Bytes arriving on the port never decide a stop: if the state
-  cannot be read (`session_condition` is `None`), nothing is stopped unless
-  `connect(..., stop_running=True)` asks for it. `True` always stops; `False`
+  cannot be read, `session_condition` and `session_active` are `None`
+  (unknown, not idle), and nothing is stopped unless
+  `connect(..., stop_running=True)` asks for it. `session_active` is `None`
+  rather than `True` there because `True` says the board reported a session,
+  and an unread state is not such a report. `True` always stops; `False`
   never stops, and with a stream kept running on this port the echo setter
   and the metadata query are skipped until `stop_session()`. After a stop,
   the confirmation waits up to 6 s for the firmware to close an SD file. A
-  query older firmware does not know leaves no error queued.
+  query older firmware does not know leaves no error queued, even while a
+  stream pours into the port.
   `DaqifiStreamingDevice` sends `SYSTem:STReam:STOP` before the echo setter
   instead of after it. Discovery probes are unchanged.
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device

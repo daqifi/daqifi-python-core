@@ -260,7 +260,8 @@ class NyquistDevice:
                   stream-safe and are read in-band while the stream pours
                   in; bytes on the port never decide a stop by themselves.
                   If the state cannot be read, nothing is stopped
-                  (:attr:`session_condition` is then None). An SD-only
+                  (:attr:`session_condition` and :attr:`session_active`
+                  are then None: unknown, not idle). An SD-only
                   recording, or a stream to another transport, is left
                   running: :attr:`session_active` is then True, the echo
                   setter and the metadata query run as usual (the firmware
@@ -281,7 +282,15 @@ class NyquistDevice:
             Connected NyquistDevice instance
 
         Raises:
-            ConnectionError: If connection fails
+            ConnectionError: If connection fails. When a USB stream may
+                still be pouring into the port (kept by
+                ``stop_running=False``, or a state that could not be read)
+                and setup then fails, for instance because no ``*IDN?``
+                reply is found inside the stream, the error says so, and
+                carries ``session_stream_pouring`` (True) and
+                ``session_condition`` (None when unread); retry with
+                ``stop_running=True`` to stop the stream first. The port is
+                released, and the stream is left as it was (#299).
             DeviceVerificationError: If `verify` returned falsy
             TypeError: If `stop_running` is not None, True or False
 
@@ -349,15 +358,18 @@ class NyquistDevice:
             raise DAQiFiConnectionError(f"Failed to open serial port {self._comm.port}")
 
         self._connected = True
-        # `is True` / isinstance: only what open() actually recorded counts.
-        self._session_active = self._comm.session_active_at_open is True
+        # Only what open() actually recorded counts. None is UNKNOWN (the
+        # state could not be read), never "no session" (#299 r5).
+        active = self._comm.session_active_at_open
+        self._session_active = active if active in (True, False) else None
         cond = self._comm.session_condition_at_open
         self._session_condition = cond if isinstance(cond, int) else None
 
         try:
             # Query device identification
             if self._comm.session_stream_pouring_at_open is True:
-                # #299: a USB stream kept on this port (stop_running=False)
+                # #299: a USB stream still pouring into this port (kept by
+                # stop_running=False, or a state that could not be read)
                 # buries the reply; wait for the identity line itself, never
                 # take a sample for it (re-gate #5).
                 idn = self._comm.query_identity_in_stream()
@@ -409,12 +421,13 @@ class NyquistDevice:
             # during SYSInfoPB? would abort an otherwise-successful
             # connect via the outer except below.
             if self._comm.session_stream_pouring_at_open is True:
-                # #299: a USB stream kept running on this port
-                # (stop_running=False) buries the reply; SYSInfoPB? itself
-                # is answered during a session (fw#1635).
+                # #299: a USB stream still pouring into this port buries
+                # the reply; SYSInfoPB? itself is answered during a session
+                # (fw#1635).
                 self._last_metadata_refresh_error = CommandError(
-                    "metadata not read: a USB stream is running on this "
-                    "port (stop_running=False); call stop_session() first")
+                    "metadata not read: a USB stream may still be running "
+                    "on this port (kept by stop_running=False, or its state "
+                    "could not be read); call stop_session() first")
             else:
                 try:
                     self.refresh_metadata(timeout=2.0)
@@ -425,9 +438,22 @@ class NyquistDevice:
                     self._last_metadata_refresh_error = exc
 
         except Exception as e:
+            # #299 r5: a stream that may still be pouring into this port is
+            # not hidden behind the error. The port is released either way;
+            # the exception says so and carries what open() found, so the
+            # caller can retry with stop_running=True.
+            pouring = self._comm.session_stream_pouring_at_open is True
             self._connected = False
             self._comm.close()
-            raise DAQiFiConnectionError(f"Failed to initialize device: {e}")
+            msg = f"Failed to initialize device: {e}"
+            if pouring:
+                msg += ("; a USB stream may still be running on this port "
+                        "and was not stopped: connect(..., "
+                        "stop_running=True) stops it first")
+            err = DAQiFiConnectionError(msg)
+            err.session_stream_pouring = pouring
+            err.session_condition = self._session_condition
+            raise err from e
 
     def _initialize_channels(self):
         """Initialize channel collections based on device variant"""
@@ -475,13 +501,23 @@ class NyquistDevice:
             self._connected = False
 
     @property
-    def session_active(self) -> bool:
+    def session_active(self) -> Optional[bool]:
         """True when the board is running a session this object did not
         start and did not stop: an SD-only recording, a stream to another
-        transport, or (with ``stop_running=False``) a USB stream. Set by
-        :meth:`connect`, cleared by :meth:`stop_session` (#299). While it is
-        True, firmware v3.10.0 refuses configuration setters with -221;
-        queries such as the metadata query are answered."""
+        transport, or (with ``stop_running=False``) a USB stream. False when
+        the board reported no session. None when :meth:`connect` could not
+        read the state (:attr:`session_condition` is then None too): a
+        session may be running, so treat it as possibly True; ``if
+        device.session_active:`` alone reads that as no session. Set by
+        :meth:`connect`, set to True or False by :meth:`stop_session`
+        (#299). While a session runs, firmware v3.10.0 refuses
+        configuration setters with -221; queries such as the metadata query
+        are answered.
+
+        None rather than True for an unread state (#299 r5): True promises
+        that the board reported a session, and an unread state is not such
+        a report; it is the same UNKNOWN that :attr:`session_condition`
+        reports as None."""
         return self._session_active
 
     @property

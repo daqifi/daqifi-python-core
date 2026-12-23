@@ -90,19 +90,23 @@ def parse_oper_condition(raw: Any, query: str = "STATus:OPERation:CONDition?"
 #: ``-113,"Undefined header"``. The ``**ERROR``/``ERROR`` forms are the
 #: ones scpi.contains_scpi_error recognises.
 _SCPI_ERROR_LINE = re.compile(r'^-\d+(\s*,\s*".*")?$')
-#: Digits ending a line, right after a byte that is not printable ASCII:
-#: a reply the firmware writes into a protobuf stream has no line break
-#: before it, only the stream's last binary byte (#299 r3).
-_DIGITS_AFTER_BINARY = re.compile(r'(?<=[^\x20-\x7e])([0-9]+)$')
+#: A SYSTem:ERRor? reply, ``0,"No error"`` or ``-113,"Undefined header"``.
+_ERROR_QUEUE_LINE = re.compile(r'^[+-]?\d+\s*,')
+#: A byte a SCPI reply never holds: anything but printable ASCII, tab, CR
+#: and LF. Every firmware stream frame holds one (its first field tag,
+#: 0x08: NanoPB_Encoder.c, the Nanopb_EncodeStreamingFast wire format).
+_NON_TEXT_BYTE = re.compile(rb"[^\x09\x0a\x0d\x20-\x7e]")
+_TEXT_BYTES = frozenset(range(0x20, 0x7f)) | {0x09, 0x0a, 0x0d}
 #: The console prompt, in any case (firmware variants print ``DAQiFi>``
 #: and ``daqifi>``; scpi.find_system_error_reply strips it the same way).
 _PROMPT = "DAQIFI>"
+#: The most unresolved bytes carried from one read to the next: one whole
+#: frame (the parser's own cap) plus a reply line.
+_CARRY_CAP = 4096 + 256
 
 
 def _strip_prompt(line: str) -> str:
-    """``line`` without blanks and without any leading prompt. Only spaces
-    and tabs are blanks: str.strip() would also eat control bytes such as
-    0x1c, and with them the binary prefix that marks a stream line."""
+    """``line`` without blanks and without any leading prompt."""
     line = line.strip(" \t")
     while line.upper().startswith(_PROMPT):
         line = line[len(_PROMPT):].strip(" \t")
@@ -110,10 +114,11 @@ def _strip_prompt(line: str) -> str:
 
 
 def _reply_parts(raw: Any, query: str):
-    """(whole lines, tail) of ``raw``: the lines a line break ended, with
-    the echoed ``query`` and any prompt removed (empty ones dropped), and
-    the unterminated rest. Only a whole line is ever classified: a fragment
-    (``1`` of ``1024``, half an echo) is not a reply yet (r3 #0). Pure."""
+    """(whole lines, tail) of plain text ``raw``: the lines a line break
+    ended, with the echoed ``query`` and any prompt removed (empty ones
+    dropped), and the unterminated rest. For parse_oper_condition, which
+    reads a quiet port; a port a stream may pour into is read with
+    _InBandReader. Pure."""
     if isinstance(raw, (bytes, bytearray)):
         raw = bytes(raw).decode("latin-1")
     text = (raw or "").replace(query, "\n")
@@ -127,53 +132,304 @@ def _is_error_line(line: str) -> bool:
     return contains_scpi_error([line]) or bool(_SCPI_ERROR_LINE.match(line))
 
 
-def _line_int(line: str):
-    """(value, pure) for a whole reply line: ``pure`` when the line is only
-    ASCII digits, impure when the digits follow a binary byte (a reply
-    inside a protobuf stream). (None, False) when it holds no candidate."""
-    if line.isascii() and line.isdigit():
-        return int(line), True
-    m = _DIGITS_AFTER_BINARY.search(line)
-    if m is not None:
-        return int(m.group(1)), False
-    return None, False
+def _is_int_line(line: str) -> bool:
+    """A line that is only an integer: ASCII digits, nothing else (no
+    comma, quote, brace, colon or bracket, so no CSV or JSON row)."""
+    return line.isascii() and line.isdigit()
+
+
+_FRAME_CODEC = None
+
+
+def _frame_codec():
+    """python-core's own framing primitives and the generated decoder,
+    imported on first use: (read_length_prefix, plausible_tag, max_size,
+    message_class, unknown_field_set)."""
+    global _FRAME_CODEC
+    if _FRAME_CODEC is None:
+        from google.protobuf.unknown_fields import UnknownFieldSet
+        from daqifi.communication import (_MAX_MESSAGE_SIZE_BYTES,
+                                          _is_plausible_field_tag_byte,
+                                          _try_read_length_prefix)
+        from .proto.DaqifiOutMessage_pb2 import DaqifiOutMessage
+        _FRAME_CODEC = (_try_read_length_prefix, _is_plausible_field_tag_byte,
+                        _MAX_MESSAGE_SIZE_BYTES, DaqifiOutMessage,
+                        UnknownFieldSet)
+    return _FRAME_CODEC
+
+
+def _decodes_as_frame(payload: bytes) -> bool:
+    """True when ``payload`` is a whole DaqifiOutMessage: the generated
+    decoder accepts it and finds no unknown field. A wire type that does
+    not match its field is an unknown field to protobuf, so text that the
+    decoder would otherwise swallow (``\\r`` is field 1 as fixed32) is
+    refused."""
+    _, _, _, message, unknown = _frame_codec()
+    try:
+        msg = message.FromString(payload)
+    except Exception:          # google.protobuf.message.DecodeError
+        return False
+    return len(unknown(msg)) == 0
+
+
+class _InBandReader:
+    """Read a reply on a port a protobuf stream may be pouring into (#299
+    r5, replacing the r3 digits-after-a-binary-byte rule).
+
+    The firmware writes stream data and SCPI replies through the same
+    all-or-nothing, mutex-guarded UsbCdc_WriteToBuffer, so a reply lands
+    BETWEEN whole stream writes (V: UsbCdc.c, streaming.c). Each stream
+    write is assumed to hold only whole length-delimited DaqifiOutMessage
+    frames (I; checked on hardware by the test suite's #299 USB run).
+
+    So the bytes are walked as frames: a varint length, then a payload the
+    generated decoder accepts with no unknown field, holding at least one
+    byte that is not text. A complete frame is skipped. Where no frame
+    validates, the byte is text. Text between two frames (or a buffer
+    edge) is a RUN; a run holding any byte that is not text is DIRTY (a
+    frame that did not validate, or the tail of one cut by the read) and
+    none of its lines count. In a clean run, a line counts only when it is
+    WHOLE: it starts at a frame end, a line break or a synced buffer start,
+    and a line break ends it. The echoed query and any prompt are removed.
+    A trailing partial frame or partial line is never a line.
+
+    ``feed`` as bytes arrive, ``answered`` to ask whether a whole line can
+    answer yet, ``finish`` when the read is over. ``carry`` gives the
+    unresolved bytes (a frame or line the read cut) for the next read.
+    """
+
+    def __init__(self, query: str, synced: bool = True, dirty: bool = False,
+                 errq: bool = False):
+        self.query = query
+        self._errq = errq
+        self._buf = bytearray()
+        self._pos = 0
+        self._line = bytearray()
+        self._line_whole = synced
+        self._run_dirty = dirty
+        self._run_lines: List[str] = []
+        self._run_answers = False
+        self._boundary = 0
+        self._boundary_state = (synced, dirty)     # before any boundary
+        self._finished = False
+        self._has_answer = False
+        self._answer_shape = False   # an answering line, even in a dirty run
+        self._fresh: List[str] = []  # see fresh_lines
+        self.lines: List[str] = []        # whole lines of clean runs
+        self.frames = 0
+        self.foreign = False
+        self.tail = ""
+
+    # -- walking ------------------------------------------------------------
+    def feed(self, data: bytes) -> "_InBandReader":
+        self._buf += data
+        self._walk(final=False)
+        return self
+
+    def finish(self) -> "_InBandReader":
+        if not self._finished:
+            self._walk(final=True)
+            self._end_run(final=True)
+            self._finished = True
+        return self
+
+    def _frame_at(self, i: int, final: bool):
+        """('frame', end), ('text', 0), ('wait', 0) or ('partial', 0)."""
+        read_prefix, plausible, max_size, _, _ = _frame_codec()
+        buf = self._buf
+        n = len(buf)
+        length, k, malformed = read_prefix(bytes(buf[i:i + 5]))
+        if malformed:
+            return "text", 0
+        if length is None:                       # the varint is cut
+            return ("wait", 0) if not final else (self._final_rule(i), 0)
+        if length < 1 or length > max_size:
+            return "text", 0
+        start = i + k
+        end = start + length
+        if start < n and not plausible(buf[start]):
+            return "text", 0
+        if end > n:
+            return ("wait", 0) if not final else (self._final_rule(i), 0)
+        if not _NON_TEXT_BYTE.search(buf, i, end):
+            return "text", 0                     # all text: a reply, not a frame
+        if _decodes_as_frame(bytes(buf[start:end])):
+            return "frame", end
+        return "text", 0
+
+    def _final_rule(self, i: int) -> str:
+        """At the end of the read, a frame claimed at ``i`` cannot complete.
+        Text when the bytes from ``i`` are text up to a line break (a reply
+        whose digit reads as a frame length) or to the end; otherwise the
+        rest is a trailing partial frame."""
+        m = _NON_TEXT_BYTE.search(self._buf, i)
+        if m is None:
+            return "text"
+        seg = self._buf[i:m.start()]
+        return "text" if (b"\n" in seg or b"\r" in seg) else "partial"
+
+    def _walk(self, final: bool) -> None:
+        buf = self._buf
+        i = self._pos
+        n = len(buf)
+        while i < n:
+            kind, end = self._frame_at(i, final)
+            if kind == "wait":
+                break
+            if kind == "frame":
+                self._end_run(final=False)
+                self.frames += 1
+                self.foreign = True
+                i = end
+                self._mark_boundary(i)
+                continue
+            if kind == "partial":
+                self.foreign = True
+                i = n
+                break
+            b = buf[i]
+            i += 1
+            if b in (0x0a, 0x0d):
+                self._end_line(terminated=True)
+                self._mark_boundary(i)
+            else:
+                if b not in _TEXT_BYTES:
+                    self._run_dirty = True
+                self._line.append(b)
+        self._pos = i
+
+    def _mark_boundary(self, i: int) -> None:
+        self._boundary = i
+        self._boundary_state = (True, self._run_dirty)
+
+    def _pieces(self, text: str):
+        if self.query:
+            text = text.replace(self.query, "\n")
+        return [p for p in (_strip_prompt(x) for x in text.split("\n")) if p]
+
+    def _answers(self, piece: str) -> bool:
+        return (_is_int_line(piece) or _is_error_line(piece)
+                or (self._errq and bool(_ERROR_QUEUE_LINE.match(piece))))
+
+    def _end_line(self, terminated: bool) -> None:
+        raw = self._line.decode("latin-1")
+        whole = self._line_whole and terminated
+        self._line.clear()
+        self._line_whole = True
+        for n, piece in enumerate(self._pieces(raw)):
+            if whole or n > 0:
+                self._run_lines.append(piece)
+                if not self._run_dirty:
+                    self._fresh.append(piece)
+                if self._answers(piece):
+                    self._run_answers = True
+                    self._answer_shape = True
+                else:
+                    self.foreign = True
+            elif terminated:
+                self.foreign = True              # a line cut at the start
+
+    def _end_run(self, final: bool) -> None:
+        """A frame (or the end of the read) ends the run: its unterminated
+        line is a fragment, and its lines count only if it is clean."""
+        if self._line:
+            frag = _strip_prompt(self._line.decode("latin-1"))
+            if final:
+                self.tail = frag
+            if frag and not (_PROMPT.startswith(frag.upper())
+                             or self.query.upper().startswith(frag.upper())
+                             or (final and _is_int_line(frag))):
+                self.foreign = True
+            if not final:
+                self._line.clear()
+        if self._run_dirty:
+            self.foreign = True
+        else:
+            self.lines.extend(self._run_lines)
+            self._has_answer = self._has_answer or self._run_answers
+        self._run_lines = []
+        self._run_answers = False
+        if not final:
+            self._run_dirty = False
+            self._line_whole = True
+
+    # -- results ------------------------------------------------------------
+    def _peek(self) -> Optional["_InBandReader"]:
+        """The bytes still waiting on a frame claim, judged as if the read
+        ended now (a finished reader over them, continuing the current
+        run), or None when nothing waits. Bounded: at most one claim."""
+        if self._finished or self._pos >= len(self._buf):
+            return None
+        peek = _InBandReader(self.query, synced=self._line_whole,
+                             dirty=self._run_dirty, errq=self._errq)
+        peek._line = bytearray(self._line)
+        return peek.feed(bytes(self._buf[self._pos:])).finish()
+
+    def answered(self) -> bool:
+        """True when a line that can answer the query has arrived: an
+        integer, a SCPI error (or, for SYSTem:ERRor?, its reply). It only
+        ends the wait: a line of a dirty run answers the wait but is never
+        a candidate. Bytes still waiting on a frame claim are judged as if
+        the read ended now, so a reply at the end is seen without waiting
+        for bytes that may never come."""
+        if self._answer_shape:
+            return True
+        peek = self._peek()
+        return peek is not None and peek._answer_shape
+
+    def fresh_lines(self) -> List[str]:
+        """Whole lines of clean text since the last call, then those the
+        waiting bytes would give if the read ended now (those are given
+        again until they are walked)."""
+        out, self._fresh = self._fresh, []
+        peek = self._peek()
+        return out + (peek._fresh if peek is not None else [])
+
+    def candidates(self) -> List[int]:
+        return [int(x) for x in self.lines if _is_int_line(x)]
+
+    def has_error_line(self) -> bool:
+        return any(_is_error_line(x) for x in self.lines)
+
+    def carry(self):
+        """(bytes, synced, dirty) for the next read: what follows the last
+        frame end or line break, which this read could not resolve."""
+        rest = bytes(self._buf[self._boundary:])
+        if len(rest) > _CARRY_CAP:
+            return b"", False, True
+        synced, dirty = self._boundary_state
+        return rest, synced, dirty
+
+
+def _read_text(raw: Any, query: str, errq: bool = False) -> _InBandReader:
+    """A finished _InBandReader over ``raw`` read from a synced start."""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    return _InBandReader(query, errq=errq).feed(bytes(raw or b"")).finish()
 
 
 def reply_int_candidates(raw: Any, query: str) -> List[int]:
     """Every integer a whole line of ``raw`` could be the reply to ``query``
-    (see _line_int). Pure."""
-    out = []
-    for line in _reply_parts(raw, query)[0]:
-        value, _ = _line_int(line)
-        if value is not None:
-            out.append(value)
-    return out
+    (see _InBandReader). Pure."""
+    return _read_text(raw, query).candidates()
 
 
 def reply_is_complete(raw: Any, query: str) -> bool:
     """True when a WHOLE line of ``raw`` can answer ``query``: an integer
-    candidate or a SCPI error. Stream bytes alone never complete a reply,
-    and neither does a fragment (r3 #0). Pure."""
-    return any(_line_int(line)[0] is not None or _is_error_line(line)
-               for line in _reply_parts(raw, query)[0])
+    candidate or a SCPI error. Stream frames never complete a reply, and
+    neither does a fragment (r3 #0). Pure."""
+    return _read_text(raw, query).answered()
 
 
 def reply_has_foreign_lines(raw: Any, query: str) -> bool:
     """True when ``raw``, collected after writing ``query``, holds bytes
-    that are not a clean SCPI reply: a whole line that is not a bare
-    integer or a SCPI error, or an unterminated rest that is not a piece of
-    the prompt, the echo or a number. Such a read is NOISY, and a noisy
-    read is never trusted alone (see SerialInterface._read_state). It
-    decides nothing else: bytes never decide a STOP (#299 r3). Pure."""
-    lines, tail = _reply_parts(raw, query)
-    for line in lines:
-        if not (_line_int(line)[1] or _is_error_line(line)):
-            return True
-    if tail and not (_PROMPT.startswith(tail.upper())
-                     or query.upper().startswith(tail.upper())
-                     or (tail.isascii() and tail.isdigit())):
-        return True
-    return False
+    that are not a clean SCPI reply: a stream frame, a dirty run, a whole
+    line that is not a bare integer or a SCPI error, or an unterminated
+    rest that is not a piece of the prompt, the echo or a number. Such a
+    read is NOISY, and a noisy read is never trusted alone (see
+    SerialInterface._read_state). It decides nothing else: bytes never
+    decide a STOP (#299 r3). Pure."""
+    return _read_text(raw, query).foreign
 
 
 def drain_output_bounded(port, deadline_s: float) -> None:
@@ -1588,6 +1844,9 @@ class SerialInterface:
         # is still pouring in, or the state is unknown on a port that is not
         # quiet. The echo setter and the metadata query are skipped then.
         self.session_stream_pouring_at_open: bool = False
+        # #299 r5: what the last in-band read could not resolve (bytes,
+        # synced, dirty); see _InBandReader.carry.
+        self._inband_carry = (b"", True, False)
         self.echo_disable_skipped: bool = False
         self.last_echo_error: Optional[BaseException] = None
         # Why the last close() could not drain, if it could not. close()
@@ -1907,16 +2166,31 @@ class SerialInterface:
             time.sleep(0.01)
         return bytes(out)
 
+    def _inband_reader(self, query: str, errq: bool = False) -> "_InBandReader":
+        """A reader for the next in-band read, holding what the last one
+        could not resolve (a frame or line it cut), so a frame split by
+        the read is skipped whole and its tail never glues onto a reply."""
+        carry, synced, dirty = self._inband_carry
+        reader = _InBandReader(query, synced=synced, dirty=dirty, errq=errq)
+        return reader.feed(carry)
+
+    def _inband_done(self, reader: "_InBandReader") -> "_InBandReader":
+        reader.finish()
+        self._inband_carry = reader.carry()
+        return reader
+
     def _collect_reply(self, query: str, cap_s: float = 1.0,
-                       quiet_s: float = 0.15) -> bytes:
+                       quiet_s: float = 0.15, errq: bool = False
+                       ) -> "_InBandReader":
         """Read after ``query`` until a WHOLE line that can answer it has
         arrived and ``quiet_s`` has passed since (whatever else keeps
         arriving: a USB stream never goes quiet), or ``cap_s`` passes. A
         quiet gap before the answer does not end it (re-gate #2), and a
-        fragment is not an answer (r3 #0)."""
-        out = bytearray()
+        fragment is not an answer (r3 #0). Returns the finished reader
+        (see _InBandReader)."""
+        reader = self._inband_reader(query, errq=errq)
         start = time.monotonic()
-        done_at = None
+        done_at = time.monotonic() if reader.answered() else None
         while True:
             now = time.monotonic()
             if now - start >= cap_s:
@@ -1926,43 +2200,48 @@ class SerialInterface:
             try:
                 pending = self._serial.in_waiting
                 if pending:
-                    out += self._serial.read(pending)
-                    if done_at is None and reply_is_complete(bytes(out), query):
+                    reader.feed(self._serial.read(pending))
+                    if done_at is None and reader.answered():
                         done_at = time.monotonic()
                     continue
             except (serial.SerialException, OSError):
                 break
             time.sleep(0.01)
-        return bytes(out)
+        return self._inband_done(reader)
 
     #: A whole identity line: ``DAQiFi`` and at least three more non-empty
-    #: printable fields (model, serial, version), starting at the start of
-    #: what was read, after a line break, or after a binary byte (a reply
-    #: inside a protobuf stream has no line break before it), r3 #6.
-    _IDN_IN_STREAM = re.compile(
-        rb"(?:\A|(?<=[^\x20-\x7e]))(DAQiFi(?:,[\x20-\x2b\x2d-\x7e]+){3,})\r?\n",
-        re.IGNORECASE)
+    #: printable fields (model, serial, version).
+    _IDN_LINE = re.compile(r"^(DAQiFi(?:,[\x20-\x2b\x2d-\x7e]+){3,})$",
+                           re.IGNORECASE)
 
     def query_identity_in_stream(self, cap_s: float = 3.0) -> Optional[str]:
         """``*IDN?`` on a port a USB stream is still pouring into: write it,
-        then read until a whole identity line arrives (see _IDN_IN_STREAM)
-        or ``cap_s`` passes. Returns that line, or None. A stream sample,
-        text or binary, is never taken for the identity (re-gate #5, r3
-        #6)."""
+        then read until a whole identity line arrives or ``cap_s`` passes.
+        Returns that line, or None. The read is frame-aware (see
+        _InBandReader): bytes inside a stream frame, text or binary, are
+        never taken for the identity (re-gate #5, r3 #6, r5)."""
         if not self.is_open():
             raise RuntimeError("Serial port not open")
         self._serial.write(b"*IDN?\r\n")
-        buf = bytearray()
+        reader = self._inband_reader("*IDN?")
         start = time.monotonic()
-        while time.monotonic() - start < cap_s:
+        found = None
+        while found is None and time.monotonic() - start < cap_s:
             pending = self._serial.in_waiting
             if pending:
-                buf += self._serial.read(pending)
-                m = self._IDN_IN_STREAM.search(bytes(buf))
-                if m:
-                    return m.group(1).decode("ascii").strip()
+                reader.feed(self._serial.read(pending))
+                found = self._identity_in(reader.fresh_lines())
                 continue
             time.sleep(0.01)
+        self._inband_done(reader)
+        return found
+
+    def _identity_in(self, lines: List[str]) -> Optional[str]:
+        """The first identity line among whole lines of clean text."""
+        for line in lines:
+            m = self._IDN_LINE.match(line)
+            if m:
+                return m.group(1).strip()
         return None
 
     def _write_line(self, command: str) -> None:
@@ -1991,25 +2270,31 @@ class SerialInterface:
             self._serial.reset_input_buffer()
         except (serial.SerialException, OSError):
             pass
+        # The port was drained quiet and cleared: the next byte starts a
+        # whole write.
+        self._inband_carry = (b"", True, False)
 
     def _read_state(self, query: str, hi: int, noisy: bool,
                     budget_s: Optional[float] = None,
                     cap_s: float = 1.0):
         """Ask the stream-safe ``query`` -> (value, noisy, refused).
 
-        THE in-band read (#299 r3). A USB stream to this port may be pouring
-        in, so the reply is looked for, never assumed:
+        THE in-band read (#299). A USB stream to this port may be pouring
+        in, so the reply is looked for, never assumed. The bytes are walked
+        as stream frames (see _InBandReader, r5):
 
-        - only a WHOLE line counts, and only an integer in 0..``hi`` that is
-          the whole line or follows a binary byte (_line_int);
+        - complete frames are skipped; only a WHOLE line of a clean text
+          run counts, and only an integer in 0..``hi`` that is the whole
+          line, so a frame's last bytes never glue onto the reply;
         - a CLEAN read (nothing but the reply, its echo and a prompt) gives
           its one value;
-        - a NOISY read (anything else, or ``noisy`` already, i.e. bytes
-          were heard before any query) is never trusted alone: the query is
-          asked again, and the value is taken only when two reads in a row
-          each hold exactly one candidate and they agree;
-        - a SCPI error (firmware without the query) is ``refused``, and the
-          caller pops the error it queued (r3 #4);
+        - a NOISY read (frames or any other foreign bytes, or ``noisy``
+          already, i.e. bytes were heard before any query) is never trusted
+          alone: the query is asked again, and the value is taken only when
+          two reads in a row each hold exactly one candidate and they agree;
+        - a SCPI error line (firmware without the query) is ``refused``,
+          clean read or noisy, and the caller pops the error it queued (r3
+          #4, r5);
         - no reply at all on a quiet port is asked once: there is nothing
           to retry for.
 
@@ -2024,14 +2309,12 @@ class SerialInterface:
             if remaining <= 0:
                 break
             self._write_line(query)
-            raw = self._collect_reply(query, cap_s=min(cap_s, remaining))
-            foreign = reply_has_foreign_lines(raw, query)
+            reader = self._collect_reply(query, cap_s=min(cap_s, remaining))
+            foreign = reader.foreign
             noisy = noisy or foreign
-            values = {v for v in reply_int_candidates(raw, query)
-                      if 0 <= v <= hi}
+            values = {v for v in reader.candidates() if 0 <= v <= hi}
             if not values:
-                lines = _reply_parts(raw, query)[0]
-                if any(_is_error_line(line) for line in lines) and not foreign:
+                if reader.has_error_line():
                     return None, noisy, True
                 if not foreign:
                     return None, noisy, False      # unanswered, quiet port
@@ -2048,12 +2331,12 @@ class SerialInterface:
     def _drain_probe_errors(self) -> None:
         """Pop what a refused probe queued, until the queue reads empty, so
         the next caller's SYSTem:ERRor? sees only its own errors (r3 #4).
+        Read in-band like the state, so it works while a stream pours in.
         Bounded by SESSION_ERROR_POPS; a reply that does not parse ends it."""
         for _ in range(self.SESSION_ERROR_POPS):
             self._write_line(self._ERROR_QUERY)
-            raw = self._collect_reply(self._ERROR_QUERY)
-            lines = _reply_parts(raw, self._ERROR_QUERY)[0]
-            reply = find_system_error_reply(lines)
+            reader = self._collect_reply(self._ERROR_QUERY, errq=True)
+            reply = find_system_error_reply(reader.lines)
             if reply is None or reply.startswith("0,"):
                 return
 
@@ -2111,6 +2394,14 @@ class SerialInterface:
         if heard:
             heard += self._collect(self.SESSION_PROBE_WINDOW_S)
         self.session_bytes_at_open = len(heard)
+        # What was heard began wherever the port's buffer did, maybe inside
+        # a frame, so its first line is not whole; only its unresolved end
+        # matters, carried into the first read, so only its last bytes are
+        # walked. Nothing heard: the next byte starts a whole write.
+        self._inband_carry = (b"", not heard, False)
+        if heard:
+            self._inband_done(self._inband_reader("").feed(
+                heard[-2 * _CARRY_CAP:]))
         session_bits = self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING
         # Asked even when stop_running is True, so that
         # session_stopped_at_open can say whether a session was there to
