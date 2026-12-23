@@ -2287,19 +2287,24 @@ def test_r9_a_slow_stream_pouring_in_raises_with_nothing_written(
     assert board.is_open is False
 
 
-@pytest.mark.parametrize("kw, active", [({}, False),
-                                        ({"sd_logging": True}, True)])
+@pytest.mark.parametrize("kw, active", [
+    ({}, False),
+    ({"sd_logging": True}, True),
+    ({"measuring": True, "interface": 1}, True),
+], ids=["idle", "sd-recording", "wifi-stream"])
 def test_r9_a_quiet_port_connects_and_reports_the_session(monkeypatch, kw,
                                                           active):
-    """Nothing pours in: connect() returns, reports what runs, stops
-    nothing."""
+    """Nothing pours in: connect() returns, reports what runs, and writes
+    no STOP byte, whether the board is idle, recording to SD, or streaming
+    over Wi-Fi."""
     board = _Board(**kw)
     dev, calls = _connect(monkeypatch, board)
-    assert STOP not in board.written
+    assert not any(b"STReam:STOP" in w for w in board.written)
     assert dev.session_active is active
     assert dev.session_stopped_at_connect is False
     assert calls == [2.0]
-    assert board.sd_logging is active
+    assert board.sd_logging is kw.get("sd_logging", False)
+    assert board.measuring is kw.get("measuring", False)
 
 
 def test_r9_true_with_an_unreadable_condition_after_stop_raises(monkeypatch):
