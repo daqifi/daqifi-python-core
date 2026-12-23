@@ -17,29 +17,38 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Behaviour changes
 - `NyquistDevice.connect()` now works on a board that is already running a
-  session (#299). The session is found from the board's own state, read with
-  the stream-safe `STATus:OPERation:CONDition?` and, while it is measuring,
-  `SYSTem:STReam:INTerface?`; both are sent before `SYSTem:ECHO -1`, and are
-  read in-band even while a stream pours into the port: the received bytes
-  are walked as length-delimited `DaqifiOutMessage` frames, complete frames
-  are skipped, and only a whole text line between them that is nothing but an
-  integer counts as the reply. By default a USB
-  stream to the port being opened (interface USB or USB+SD), left behind by a
-  script that died mid-stream, is stopped with `SYSTem:STReam:STOP`. An
-  SD-only recording, or a stream to another transport, is left running and
-  reported (`session_active` is `True`); the echo setter and the metadata
-  query run as usual, and `stop_session()` ends the session when the caller
-  decides to. Bytes arriving on the port never decide a stop: if the state
+  session (#299). It first listens without sending anything: the firmware
+  writes nothing to USB unasked, so bytes that keep arriving (no 0.3 s gap
+  for 1.5 s) are a stream pouring into this port, and nothing it hears is
+  ever parsed. A pouring stream is stopped with `SYSTem:STReam:STOP`, and the
+  stop counts only once the port has gone quiet (within 6 s, the firmware's
+  SD close) and a clean read of `STATus:OPERation:CONDition?` shows no
+  session; if the port never goes quiet, connect raises. On a quiet port
+  (bytes that stopped are a leftover, or a stream slower than the quiet
+  window) the state is read with the stream-safe
+  `STATus:OPERation:CONDition?` and, while measuring,
+  `SYSTem:STReam:INTerface?`, both sent before `SYSTem:ECHO -1`. Each query
+  waits for 0.1 s of silence, and only a clean reply window counts: one in
+  which every byte up to the reply line is the echo, a prompt or the reply.
+  If any byte arrived unasked, or a query timed out, a value needs two
+  agreeing clean reads. By default a stream to the port being opened (pouring
+  in, or measuring with interface USB or USB+SD) is stopped. An SD-only
+  recording, or a stream to another transport, is left running and reported
+  (`session_active` is `True`); the echo setter and the metadata query run as
+  usual, any refusal they queue on older firmware is popped, and
+  `stop_session()` ends the session when the caller decides to. If the state
   cannot be read, `session_condition` and `session_active` are `None`
   (unknown, not idle), and nothing is stopped unless
-  `connect(..., stop_running=True)` asks for it. `session_active` is `None`
-  rather than `True` there because `True` says the board reported a session,
-  and an unread state is not such a report. `True` always stops; `False`
-  never stops, and with a stream kept running on this port the echo setter
-  and the metadata query are skipped until `stop_session()`. After a stop,
-  the confirmation waits up to 6 s for the firmware to close an SD file. A
-  query older firmware does not know leaves no error queued, even while a
-  stream pours into the port.
+  `connect(..., stop_running=True)` asks for it. `True` always stops; `False`
+  never stops, and with a slow stream kept on this port (or measuring with
+  its interface unknown) the echo setter and the metadata query are skipped
+  until `stop_session()`. The identity is always a whole
+  `DAQiFi,<model>,<serial>,<version>` line. A query older firmware does not
+  know leaves no error queued. Two residuals: a USB+SD session whose host
+  went away pours into the port, so the default stop also ends its SD
+  recording; and with `stop_running=False` and a stream pouring into the
+  port, `connect()` raises `ConnectionError`, because the board cannot be
+  identified without stopping the stream.
   `DaqifiStreamingDevice` sends `SYSTem:STReam:STOP` before the echo setter
   instead of after it. Discovery probes are unchanged.
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
