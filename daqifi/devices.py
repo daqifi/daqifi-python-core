@@ -2854,9 +2854,17 @@ class DaqifiDevice:
         deliberately outside it -- see :meth:`initialize`.
         """
         # Standard SCPI init sequence (mirrors upstream).
-        self.send(scpi_commands.disable_device_echo())
-        time.sleep(0.1)
+        #
+        # #299: STOP FIRST. Firmware v3.10.0 (daqifi-nyquist-firmware#1353)
+        # refuses every command not tagged stream-safe with -221 while a
+        # session runs, and SYSTem:ECHO is not stream-safe; the stop is. So
+        # on a board a previous client left streaming, an ECHO sent first is
+        # refused, the session keeps the previous echo level and a -221
+        # waits in the error queue. daqifi-core sends the stop first since
+        # v2.1.0 (daqifi-core#1096).
         self.send(scpi_commands.stop_streaming())
+        time.sleep(0.1)
+        self.send(scpi_commands.disable_device_echo())
         time.sleep(0.1)
         self.send(scpi_commands.turn_device_on())
         time.sleep(0.1)
