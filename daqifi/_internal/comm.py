@@ -91,6 +91,25 @@ def parse_oper_condition(raw: Any, query: str = "STATus:OPERation:CONDition?"
     return value
 
 
+def reply_has_foreign_lines(raw: Any, query: str) -> bool:
+    """True when ``raw``, collected after writing ``query``, holds a line
+    that is not part of a SCPI reply: not the echoed command, a prompt, or a
+    bare integer. On a DAQiFi board such bytes can only be a USB stream to
+    this port arriving while the reply was read, so the reply cannot be
+    trusted and the stream is here (#299 review L1/M2). Pure."""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw).decode("latin-1")
+    text = (raw or "").replace(query, "\n")
+    for line in text.replace("\r", "\n").split("\n"):
+        line = line.strip()
+        for prompt in ("DAQiFi>", "DAQIFI>"):
+            if line.startswith(prompt):
+                line = line[len(prompt):].strip()
+        if line and not all('0' <= ch <= '9' for ch in line):
+            return True
+    return False
+
+
 def drain_output_bounded(port, deadline_s: float) -> None:
     """Wait, BOUNDED, for ``port``'s OS output queue to empty. No ``flush()``.
 
@@ -1672,6 +1691,14 @@ class SerialInterface:
                     from ..exceptions import DeviceVerificationError
                     return self._refuse_open(
                         DeviceVerificationError(self.port))
+                if self.probe_session:
+                    # #299 review M1: whatever the callable's own query left
+                    # unread (the rest of a reply, an echo, a prompt) must
+                    # not be heard as a stream by the probe below.
+                    try:
+                        self._serial.reset_input_buffer()
+                    except (serial.SerialException, OSError):
+                        pass
             # Disable echo + prompt for the rest of the session.
             # A failed WRITE doesn't abort the connection — the existing
             # response-stripping fallbacks compensate; we just won't
@@ -1751,6 +1778,12 @@ class SerialInterface:
     OPER_COND_SD_LOGGING = 1 << 10
     _OPER_COND_QUERY = "STATus:OPERation:CONDition?"
     _STOP_COMMAND = "SYSTem:STReam:STOP"
+    #: SYSTem:STReam:INTerface? (0=USB, 1=WiFi, 2=SD, 3=USB+SD). Answered
+    #: during a session, and its setter is refused while one runs, so it
+    #: names the running session's interface. 0 and 3 stream to USB, i.e.
+    #: to this port, which nobody else can be reading.
+    _INTERFACE_QUERY = "SYSTem:STReam:INTerface?"
+    _USB_INTERFACES = (0, 3)
 
     def _collect(self, cap_s: float, quiet_s: Optional[float] = None,
                  min_s: float = 0.0) -> bytes:
@@ -1779,8 +1812,14 @@ class SerialInterface:
         return bytes(out)
 
     def _write_line(self, command: str) -> None:
-        """Write one command and wait, bounded, for it to leave (#262)."""
-        self._serial.write((command + "\r\n").encode("ascii"))
+        """Write one command and wait, bounded, for it to leave (#262). A
+        write that times out fails the open too (#299 review L2): how much
+        of the command landed is unknowable, and open() must not report a
+        settled session it never confirmed."""
+        try:
+            self._serial.write((command + "\r\n").encode("ascii"))
+        except serial.SerialTimeoutException as exc:
+            raise _OpenDrainFailed(str(exc)) from exc
         try:
             self._drain_bounded(self.open_drain_timeout)
         except OSError as exc:
@@ -1797,13 +1836,21 @@ class SerialInterface:
         except (serial.SerialException, OSError):
             pass
 
+    def _query_int(self, query: str):
+        """Ask ``query`` -> (int or None, foreign). ``foreign`` is True when
+        bytes that are not a reply arrived with it (a stream here); the int
+        is then None, since a stream can contain a digits-only line. Echo
+        may still be ON here, so the reply is parsed, never taken raw."""
+        self._write_line(query)
+        raw = self._collect(1.0, quiet_s=0.15, min_s=0.1)
+        if reply_has_foreign_lines(raw, query):
+            return None, True
+        return parse_oper_condition(raw, query), False
+
     def _query_oper_condition(self) -> Optional[int]:
         """STATus:OPERation:CONDition? as an int, or None when no reply
-        parses (older firmware, a lost reply). Echo may still be ON here, so
-        the reply is parsed by parse_oper_condition, never taken raw."""
-        self._write_line(self._OPER_COND_QUERY)
-        raw = self._collect(1.0, quiet_s=0.15, min_s=0.1)
-        return parse_oper_condition(raw, self._OPER_COND_QUERY)
+        parses (older firmware, a lost reply, stream bytes mixed in)."""
+        return self._query_int(self._OPER_COND_QUERY)[0]
 
     def _settle_running_session(self) -> bool:
         """Find a session left running, stop it if ``stop_running`` says
@@ -1811,48 +1858,66 @@ class SerialInterface:
         the echo setter (not while a session still runs: v3.10.0 refuses it
         with -221 and the refusal would wait in the error queue).
 
-        1. Listen SESSION_PROBE_WINDOW_S without writing. Bytes = a USB
-           stream to this port.
-        2. Stop when ``stop_running`` is True, or when it is None and step 1
-           heard a stream. False never stops.
-        3. Unless a USB stream is still pouring in (a reply would be buried
-           in it), ask STATus:OPERation:CONDition?: bit 4 (measuring) or
-           bit 10 (SD logging) means a session is running -- an SD-only
-           recording, or a stream to another transport, which the default
-           leaves alone.
+        1. Listen SESSION_PROBE_WINDOW_S without writing; if anything
+           arrived, listen once more. Bytes in BOTH windows = a USB stream
+           to this port (bytes that stop are leftovers of an earlier reply,
+           review M1).
+        2. Otherwise ask STATus:OPERation:CONDition?. Stream bytes mixed
+           into its reply also mean a stream here (review L1). Bit 4
+           (measuring) with SYSTem:STReam:INTerface? at USB or USB+SD is a
+           stream to this port too: a slow one, between packets (review M2).
+        3. Stop when ``stop_running`` is True, or when it is None and a
+           stream to this port was found. False never stops. Bit 4 or bit 10
+           (SD logging) still set afterwards = a session is running: an
+           SD-only recording, or a stream to another transport, which the
+           default leaves alone.
         """
         heard = self._collect(self.SESSION_PROBE_WINDOW_S)
+        streaming_here = False
+        if heard:
+            again = self._collect(self.SESSION_PROBE_WINDOW_S)
+            heard += again
+            streaming_here = bool(again)
         self.session_bytes_at_open = len(heard)
-        streaming_here = bool(heard)
+        cond = None
+        if not streaming_here and self.stop_running is not True:
+            cond, streaming_here = self._query_int(self._OPER_COND_QUERY)
+            if (not streaming_here and cond is not None
+                    and cond & self.OPER_COND_MEASURING):
+                iface, streaming_here = self._query_int(self._INTERFACE_QUERY)
+                streaming_here = streaming_here or (
+                    iface in self._USB_INTERFACES)
         stop = self.stop_running is True or (
             self.stop_running is None and streaming_here)
         if stop:
             self._stop_and_drain()
             self.session_stopped_at_open = True
-            streaming_here = False
-        if streaming_here:
-            # stop_running=False with a USB stream running: nothing can be
-            # read reliably, and nothing is changed.
-            self.session_active_at_open = True
-            return False
-        cond = self._query_oper_condition()
+            # What was read before the stop no longer describes the board.
+            cond, streaming_here = self._query_int(self._OPER_COND_QUERY)
+        # stop_running=False with a USB stream running here, or stream
+        # bytes still arriving after a STOP: a session is running.
         self.session_condition_at_open = cond
-        active = cond is not None and bool(
-            cond & (self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING))
+        active = streaming_here or (cond is not None and bool(
+            cond & (self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING)))
         self.session_active_at_open = active
         return not active
 
     def stop_running_session(self) -> Optional[int]:
         """Stop whatever session the board is running, whoever started it,
-        then disable the echo (open() skips that while a session runs) and
-        return STATus:OPERation:CONDition? read afterwards (None when it
-        does not parse). Raises RuntimeError when the port is not open."""
+        then read STATus:OPERation:CONDition?, disable the echo once it
+        confirms the board is idle (open() skips that while a session runs),
+        and return that condition (None when it does not parse). Raises RuntimeError when the port is not open."""
         if not self.is_open():
             raise RuntimeError("Serial port not open")
         self._stop_and_drain()
-        self._send_disable_echo()
-        self.echo_disable_skipped = False
-        return self._query_oper_condition()
+        cond = self._query_oper_condition()
+        # Only once the board confirms it is idle: a running session refuses
+        # the echo setter with -221 (review L4).
+        if cond is not None and not cond & (self.OPER_COND_MEASURING
+                                            | self.OPER_COND_SD_LOGGING):
+            self._send_disable_echo()
+            self.echo_disable_skipped = False
+        return cond
 
     def _send_disable_echo(self) -> None:
         """Send ``SYSTem:ECHO -1`` raw, bypassing send_command's

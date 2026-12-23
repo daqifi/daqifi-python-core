@@ -19,8 +19,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
 - `NyquistDevice.connect()` now handles a board that is already running a
   session (#299). Firmware v3.10.0 refuses setup commands while one runs. By
   default a USB stream to the port being opened, which is left behind by a
-  script that died mid-stream, is stopped with `SYSTem:STReam:STOP` before
-  anything else is sent. An SD-only recording, or a stream to another
+  script that died mid-stream, is stopped with `SYSTem:STReam:STOP`; a slow
+  one, quiet between packets, is recognised by the board measuring with
+  `SYSTem:STReam:INTerface?` at USB or USB+SD. An SD-only recording, or a stream to another
   transport, is left running: `session_active` is then `True`, the echo
   setter and the metadata query are skipped, and `stop_session()` ends the
   session. `connect(..., stop_running=True)` always stops; `False` never

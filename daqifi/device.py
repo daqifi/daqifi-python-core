@@ -254,9 +254,12 @@ class NyquistDevice:
                 refuses setup commands while one runs.
 
                 - ``None`` (default): stop it only if it is a USB stream to
-                  THIS port, heard as bytes arriving before anything is sent.
-                  The port is opened exclusively, so nobody else can be
-                  reading that stream: it was left behind. An SD-only
+                  THIS port: bytes that keep arriving before anything is
+                  sent, stream bytes mixed into a reply, or (for a slow
+                  stream between packets) the board measuring with
+                  ``SYSTem:STReam:INTerface?`` at USB or USB+SD. The port is
+                  opened exclusively, so nobody else can be reading that
+                  stream: it was left behind. An SD-only
                   recording, or a stream to another transport, is left
                   running: :attr:`session_active` is then True, the echo
                   setter and the metadata query are skipped (the firmware
@@ -270,7 +273,7 @@ class NyquistDevice:
                 The running session is detected with the stream-safe
                 ``STATus:OPERation:CONDition?`` (bit 4 measuring, bit 10 SD
                 logging). On firmware that does not answer it, only a USB
-                stream can be detected.
+                stream that sends within the listen window can be detected.
 
         Returns:
             Connected NyquistDevice instance
@@ -496,8 +499,9 @@ class NyquistDevice:
 
         Raises:
             DAQiFiConnectionError: not connected.
-            CommandError: the stop could not be sent, or the board still
-                reports a session afterwards.
+            CommandError: the stop could not be sent, the board still
+                reports a session afterwards, or its condition could not
+                be read to confirm the stop.
         """
         if not self._connected:
             raise DAQiFiConnectionError("Not connected")
@@ -506,8 +510,13 @@ class NyquistDevice:
         except Exception as e:
             raise CommandError(f"Failed to stop the session: {e}") from e
         self._session_condition = cond
-        if cond is not None and cond & (SerialInterface.OPER_COND_MEASURING
-                                        | SerialInterface.OPER_COND_SD_LOGGING):
+        if cond is None:
+            # Review L4: no readable condition is not a confirmed stop.
+            raise CommandError(
+                "STOP was sent but STATus:OPERation:CONDition? gave no "
+                "readable reply, so the stop is not confirmed")
+        if cond & (SerialInterface.OPER_COND_MEASURING
+                   | SerialInterface.OPER_COND_SD_LOGGING):
             self._session_active = True
             raise CommandError(
                 "the board still reports a session after STOP "

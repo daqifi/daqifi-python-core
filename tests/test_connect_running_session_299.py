@@ -19,14 +19,16 @@ open() sends, and the tests read the recorded write log.
 import pytest
 
 from daqifi._internal import comm as comm_mod
-from daqifi._internal.comm import SerialInterface, parse_oper_condition
+from daqifi._internal.comm import (SerialInterface, parse_oper_condition,
+                                   reply_has_foreign_lines)
 from daqifi.device import NyquistDevice
 from daqifi.exceptions import CommandError
 
 STOP = b"SYSTem:STReam:STOP\r\n"
 COND = b"STATus:OPERation:CONDition?\r\n"
+IFACE = b"SYSTem:STReam:INTerface?\r\n"
 ECHO = b"SYSTem:ECHO -1\r\n"
-IDN_LINE = "DAQiFi,Nq1,ABCDEF01,01-02"
+IDN_LINE = "DAQiFi,Nq1,FAKESERIAL,01-02"
 #: Stream filler with no newline and no "DAQiFi" in it.
 CHUNK = b"\x08\x01\x10\x02\x18\x03"
 
@@ -38,15 +40,26 @@ class _Board:
     in_waiting finds more bytes. `sd_logging` / `measuring`: the
     STATus:OPERation:CONDition? bits. `answers_cond=False` is firmware that
     does not answer it; `stop_works=False` a board that ignores STOP.
+    `interface`: what SYSTem:STReam:INTerface? answers (0=USB, 1=WiFi, 2=SD,
+    3=USB+SD; default from the session). `packet_on_write`: a slow stream
+    whose next packet lands right after a command, i.e. inside its reply.
+    `late_once`: bytes that arrive at the next poll only (leftovers of a
+    reply still in flight). `timeout_on`: a line whose write times out.
     """
 
     def __init__(self, usb_stream=False, sd_logging=False, measuring=None,
-                 answers_cond=True, stop_works=True):
+                 answers_cond=True, stop_works=True, interface=None,
+                 packet_on_write=b"", timeout_on=None):
         self.usb_stream = usb_stream
         self.sd_logging = sd_logging
         self.measuring = usb_stream if measuring is None else measuring
         self.answers_cond = answers_cond
         self.stop_works = stop_works
+        self.interface = interface if interface is not None else (
+            0 if usb_stream else 1 if self.measuring else 2)
+        self.packet_on_write = packet_on_write
+        self.timeout_on = timeout_on
+        self.late_once = b""
         self.written = []
         self.refused = []          # what the firmware would have queued
         self.is_open = True
@@ -63,6 +76,9 @@ class _Board:
                 cond = (16 if self.measuring else 0) | (
                     1024 if self.sd_logging else 0)
                 self._rx += b"%d\r\n" % cond
+        elif line == IFACE.strip():
+            if self.answers_cond:
+                self._rx += b"%d\r\n" % self.interface
         elif line == ECHO.strip():
             if self.measuring or self.sd_logging:
                 self.refused.append((line, -221))
@@ -72,16 +88,23 @@ class _Board:
     # -- the pyserial surface ----------------------------------------------
     def write(self, data):
         data = bytes(data)
+        if self.timeout_on is not None and data == self.timeout_on:
+            raise comm_mod.serial.SerialTimeoutException("write timeout")
         self.written.append(data)
         for line in data.replace(b"\r", b"\n").split(b"\n"):
             if line.strip():
                 self._handle(line.strip())
+        if self.measuring and self.packet_on_write:
+            self._rx += self.packet_on_write
         return len(data)
 
     @property
     def in_waiting(self):
         if self.usb_stream:
             self._rx += CHUNK
+        if self.late_once:
+            self._rx += self.late_once
+            self.late_once = b""
         return len(self._rx)
 
     def read(self, n=1):
@@ -140,13 +163,100 @@ def test_an_sd_only_recording_is_left_running_and_reported(monkeypatch):
     assert board.refused == []
 
 
-def test_a_stream_to_another_transport_is_left_running(monkeypatch):
-    # Measuring, but nothing arrives here: the stream goes to WiFi or SD.
-    board = _Board(measuring=True)
+@pytest.mark.parametrize("interface", [1, 2])
+def test_a_stream_to_another_transport_is_left_running(monkeypatch, interface):
+    # Measuring, nothing arrives here, and the session's interface is WiFi
+    # or SD: the stream is not to this port.
+    board = _Board(measuring=True, interface=interface)
     iface = _open(monkeypatch, board)
-    assert STOP not in board.written
+    assert board.written == [COND, IFACE]
     assert iface.session_active_at_open is True
     assert iface.session_condition_at_open == 16
+
+
+@pytest.mark.parametrize("interface", [0, 3])
+def test_a_slow_usb_stream_between_packets_is_stopped(monkeypatch, interface):
+    """Review M2: a 1 Hz stream sends nothing in the listen windows, but
+    the board measures with a USB interface, so the stream is to this port
+    and was left behind."""
+    board = _Board(measuring=True, interface=interface)
+    iface = _open(monkeypatch, board)
+    assert board.written == [COND, IFACE, STOP, COND, ECHO]
+    assert board.measuring is False
+    assert iface.session_stopped_at_open is True
+    assert iface.session_active_at_open is False
+
+
+def test_a_slow_usb_stream_is_kept_with_stop_running_false(monkeypatch):
+    board = _Board(measuring=True, interface=0)
+    iface = _open(monkeypatch, board, stop_running=False)
+    assert STOP not in board.written and ECHO not in board.written
+    assert board.measuring is True
+    assert iface.session_active_at_open is True
+
+
+def test_a_packet_inside_the_condition_reply_is_a_stream_here(monkeypatch):
+    """Review L1: stream bytes can hold a digits-only line. They arrive
+    with the reply, so the reply is not trusted and the stream is here."""
+    board = _Board(measuring=True, interface=1,
+                   packet_on_write=b"\x0a1040\x0a\x12\x05")
+    iface = _open(monkeypatch, board)
+    assert board.written[:2] == [COND, STOP]
+    assert iface.session_stopped_at_open is True
+
+
+def _verify_leaving(rx=b"", late=b""):
+    def verify(port):
+        port.write(b"*IDN?\r\n")
+        port.readline()               # reads the reply, not the prompt
+        port._rx += rx
+        port.late_once = late
+        return True
+    return verify
+
+
+def test_bytes_a_verify_left_are_not_a_stream(monkeypatch):
+    """Review M1: a verify that leaves a prompt unread must not make the
+    default stop an SD-only recording."""
+    board = _Board(sd_logging=True)
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    iface = SerialInterface("FAKEPORT")
+    iface.verify = _verify_leaving(rx=b"DAQIFI> ")
+    iface.probe_session = True
+    assert iface.open() is True
+    assert STOP not in board.written
+    assert board.sd_logging is True
+    assert iface.session_bytes_at_open == 0
+    assert iface.session_active_at_open is True
+
+
+def test_bytes_that_stop_arriving_are_not_a_stream(monkeypatch):
+    """Review M1: leftovers still in flight when verify returns are heard
+    once; a stream keeps arriving, leftovers do not."""
+    board = _Board(sd_logging=True)
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    iface = SerialInterface("FAKEPORT")
+    iface.verify = (
+        _verify_leaving(late=b"\r\nDAQIFI> "))
+    iface.probe_session = True
+    assert iface.open() is True
+    assert iface.session_bytes_at_open > 0
+    assert STOP not in board.written
+    assert board.sd_logging is True
+    assert iface.session_active_at_open is True
+
+
+@pytest.mark.parametrize("line", [COND, STOP])
+def test_a_write_timeout_in_the_probe_fails_the_open(monkeypatch, line):
+    """Review L2: how much of the command landed is unknowable, so open()
+    does not report a session it never confirmed."""
+    board = _Board(usb_stream=(line == STOP), timeout_on=line)
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    iface = SerialInterface("FAKEPORT")
+    iface.probe_session = True
+    assert iface.open() is False
+    assert iface.last_open_error is not None
+    assert board.is_open is False
 
 
 def test_stop_running_true_stops_even_a_quiet_recording(monkeypatch):
@@ -228,6 +338,22 @@ def test_parse_oper_condition(raw, want):
     assert parse_oper_condition(raw) == want
 
 
+@pytest.mark.parametrize("raw, want", [
+    (b"1040\r\n", False),
+    (b"STATus:OPERation:CONDition?\r\n16\r\nDAQIFI> ", False),
+    (b"DAQiFi> 0\r\n", False),
+    (b"", False),
+    (None, False),
+    (b"\x0a1040\x0a\x12\x05", True),           # protobuf around a digit line
+    (b"16\r\n1.25,3.5,7\r\n", True),           # a CSV row
+    (b'{"ts": 1}\r\n', True),                    # a JSON row
+    (b"-221\r\n", True),
+    ("16\n\u00b2", True),                         # a non-ASCII digit
+])
+def test_reply_has_foreign_lines(raw, want):
+    assert reply_has_foreign_lines(raw, "STATus:OPERation:CONDition?") is want
+
+
 # =================================================================== device
 
 def _connect(monkeypatch, board, **kw):
@@ -257,7 +383,7 @@ def test_stop_session_ends_it_and_finishes_the_setup(monkeypatch):
     dev, calls = _connect(monkeypatch, board)
     board.written.clear()
     dev.stop_session()
-    assert board.written == [STOP, ECHO, COND]
+    assert board.written == [STOP, COND, ECHO]    # ECHO only once idle
     assert board.sd_logging is False
     assert dev.session_active is False
     assert dev.session_condition == 0
@@ -268,10 +394,25 @@ def test_stop_session_ends_it_and_finishes_the_setup(monkeypatch):
 def test_stop_session_raises_when_the_board_keeps_running(monkeypatch):
     board = _Board(sd_logging=True, stop_works=False)
     dev, _ = _connect(monkeypatch, board)
+    board.written.clear()
     with pytest.raises(CommandError, match="still reports a session"):
         dev.stop_session()
     assert dev.session_active is True
     assert dev.session_condition == 1024
+    assert board.written == [STOP, COND]          # review L4: no refused ECHO
+    assert board.refused == []
+
+
+def test_stop_session_without_a_readable_condition_is_not_confirmed(
+        monkeypatch):
+    """Review L4: a lost reply is not a confirmed stop."""
+    board = _Board(sd_logging=True)
+    dev, _ = _connect(monkeypatch, board)
+    board.answers_cond = False
+    board.written.clear()
+    with pytest.raises(CommandError, match="not confirmed"):
+        dev.stop_session()
+    assert board.written == [STOP, COND]
 
 
 def test_connect_stops_a_usb_stream_by_default(monkeypatch):
