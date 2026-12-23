@@ -30,12 +30,22 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `SYSTem:STReam:INTerface?`, both sent before `SYSTem:ECHO -1`. Each query
   waits for 0.1 s of silence, and only a clean reply window counts: one in
   which every byte up to the reply line is the echo, a prompt or the reply.
-  If any byte arrived unasked, or a query timed out, a value needs two
-  agreeing clean reads. By default a stream to the port being opened (pouring
+  If any byte arrived unasked (including bytes after a reply in the same
+  read), a value needs two agreeing clean reads. At
+  most one query is ever outstanding: a query whose reply did not come
+  stays outstanding on the connection, across `stop_session()` calls,
+  until a line answering it arrives, and no query is written meanwhile
+  (the wait is bounded at 2 s); if it never comes, the state is unreadable,
+  so nothing is stopped by default and a stop is not confirmed. A reply so
+  late that it arrives inside `connect()`'s own later reads is not seen,
+  so that connection keeps waiting for it and `stop_session()` raises
+  until the device is connected again. By default a stream to the port being opened (pouring
   in, or measuring with interface USB or USB+SD) is stopped. An SD-only
   recording, or a stream to another transport, is left running and reported
   (`session_active` is `True`); the echo setter and the metadata query run as
-  usual, any refusal they queue on older firmware is popped, and
+  usual, any refusal they queue on older firmware is popped (as is any error
+  a timed-out or refused probe may have left, before `connect()` returns),
+  and
   `stop_session()` ends the session when the caller decides to. If the state
   cannot be read, `session_condition` and `session_active` are `None`
   (unknown, not idle), and nothing is stopped unless
@@ -43,7 +53,7 @@ aims to follow [Semantic Versioning](https://semver.org/).
   never stops, and with a slow stream kept on this port (or measuring with
   its interface unknown) the echo setter and the metadata query are skipped
   until `stop_session()`. The identity is always a whole
-  `DAQiFi,<model>,<serial>,<version>` line. A query older firmware does not
+  `DAQiFi,<model>,<serial>,<version>` line whose terminator was received. A query older firmware does not
   know leaves no error queued. Two residuals: a USB+SD session whose host
   went away pours into the port, so the default stop also ends its SD
   recording; and with `stop_running=False` and a stream pouring into the

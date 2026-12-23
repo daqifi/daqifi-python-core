@@ -384,7 +384,16 @@ class NyquistDevice:
                 idn = self._comm.query_identity()
             else:
                 reply = self._comm.send_query(scpi_commands.get_idn().data)
-                idn = find_identity_line(reply)
+                raw = getattr(self._comm, "last_reply_raw", None)
+                if isinstance(raw, (bytes, bytearray)):
+                    # Only a line whose terminator arrived (r6 #5); a reply
+                    # cut by send_query's idle gap is read again from a
+                    # clean window.
+                    idn = find_identity_line(raw, terminated=True)
+                    if idn is None:
+                        idn = self._comm.query_identity()
+                else:
+                    idn = find_identity_line(reply)
             if idn is None:
                 # The identity is a whole DAQiFi line with three more
                 # fields in every path (r5 #3).
@@ -445,10 +454,12 @@ class NyquistDevice:
                     # Observability hook — see `last_metadata_refresh_error`.
                     # Behavior remains best-effort: connect still succeeds.
                     self._last_metadata_refresh_error = exc
-                if self._session_active is True:
-                    # r5 #4: firmware between fw#1353 and fw#1635 refuses
-                    # mid-session setters and queries with -221; pop what
-                    # the metadata query queued, so the next setter's
+                if (self._session_active is not False
+                        or self._comm.probe_may_have_left_errors is True):
+                    # r5 #4, r6 #6: firmware between fw#1353 and fw#1635
+                    # refuses mid-session setters and queries with -221,
+                    # and a probe query that timed out or showed an error
+                    # may have queued one; pop them, so the next setter's
                     # SYSTem:ERRor? reads only its own result.
                     try:
                         self._comm.drain_errors()

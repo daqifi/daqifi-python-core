@@ -748,6 +748,8 @@ def test_r3_1_prompt_and_error_variants_never_stop(monkeypatch, kw):
     _open(monkeypatch, board)
     assert STOP not in board.written
     assert board.sd_logging is True
+    if kw.get("answers_cond") == "error2":
+        assert board.written.count(COND) == 1     # a refusal, at once
 
 
 def test_r3_2_a_prompt_in_flight_across_both_windows_is_not_a_stream(
@@ -1084,9 +1086,10 @@ def test_r5_firmware_without_the_interface_query_leaves_no_error(
 
 
 def test_r5_session_active_is_unknown_not_false_when_unread(monkeypatch):
-    """A pouring port is stopped; if its state then cannot be read,
-    session_active is None (unknown), never False."""
-    board = _Board(usb_stream=True, answers_cond=False)
+    """A pouring port is stopped; if its state then cannot be read (older
+    firmware answers the condition query with an error), session_active is
+    None (unknown), never False."""
+    board = _Board(usb_stream=True, answers_cond="error")
     dev, _ = _connect(monkeypatch, board)
     assert board.written[0] == STOP
     assert dev.session_condition is None
@@ -1172,10 +1175,16 @@ def test_r6_a_stale_value_before_the_query_is_discarded(monkeypatch):
     the first query, is drained by the silence required before each write:
     it is never read as the (slower) reply."""
     board = _Board(sd_logging=True, reply_delay_polls=10)
-    board._timed = [[time.monotonic() + SerialInterface.SESSION_QUIET_S
-                     + 0.02, b"0\r\n"]]
+    listen = SerialInterface._listen
+
+    def listen_then_leftover(self):
+        found = listen(self)
+        board._timed.append([time.monotonic() + 0.02, b"0\r\n"])
+        return found
+    monkeypatch.setattr(SerialInterface, "_listen", listen_then_leftover)
     iface = _open(monkeypatch, board)
     assert iface.session_condition_at_open == 1024
+    assert board.written[:2] == [COND, COND]    # heard: two agreeing
     assert STOP not in board.written
 
 
@@ -1468,21 +1477,189 @@ def test_r6_a_junk_byte_before_an_error_word_is_noisy_not_a_refusal():
         assert classify_reply_window(junk, Q, REPLY_INT) == ("noisy", None)
 
 
-def test_r6_after_a_timed_out_query_the_next_write_waits_the_quiet_window(
-        monkeypatch):
-    """r5 #0's mechanism: a query timed out, so its reply may still come;
-    the next write waits SESSION_QUIET_S of silence, not the shorter
-    pre-query quiet."""
-    board = _Board(sd_logging=True, timed={COND.strip(): [60]})
-    board.late_once = CHUNK               # heard: the timeout is retried
-    times = []
-    write = board.write
+# ================== r7: one outstanding query, unasked bytes, error pops
 
-    def timed_write(data):
-        times.append(time.monotonic())
-        return write(data)
-    board.write = timed_write
-    iface = _open(monkeypatch, board)
+def test_r7_f0_a_retried_stop_session_never_takes_a_late_reply(monkeypatch):
+    """r6 #0: the first stop_session() leaves its interface query
+    unanswered; the second must not take that late `1` as its condition.
+    The query stays outstanding on the instance, and nothing is asked until
+    its line arrives."""
+    board = _Board(measuring=True, interface=1, stop_works=False)
+    dev, _ = _connect(monkeypatch, board)
+    board.timed = {IFACE.strip(): [1.55], COND.strip(): [0, 0.3]}
+    for _ in range(2):
+        with pytest.raises(CommandError, match="still reports a session"):
+            dev.stop_session()
+        assert dev.session_active is True
+        assert dev.session_condition == 16
+
+
+def test_r7_f1_two_delayed_replies_never_confirm_a_stop(monkeypatch):
+    """r6 #1: interface replies 4.4/3.3/2.2 s late. At most one query is
+    outstanding, so no second late reply exists to agree with the first."""
+    board = _Board(measuring=True, interface=1, stop_works=False,
+                   timed={IFACE.strip(): [4.4, 3.3, 2.2],
+                          COND.strip(): [0, 0, 0.55, 0.55]})
+    board.late_once = CHUNK
+    iface = _open(monkeypatch, board, stop_running=True)
+    assert STOP in board.written
+    assert iface.session_stopped_at_open is False
+    assert iface.session_active_at_open is not False
+    assert board.measuring is True
+
+
+class _TailAfterReply(_Board):
+    """Each condition reply is followed, in the same read, by a frame cut
+    two bytes short; the two bytes (`1\\n`) arrive 115 ms after the query.
+    The interface reply is 50 ms late."""
+
+    FRAME = pb_frame([3192, 5])
+
+    def _handle(self, line):
+        if line == COND.strip():
+            self._line = line
+            self._rx += b"%d\r\n" % (16 if self.measuring else 0)
+            self._rx += self.FRAME[:-2]
+            self._timed.append([time.monotonic() + 0.115, self.FRAME[-2:]])
+            return
+        super()._handle(line)
+
+
+def test_r7_f2_a_frame_tail_after_a_clean_reply_is_never_the_interface(
+        monkeypatch):
+    """r6 #2: bytes after the reply line in the same read count as heard,
+    so the interface needs two agreeing clean reads."""
+    assert _TailAfterReply.FRAME[-2:] == b"1\n"
+    board = _TailAfterReply(measuring=True, interface=0,
+                            timed={IFACE.strip(): [0.05] * 6})
+    dev, calls = _connect(monkeypatch, board)
+    assert STOP in board.written
+    assert dev.session_stopped_at_connect is True
+    assert calls == [2.0]
+
+
+def test_r7_f3_a_byte_in_the_last_pre_query_sleep_is_not_the_reply(
+        monkeypatch):
+    """r6 #3: a leftover `1` arriving 398 ms after verify, inside the last
+    sleep of the pre-query silence: the port is polled again before the
+    write, so it is drained, never read as the condition."""
+    board = _Board(sd_logging=True, reply_delay_polls=3)
+
+    def verify(port):
+        port._timed.append([time.monotonic() + 0.398, b"1\r\n"])
+        return True
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    iface = SerialInterface("FAKEPORT")
+    iface.verify = verify
+    iface.probe_session = True
+    assert iface.open() is True
     assert iface.session_condition_at_open == 1024
-    gap = times[1] - times[0] - 1.0       # minus the first window's cap
-    assert gap >= SerialInterface.SESSION_QUIET_S - 0.02, gap
+    assert iface.session_active_at_open is True
+    assert board.sd_logging is True
+
+
+def test_r7_f4_a_stream_that_pours_after_an_ignored_stop_raises(monkeypatch):
+    """r6 #4: quiet at first (the 5 Hz stream starts at 0.7 s), USB, so
+    STOP; it is ignored and the port never goes quiet: connect raises
+    instead of returning on a stream still running."""
+    board = _SlowStream(5, first_s=0.7, stop_works=False)
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    with pytest.raises(DAQiFiConnectionError, match="did not stop"):
+        NyquistDevice.connect("FAKEPORT")
+    assert STOP in board.written
+    assert board.is_open is False
+
+
+def test_r7_f5_an_unterminated_identity_fragment_is_not_the_identity(
+        monkeypatch):
+    """r6 #5: the *IDN? reply is cut after `01-`; only a line whose
+    terminator arrived counts, so the version is 01-02, not 01-."""
+    board = _Board(split=(25, 20))
+    dev, _ = _connect(monkeypatch, board)
+    assert dev._device_info["idn"] == IDN_LINE
+    assert dev.firmware_version == "01-02"
+
+
+def test_r7_f6_a_timed_out_refused_probe_leaves_no_error(monkeypatch):
+    """r6 #6: the condition probe's error reply comes after its read timed
+    out. Its -113 is popped at the end of connect."""
+    board = _Board(answers_cond="error", timed={COND.strip(): [1.06]})
+    dev, _ = _connect(monkeypatch, board)
+    assert board.errq == []
+    dev.power_up()                        # must not raise CommandError
+
+
+def test_r7_f6_a_refused_setter_after_a_timed_out_probe_is_popped(
+        monkeypatch):
+    """r6 #6: the probe timed out, so the session is unknown, and the echo
+    setter went to a recording board that refuses it (-221): popped at the
+    end of connect, and stop_session() still confirms its stop."""
+    board = _Board(sd_logging=True, refuses_midsession=True,
+                   timed={COND.strip(): [1.06]})
+    dev, _ = _connect(monkeypatch, board)
+    assert board.refused
+    dev.stop_session()
+    assert dev.session_active is False
+    dev.power_up()
+    assert board.errq == []
+
+
+def test_r7_f6_a_stale_error_heard_on_an_idle_board_is_popped(monkeypatch):
+    """An error marker heard unasked on a board read as idle: an error may
+    be queued, so it is popped."""
+    board = _Board()
+    board.errq.append(-113)
+    board.late_once = b"**ERROR: -113, Undefined header\r\n"
+    dev, _ = _connect(monkeypatch, board)
+    assert dev.session_active is False
+    assert board.errq == []
+
+
+def test_r7_f7_a_printable_frame_tail_does_not_hide_an_error(monkeypatch):
+    """r6 #7: the frame before the error reply ends in `5`, so the run
+    reads `5**ERROR: ...`; the marker is found anywhere in it and the
+    queue is popped."""
+    board = _Board(answers_cond="error",
+                   packet_after={COND.strip(): pb_frame([3400])})
+    assert pb_frame([3400])[-1:] == b"5"
+    dev, _ = _connect(monkeypatch, board)
+    assert board.errq == []
+    dev.power_up()
+
+
+def test_r7_a_reply_never_received_blocks_every_later_query(monkeypatch):
+    """At most one outstanding query: the condition reply never comes, so
+    nothing else is asked; the state is unreadable, and a stop is not
+    confirmed."""
+    board = _Board(sd_logging=True, timed={COND.strip(): [60, 60, 60]})
+    board.late_once = CHUNK               # heard: a timeout is retried
+    iface = _open(monkeypatch, board)
+    assert board.written == [COND]        # bytes heard, state unknown
+    assert iface.session_condition_at_open is None
+    board.written.clear()
+    assert iface.stop_running_session() is None
+    assert board.written == [STOP]
+
+
+def test_r7_f6_an_error_left_before_a_timed_out_probe_is_popped(monkeypatch):
+    """A probe query timed out (its late reply is a value, the board is
+    idle): an error may be queued, so the queue is popped anyway."""
+    board = _Board(timed={COND.strip(): [1.06]})
+    board.late_once = CHUNK               # heard: the timeout is retried
+    board.errq.append(-200)
+    dev, _ = _connect(monkeypatch, board)
+    assert dev.session_active is False
+    assert board.errq == []
+
+
+def test_r7_f6_a_setter_refused_by_a_board_of_unknown_state_is_popped(
+        monkeypatch):
+    """Older firmware refuses the condition query (popped at once), so the
+    session is unknown; the echo setter it then gets is refused too (-221):
+    popped before connect returns."""
+    board = _Board(sd_logging=True, refuses_midsession=True,
+                   answers_cond="error")
+    dev, _ = _connect(monkeypatch, board)
+    assert dev.session_active is None
+    assert board.refused
+    assert board.errq == []
