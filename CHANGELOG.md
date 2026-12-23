@@ -16,16 +16,17 @@ aims to follow [Semantic Versioning](https://semver.org/).
   folder raises `ValueError`, as before, and the message says what is missing.
 
 ### Behaviour changes
-- `NyquistDevice.connect()` now handles a board that is already running a
-  session (#299). Firmware v3.10.0 refuses setup commands while one runs. By
-  default a USB stream to the port being opened, which is left behind by a
-  script that died mid-stream, is stopped with `SYSTem:STReam:STOP`; a slow
-  one, quiet between packets, is recognised by the board measuring with
-  `SYSTem:STReam:INTerface?` at USB or USB+SD. An SD-only recording, or a stream to another
-  transport, is left running: `session_active` is then `True`, the echo
-  setter and the metadata query are skipped, and `stop_session()` ends the
-  session. `connect(..., stop_running=True)` always stops; `False` never
-  stops. The session is detected with the stream-safe
+- `NyquistDevice.connect()` now works on a board that is already running a
+  session (#299). By default a USB stream to the port being opened, which is
+  left behind by a script that died mid-stream, is stopped with
+  `SYSTem:STReam:STOP`; a slow one, quiet between packets, is recognised by
+  the board measuring with `SYSTem:STReam:INTerface?` at USB or USB+SD. An
+  SD-only recording, or a stream to another transport, is left running and
+  reported (`session_active` is `True`); the echo setter and the metadata
+  query run as usual, and `stop_session()` ends the session when the caller
+  decides to. `connect(..., stop_running=True)` always stops; `False` never
+  stops, and with a stream kept running on this port the echo setter and the
+  metadata query are skipped until `stop_session()`. The session is detected with the stream-safe
   `STATus:OPERation:CONDition?`, which `connect()` now sends before
   `SYSTem:ECHO -1`. `DaqifiStreamingDevice` sends `SYSTem:STReam:STOP` before
   the echo setter instead of after it. Discovery probes are unchanged.

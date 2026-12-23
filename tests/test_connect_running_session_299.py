@@ -8,7 +8,8 @@ decision B):
 - a USB stream to THIS port is heard as bytes nobody asked for (the port is
   opened exclusively, so nobody else can be reading it): stop it;
 - an SD-only recording or another transport's stream is left alone: the
-  session is reported (session_active), the refused setup is skipped, and
+  session is reported (session_active), the echo setter and the metadata
+  query run as usual (firmware answers both mid-session, fw#1635), and
   stop_session() ends it when the caller decides to;
 - connect(stop_running=True|False) overrides the default.
 
@@ -20,7 +21,7 @@ import pytest
 
 from daqifi._internal import comm as comm_mod
 from daqifi._internal.comm import (SerialInterface, parse_oper_condition,
-                                   reply_has_foreign_lines)
+                                   reply_has_foreign_lines, reply_is_complete)
 from daqifi.device import NyquistDevice
 from daqifi.exceptions import CommandError
 
@@ -29,6 +30,7 @@ COND = b"STATus:OPERation:CONDition?\r\n"
 IFACE = b"SYSTem:STReam:INTerface?\r\n"
 ECHO = b"SYSTem:ECHO -1\r\n"
 IDN_LINE = "DAQiFi,Nq1,FAKESERIAL,01-02"
+CMD_ERROR = b'**ERROR: -113, "Undefined header"\r\n'
 #: Stream filler with no newline and no "DAQiFi" in it.
 CHUNK = b"\x08\x01\x10\x02\x18\x03"
 
@@ -49,7 +51,9 @@ class _Board:
 
     def __init__(self, usb_stream=False, sd_logging=False, measuring=None,
                  answers_cond=True, stop_works=True, interface=None,
-                 packet_on_write=b"", timeout_on=None):
+                 packet_on_write=b"", timeout_on=None,
+                 refuses_midsession=False, reply_delay_polls=0,
+                 error_on=None, chunk=None, chunk_every=1):
         self.usb_stream = usb_stream
         self.sd_logging = sd_logging
         self.measuring = usb_stream if measuring is None else measuring
@@ -60,6 +64,13 @@ class _Board:
         self.packet_on_write = packet_on_write
         self.timeout_on = timeout_on
         self.late_once = b""
+        self.refuses_midsession = refuses_midsession
+        self.reply_delay_polls = reply_delay_polls
+        self.error_on = error_on
+        self.chunk = CHUNK if chunk is None else chunk
+        self._pending = []
+        self.chunk_every = chunk_every
+        self._polls = 0
         self.written = []
         self.refused = []          # what the firmware would have queued
         self.is_open = True
@@ -72,24 +83,38 @@ class _Board:
             if self.stop_works:
                 self.usb_stream = self.sd_logging = self.measuring = False
         elif line == COND.strip():
-            if self.answers_cond:
+            if self.answers_cond == "error":
+                self._later(CMD_ERROR)
+            elif self.answers_cond:
                 cond = (16 if self.measuring else 0) | (
                     1024 if self.sd_logging else 0)
-                self._rx += b"%d\r\n" % cond
+                self._later(b"%d\r\n" % cond)
         elif line == IFACE.strip():
             if self.answers_cond:
                 self._rx += b"%d\r\n" % self.interface
         elif line == ECHO.strip():
-            if self.measuring or self.sd_logging:
+            # Answered during a session since fw#1635; only the builds
+            # between fw#1353 and fw#1635 refused it.
+            if self.refuses_midsession and (self.measuring or self.sd_logging):
                 self.refused.append((line, -221))
         elif line == b"*IDN?":
-            self._rx += IDN_LINE.encode() + b"\r\n"
+            self._later(IDN_LINE.encode() + b"\r\n")
+
+    def _later(self, data):
+        """A reply, `reply_delay_polls` polls of in_waiting from now."""
+        if self.reply_delay_polls:
+            self._pending.append([self.reply_delay_polls, data])
+        else:
+            self._rx += data
 
     # -- the pyserial surface ----------------------------------------------
     def write(self, data):
         data = bytes(data)
         if self.timeout_on is not None and data == self.timeout_on:
             raise comm_mod.serial.SerialTimeoutException("write timeout")
+        if self.error_on is not None and data == self.error_on:
+            self.error_on = None
+            raise comm_mod.serial.SerialException("write failed")
         self.written.append(data)
         for line in data.replace(b"\r", b"\n").split(b"\n"):
             if line.strip():
@@ -100,8 +125,14 @@ class _Board:
 
     @property
     def in_waiting(self):
-        if self.usb_stream:
-            self._rx += CHUNK
+        self._polls += 1
+        if self.usb_stream and self._polls % self.chunk_every == 0:
+            self._rx += self.chunk
+        for item in list(self._pending):
+            item[0] -= 1
+            if item[0] <= 0:
+                self._rx += item[1]
+                self._pending.remove(item)
         if self.late_once:
             self._rx += self.late_once
             self.late_once = b""
@@ -154,12 +185,13 @@ def test_a_usb_stream_to_this_port_is_stopped_before_anything_else(monkeypatch):
 def test_an_sd_only_recording_is_left_running_and_reported(monkeypatch):
     board = _Board(sd_logging=True)
     iface = _open(monkeypatch, board)
-    assert board.written == [COND]      # no STOP, and no refused ECHO
+    assert board.written == [COND, ECHO]   # no STOP; ECHO is answered
     assert board.sd_logging is True
     assert iface.session_stopped_at_open is False
     assert iface.session_active_at_open is True
+    assert iface.session_streaming_here_at_open is False
     assert iface.session_condition_at_open == 1024
-    assert iface.echo_disable_skipped is True
+    assert iface.echo_disable_skipped is False
     assert board.refused == []
 
 
@@ -169,8 +201,9 @@ def test_a_stream_to_another_transport_is_left_running(monkeypatch, interface):
     # or SD: the stream is not to this port.
     board = _Board(measuring=True, interface=interface)
     iface = _open(monkeypatch, board)
-    assert board.written == [COND, IFACE]
+    assert board.written == [COND, IFACE, ECHO]
     assert iface.session_active_at_open is True
+    assert iface.session_streaming_here_at_open is False
     assert iface.session_condition_at_open == 16
 
 
@@ -203,6 +236,62 @@ def test_a_packet_inside_the_condition_reply_is_a_stream_here(monkeypatch):
     iface = _open(monkeypatch, board)
     assert board.written[:2] == [COND, STOP]
     assert iface.session_stopped_at_open is True
+
+
+def test_an_error_reply_to_the_query_is_not_a_stream(monkeypatch):
+    """Re-gate #1: firmware without the query answers a SCPI error; the
+    default must not take it for stream bytes and STOP a recording."""
+    board = _Board(sd_logging=True, answers_cond="error")
+    iface = _open(monkeypatch, board)
+    assert STOP not in board.written
+    assert board.sd_logging is True
+    assert iface.session_condition_at_open is None
+
+
+def test_a_late_condition_reply_is_waited_for(monkeypatch):
+    """Re-gate #2: a reply 200 ms after the query, past a 150 ms quiet gap,
+    still counts: a recording must not read as idle."""
+    board = _Board(sd_logging=True, reply_delay_polls=20)
+    iface = _open(monkeypatch, board)
+    assert iface.session_condition_at_open == 1024
+    assert iface.session_active_at_open is True
+
+
+@pytest.mark.parametrize("line", [COND, STOP])
+def test_any_write_failure_in_the_probe_fails_the_open(monkeypatch, line):
+    """Re-gate #3: not only a timeout."""
+    board = _Board(sd_logging=True, error_on=line)
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    iface = SerialInterface("FAKEPORT")
+    iface.probe_session = True
+    iface.stop_running = True
+    assert iface.open() is False
+    assert iface.last_open_error is not None
+
+
+def test_stop_running_true_on_an_idle_board_stopped_nothing(monkeypatch):
+    """Re-gate #7: the flag means a session was found and is gone."""
+    board = _Board()
+    iface = _open(monkeypatch, board, stop_running=True)
+    assert STOP in board.written
+    assert iface.session_stopped_at_open is False
+
+
+def test_an_ignored_stop_is_not_reported_as_stopped(monkeypatch):
+    board = _Board(sd_logging=True, stop_works=False)
+    iface = _open(monkeypatch, board, stop_running=True)
+    assert iface.session_stopped_at_open is False
+    assert iface.session_active_at_open is True
+
+
+def test_close_does_not_restore_an_echo_it_never_disabled(monkeypatch):
+    """Re-gate #6: with a stream kept on this port the echo setter was
+    skipped, so close() writes nothing into the session."""
+    board = _Board(usb_stream=True)
+    iface = _open(monkeypatch, board, stop_running=False)
+    iface.close()
+    assert board.written == []
+    assert board.is_open is False
 
 
 def _verify_leaving(rx=b"", late=b""):
@@ -262,7 +351,7 @@ def test_a_write_timeout_in_the_probe_fails_the_open(monkeypatch, line):
 def test_stop_running_true_stops_even_a_quiet_recording(monkeypatch):
     board = _Board(sd_logging=True)
     iface = _open(monkeypatch, board, stop_running=True)
-    assert board.written == [STOP, COND, ECHO]
+    assert board.written == [COND, STOP, COND, ECHO]
     assert board.sd_logging is False
     assert iface.session_stopped_at_open is True
     assert iface.session_active_at_open is False
@@ -275,6 +364,7 @@ def test_stop_running_false_never_stops_and_writes_nothing_into_a_stream(
     assert board.written == []
     assert board.usb_stream is True
     assert iface.session_active_at_open is True
+    assert iface.session_streaming_here_at_open is True
     assert iface.echo_disable_skipped is True
 
 
@@ -311,15 +401,20 @@ def test_the_probe_is_off_by_default():
 
 
 def test_open_resets_what_the_last_open_found(monkeypatch):
-    board = _Board(sd_logging=True)
-    iface = _open(monkeypatch, board)
+    board = _Board(usb_stream=True)
+    iface = _open(monkeypatch, board, stop_running=False)
     assert iface.session_active_at_open is True
+    assert iface.echo_disable_skipped is True
     iface.close()
+    # The next open() does not probe, so only its reset can clear them.
+    iface.probe_session = False
     board2 = _Board()
     monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board2)
     assert iface.open() is True
+    assert iface.session_bytes_at_open == 0
+    assert iface.session_streaming_here_at_open is False
+    assert iface.session_condition_at_open is None
     assert iface.session_active_at_open is False
-    assert iface.session_condition_at_open == 0
     assert iface.echo_disable_skipped is False
 
 
@@ -339,6 +434,8 @@ def test_parse_oper_condition(raw, want):
 
 
 @pytest.mark.parametrize("raw, want", [
+    (b'**ERROR: -113, "Undefined header"\r\n', False),       # re-gate #1
+    (b'-113,"Undefined header"\r\n', False),
     (b"1040\r\n", False),
     (b"STATus:OPERation:CONDition?\r\n16\r\nDAQIFI> ", False),
     (b"DAQiFi> 0\r\n", False),
@@ -347,11 +444,24 @@ def test_parse_oper_condition(raw, want):
     (b"\x0a1040\x0a\x12\x05", True),           # protobuf around a digit line
     (b"16\r\n1.25,3.5,7\r\n", True),           # a CSV row
     (b'{"ts": 1}\r\n', True),                    # a JSON row
-    (b"-221\r\n", True),
+    (b"-221\r\n", False),                         # an error reply
+    (b"-1.25,3.5\r\n", True),                     # a CSV row
     ("16\n\u00b2", True),                         # a non-ASCII digit
 ])
 def test_reply_has_foreign_lines(raw, want):
     assert reply_has_foreign_lines(raw, "STATus:OPERation:CONDition?") is want
+
+
+@pytest.mark.parametrize("raw, want", [
+    (b"", False),
+    (b"STATus:OPERation:CONDition?\r\n", False),  # the echo, no answer yet
+    (b"DAQIFI> ", False),
+    (b"1024\r\n", True),
+    (CMD_ERROR, True),
+    (b"\x12\x05\r\n", True),                     # stream bytes
+])
+def test_reply_is_complete(raw, want):
+    assert reply_is_complete(raw, "STATus:OPERation:CONDition?") is want
 
 
 # =================================================================== device
@@ -365,15 +475,18 @@ def _connect(monkeypatch, board, **kw):
     return dev, calls
 
 
-def test_connect_reports_a_recording_and_skips_the_refused_setup(monkeypatch):
+def test_connect_reports_a_recording_and_reads_the_metadata(monkeypatch):
+    """L3: firmware answers the echo setter and SYSInfoPB? during a session
+    (fw#1635), so a recording does not cost the caller either."""
     board = _Board(sd_logging=True)
     dev, calls = _connect(monkeypatch, board)
     assert dev.is_connected
     assert dev.session_active is True
     assert dev.session_condition == 1024
     assert dev.session_stopped_at_connect is False
-    assert calls == []                  # SYSInfoPB? would be refused
-    assert isinstance(dev.last_metadata_refresh_error, CommandError)
+    assert ECHO in board.written
+    assert calls == [2.0]
+    assert dev.last_metadata_refresh_error is None
     assert board.refused == []
     assert dev._device_info["idn"] == IDN_LINE
 
@@ -387,13 +500,15 @@ def test_stop_session_ends_it_and_finishes_the_setup(monkeypatch):
     assert board.sd_logging is False
     assert dev.session_active is False
     assert dev.session_condition == 0
-    assert calls == [2.0]
+    assert calls == [2.0, 2.0]          # at connect, and after the stop
     assert dev.last_metadata_refresh_error is None
 
 
 def test_stop_session_raises_when_the_board_keeps_running(monkeypatch):
-    board = _Board(sd_logging=True, stop_works=False)
+    board = _Board(sd_logging=True, stop_works=False,
+                   refuses_midsession=True)
     dev, _ = _connect(monkeypatch, board)
+    board.refused.clear()        # a pre-fw#1635 build refused connect's ECHO
     board.written.clear()
     with pytest.raises(CommandError, match="still reports a session"):
         dev.stop_session()
@@ -432,6 +547,18 @@ def test_connect_with_stop_running_false_finds_the_idn_inside_the_stream(
     assert dev.session_active is True
     assert dev._device_info["idn"] == IDN_LINE
     assert calls == []
+
+
+def test_a_sample_is_never_taken_for_the_identity(monkeypatch):
+    """Re-gate #5: a CSV row arrives before the *IDN? reply; connect waits
+    for the identity line itself."""
+    # A ~5 Hz CSV stream: a row every 20 polls, the reply 30 polls late,
+    # so a quiet gap follows the row before the identity arrives.
+    board = _Board(usb_stream=True, chunk=b"12.500,1.25,3.50\r\n",
+                   chunk_every=20, reply_delay_polls=30)
+    dev, _ = _connect(monkeypatch, board, stop_running=False)
+    assert dev._device_info["idn"] == IDN_LINE
+    assert dev.session_active is True
 
 
 @pytest.mark.parametrize("bad", [0, 1, "yes"])

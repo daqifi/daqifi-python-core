@@ -258,17 +258,20 @@ class NyquistDevice:
                   sent, stream bytes mixed into a reply, or (for a slow
                   stream between packets) the board measuring with
                   ``SYSTem:STReam:INTerface?`` at USB or USB+SD. The port is
-                  opened exclusively, so nobody else can be reading that
-                  stream: it was left behind. An SD-only
+                  opened exclusively: on Windows nobody else can be reading
+                  that stream, so it was left behind. On POSIX the lock is
+                  advisory, and a reader that opened without it would
+                  already be losing bytes to this connect. An SD-only
                   recording, or a stream to another transport, is left
                   running: :attr:`session_active` is then True, the echo
-                  setter and the metadata query are skipped (the firmware
-                  would refuse them), and :meth:`stop_session` ends it when
-                  the caller decides to.
+                  setter and the metadata query run as usual (the firmware
+                  answers both during a session), and :meth:`stop_session`
+                  ends it when the caller decides to.
                 - ``True``: always send the stop before anything else.
-                - ``False``: never stop. With a USB stream running, nothing
-                  but ``*IDN?`` is asked, and its reply is found inside the
-                  stream.
+                - ``False``: never stop. With a USB stream running on this
+                  port, nothing but ``*IDN?`` is asked (its reply is found
+                  inside the stream): the echo setter and the metadata query
+                  are skipped until :meth:`stop_session`.
 
                 The running session is detected with the stream-safe
                 ``STATus:OPERation:CONDition?`` (bit 4 measuring, bit 10 SD
@@ -354,12 +357,20 @@ class NyquistDevice:
 
         try:
             # Query device identification
-            idn = self._comm.send_query(scpi_commands.get_idn().data)
-            # #299: with stop_running=False and a USB stream running, the
-            # reply arrives inside the stream; take the identity line only.
-            m = re.search(r"DAQiFi,[^\r\n]*", idn, re.IGNORECASE)
-            if m is not None:
-                idn = m.group(0).strip()
+            if self._comm.session_streaming_here_at_open is True:
+                # #299: a USB stream kept on this port (stop_running=False)
+                # buries the reply; wait for the identity line itself, never
+                # take a sample for it (re-gate #5).
+                idn = self._comm.query_identity_in_stream()
+                if idn is None:
+                    raise DAQiFiConnectionError(
+                        "no *IDN? reply found inside the USB stream running "
+                        "on this port")
+            else:
+                idn = self._comm.send_query(scpi_commands.get_idn().data)
+                m = re.search(r"DAQiFi,[^\r\n]*", idn, re.IGNORECASE)
+                if m is not None:
+                    idn = m.group(0).strip()
             self._device_info["idn"] = idn
 
             # Parse variant from IDN
@@ -398,11 +409,13 @@ class NyquistDevice:
             # contract — without this entry a transient I/O hiccup
             # during SYSInfoPB? would abort an otherwise-successful
             # connect via the outer except below.
-            if self._session_active:
-                # #299: SYSInfoPB? is refused (-221) while a session runs.
+            if self._comm.session_streaming_here_at_open is True:
+                # #299: a USB stream kept running on this port
+                # (stop_running=False) buries the reply; SYSInfoPB? itself
+                # is answered during a session (fw#1635).
                 self._last_metadata_refresh_error = CommandError(
-                    "metadata not read: the board is running a session "
-                    "(see session_active); call stop_session() first")
+                    "metadata not read: a USB stream is running on this "
+                    "port (stop_running=False); call stop_session() first")
             else:
                 try:
                     self.refresh_metadata(timeout=2.0)
@@ -468,7 +481,8 @@ class NyquistDevice:
         start and did not stop: an SD-only recording, a stream to another
         transport, or (with ``stop_running=False``) a USB stream. Set by
         :meth:`connect`, cleared by :meth:`stop_session` (#299). While it is
-        True the firmware refuses setup commands with -221."""
+        True, firmware v3.10.0 refuses configuration setters with -221;
+        queries such as the metadata query are answered."""
         return self._session_active
 
     @property
@@ -480,7 +494,8 @@ class NyquistDevice:
 
     @property
     def session_stopped_at_connect(self) -> bool:
-        """True when :meth:`connect` stopped a session it found (#299)."""
+        """True when :meth:`connect` found a session, sent the stop, and the
+        board then reported no session (#299)."""
         return self._comm.session_stopped_at_open is True
 
     def stop_session(self) -> None:

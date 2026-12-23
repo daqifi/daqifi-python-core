@@ -7,6 +7,7 @@ Not intended for direct use - use the public API instead.
 
 import errno
 import math
+import re
 import serial
 import sys
 import threading
@@ -91,12 +92,12 @@ def parse_oper_condition(raw: Any, query: str = "STATus:OPERation:CONDition?"
     return value
 
 
-def reply_has_foreign_lines(raw: Any, query: str) -> bool:
-    """True when ``raw``, collected after writing ``query``, holds a line
-    that is not part of a SCPI reply: not the echoed command, a prompt, or a
-    bare integer. On a DAQiFi board such bytes can only be a USB stream to
-    this port arriving while the reply was read, so the reply cannot be
-    trusted and the stream is here (#299 review L1/M2). Pure."""
+_SCPI_ERROR_LINE = re.compile(r'^(\*\*ERROR:.*|-\d+(\s*,\s*".*")?)$')
+
+
+def _reply_lines(raw: Any, query: str):
+    """The non-empty lines of ``raw`` with the echoed ``query`` and any
+    leading prompt removed. Pure."""
     if isinstance(raw, (bytes, bytearray)):
         raw = bytes(raw).decode("latin-1")
     text = (raw or "").replace(query, "\n")
@@ -105,7 +106,31 @@ def reply_has_foreign_lines(raw: Any, query: str) -> bool:
         for prompt in ("DAQiFi>", "DAQIFI>"):
             if line.startswith(prompt):
                 line = line[len(prompt):].strip()
-        if line and not all('0' <= ch <= '9' for ch in line):
+        if line:
+            yield line
+
+
+def reply_is_complete(raw: Any, query: str) -> bool:
+    """True when ``raw`` already holds an answer to ``query``: an integer,
+    a SCPI error (``**ERROR: -113, ...`` or ``-113,"..."``), or stream bytes
+    that make any answer untrustworthy. Pure."""
+    for line in _reply_lines(raw, query):
+        if all('0' <= ch <= '9' for ch in line) or _SCPI_ERROR_LINE.match(line):
+            return True
+    return reply_has_foreign_lines(raw, query)
+
+
+def reply_has_foreign_lines(raw: Any, query: str) -> bool:
+    """True when ``raw``, collected after writing ``query``, holds a line
+    that is not part of a SCPI reply: not the echoed command, a prompt, a
+    bare integer, or a SCPI error (``**ERROR: -113, "Undefined header"`` on
+    firmware without the query, re-gate #1). On a DAQiFi board such bytes
+    can only be a USB stream to this port arriving while the reply was
+    read, so the reply cannot be trusted and the stream is here (#299
+    review L1/M2). Pure."""
+    for line in _reply_lines(raw, query):
+        if not (all('0' <= ch <= '9' for ch in line)
+                or _SCPI_ERROR_LINE.match(line)):
             return True
     return False
 
@@ -1504,7 +1529,8 @@ class SerialInterface:
         # writing anything of our own, and decide whether to stop it. Off by
         # default so discovery's probes stay as they are; NyquistDevice turns
         # it on. `stop_running`: None = stop only a USB stream to THIS port
-        # (nobody else can be reading it), True = always stop, False = never.
+        # (see SESSION_PROBE_WINDOW_S on who else could be reading it),
+        # True = always stop, False = never.
         # See _settle_running_session for what each one does on the wire.
         self.probe_session: bool = False
         self.stop_running: Optional[bool] = None
@@ -1513,6 +1539,9 @@ class SerialInterface:
         self.session_stopped_at_open: bool = False
         self.session_condition_at_open: Optional[int] = None
         self.session_active_at_open: bool = False
+        # A USB stream still pouring into THIS port after open() (only with
+        # stop_running=False): replies cannot be read, so the setup skips.
+        self.session_streaming_here_at_open: bool = False
         self.echo_disable_skipped: bool = False
         # Why the last close() could not drain, if it could not. close()
         # never raises: a dying device must not turn a finished session into
@@ -1620,6 +1649,7 @@ class SerialInterface:
         self.session_stopped_at_open = False
         self.session_condition_at_open = None
         self.session_active_at_open = False
+        self.session_streaming_here_at_open = False
         self.echo_disable_skipped = False
         try:
             self._serial = serial.Serial(
@@ -1713,9 +1743,10 @@ class SerialInterface:
             # stall the same way. Release the handle and report it, as the
             # other refusals do — never continue into a session on it.
             try:
-                # #299: on firmware v3.10.0 a running session refuses the
-                # echo setter (-221), so settle the session first and skip
-                # the setter while one is still running.
+                # #299: settle a session left running first. The echo
+                # setter is answered during a session (fw#1635), so it is
+                # skipped only while a USB stream still pours into this
+                # port, where nothing written can be confirmed.
                 send_echo = True
                 if self.probe_session:
                     send_echo = self._settle_running_session()
@@ -1764,8 +1795,12 @@ class SerialInterface:
     # ---- #299: a session someone else left running ------------------------
     #: How long open() listens, before writing anything of its own, for bytes
     #: nobody asked for. On a DAQiFi board the only source of those is a USB
-    #: stream to this port, which nobody else can be reading (the port is
-    #: opened exclusively), so it was left behind. 0.3 s covers one packet of
+    #: stream to this port. The port is opened with ``exclusive=True``: on
+    #: Windows the OS refuses a second opener, so nobody else can be reading
+    #: it and the stream was left behind. On POSIX that lock is advisory,
+    #: and a client that opened without it is not excluded (re-gate #4);
+    #: there, two readers already split the stream's bytes between them,
+    #: so such a client is broken by this open() whatever it does next. 0.3 s covers one packet of
     #: a 10 Hz stream with margin; a slower stream can be missed here, which
     #: is why STATus:OPERation:CONDition? is the authoritative check.
     SESSION_PROBE_WINDOW_S = 0.3
@@ -1781,7 +1816,7 @@ class SerialInterface:
     #: SYSTem:STReam:INTerface? (0=USB, 1=WiFi, 2=SD, 3=USB+SD). Answered
     #: during a session, and its setter is refused while one runs, so it
     #: names the running session's interface. 0 and 3 stream to USB, i.e.
-    #: to this port, which nobody else can be reading.
+    #: to this port (see SESSION_PROBE_WINDOW_S on who else could read it).
     _INTERFACE_QUERY = "SYSTem:STReam:INTerface?"
     _USB_INTERFACES = (0, 3)
 
@@ -1811,14 +1846,64 @@ class SerialInterface:
             time.sleep(0.01)
         return bytes(out)
 
+    def _collect_reply(self, query: str, cap_s: float = 1.0,
+                       quiet_s: float = 0.15) -> bytes:
+        """Read after ``query`` until an answer has arrived and the port has
+        then been quiet ``quiet_s``, or ``cap_s`` passes. A quiet gap BEFORE
+        the answer does not end it (re-gate #2: a reply 200 ms late was
+        missed and a recording read as idle)."""
+        out = bytearray()
+        start = last = time.monotonic()
+        while True:
+            now = time.monotonic()
+            if now - start >= cap_s:
+                break
+            if (out and now - last >= quiet_s
+                    and reply_is_complete(bytes(out), query)):
+                break
+            try:
+                pending = self._serial.in_waiting
+                if pending:
+                    out += self._serial.read(pending)
+                    last = time.monotonic()
+                    continue
+            except (serial.SerialException, OSError):
+                break
+            time.sleep(0.01)
+        return bytes(out)
+
+    def query_identity_in_stream(self, cap_s: float = 3.0) -> Optional[str]:
+        """``*IDN?`` on a port a USB stream is still pouring into: write it,
+        then read until a whole ``DAQiFi,...`` line arrives or ``cap_s``
+        passes. Returns that line, or None. Stream samples are never taken
+        for the identity (re-gate #5)."""
+        if not self.is_open():
+            raise RuntimeError("Serial port not open")
+        self._serial.write(b"*IDN?\r\n")
+        buf = bytearray()
+        start = time.monotonic()
+        pat = re.compile(rb"DAQiFi,[^\r\n]*\r?\n", re.IGNORECASE)
+        while time.monotonic() - start < cap_s:
+            pending = self._serial.in_waiting
+            if pending:
+                buf += self._serial.read(pending)
+                m = pat.search(bytes(buf))
+                if m:
+                    return m.group(0).decode("latin-1").strip()
+                continue
+            time.sleep(0.01)
+        return None
+
     def _write_line(self, command: str) -> None:
         """Write one command and wait, bounded, for it to leave (#262). A
-        write that times out fails the open too (#299 review L2): how much
-        of the command landed is unknowable, and open() must not report a
-        settled session it never confirmed."""
+        write that fails, a timeout included, fails the open too (#299
+        review L2, re-gate #3): how much of the command landed is
+        unknowable, and open() must not report a settled session it never
+        confirmed."""
         try:
             self._serial.write((command + "\r\n").encode("ascii"))
-        except serial.SerialTimeoutException as exc:
+        except (serial.SerialException, OSError) as exc:
+            # Any write failure, not only a timeout (re-gate #3).
             raise _OpenDrainFailed(str(exc)) from exc
         try:
             self._drain_bounded(self.open_drain_timeout)
@@ -1842,7 +1927,7 @@ class SerialInterface:
         is then None, since a stream can contain a digits-only line. Echo
         may still be ON here, so the reply is parsed, never taken raw."""
         self._write_line(query)
-        raw = self._collect(1.0, quiet_s=0.15, min_s=0.1)
+        raw = self._collect_reply(query)
         if reply_has_foreign_lines(raw, query):
             return None, True
         return parse_oper_condition(raw, query), False
@@ -1855,8 +1940,10 @@ class SerialInterface:
     def _settle_running_session(self) -> bool:
         """Find a session left running, stop it if ``stop_running`` says
         to, and record what was found. Returns whether open() should send
-        the echo setter (not while a session still runs: v3.10.0 refuses it
-        with -221 and the refusal would wait in the error queue).
+        the echo setter: always, except while a USB stream still pours into
+        this port (stop_running=False), where nothing can be confirmed.
+        Firmware answers the setter during a session (fw#1635), so an
+        SD-only recording or another transport's stream does not stop it.
 
         1. Listen SESSION_PROBE_WINDOW_S without writing; if anything
            arrived, listen once more. Bytes in BOTH windows = a USB stream
@@ -1880,39 +1967,48 @@ class SerialInterface:
             streaming_here = bool(again)
         self.session_bytes_at_open = len(heard)
         cond = None
-        if not streaming_here and self.stop_running is not True:
+        if not streaming_here:
+            # Asked even when stop_running is True, so that
+            # session_stopped_at_open can say whether a session was there
+            # to stop (re-gate #7).
             cond, streaming_here = self._query_int(self._OPER_COND_QUERY)
             if (not streaming_here and cond is not None
                     and cond & self.OPER_COND_MEASURING):
                 iface, streaming_here = self._query_int(self._INTERFACE_QUERY)
                 streaming_here = streaming_here or (
                     iface in self._USB_INTERFACES)
+        found = streaming_here or (cond is not None and bool(
+            cond & (self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING)))
         stop = self.stop_running is True or (
             self.stop_running is None and streaming_here)
         if stop:
             self._stop_and_drain()
-            self.session_stopped_at_open = True
             # What was read before the stop no longer describes the board.
             cond, streaming_here = self._query_int(self._OPER_COND_QUERY)
-        # stop_running=False with a USB stream running here, or stream
-        # bytes still arriving after a STOP: a session is running.
-        self.session_condition_at_open = cond
         active = streaming_here or (cond is not None and bool(
             cond & (self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING)))
+        # Only a session that was there, and is confirmed gone (re-gate #7).
+        self.session_stopped_at_open = bool(
+            stop and found and cond is not None and not active)
+        self.session_condition_at_open = cond
         self.session_active_at_open = active
-        return not active
+        # stop_running=False with a USB stream running here, or stream
+        # bytes still arriving after a STOP: replies cannot be read.
+        self.session_streaming_here_at_open = streaming_here
+        return not streaming_here
 
     def stop_running_session(self) -> Optional[int]:
         """Stop whatever session the board is running, whoever started it,
         then read STATus:OPERation:CONDition?, disable the echo once it
-        confirms the board is idle (open() skips that while a session runs),
-        and return that condition (None when it does not parse). Raises RuntimeError when the port is not open."""
+        confirms the board is idle (open() skipped that if a stream was
+        kept pouring into this port), and return that condition (None when
+        it does not parse). Raises RuntimeError when the port is not open."""
         if not self.is_open():
             raise RuntimeError("Serial port not open")
         self._stop_and_drain()
         cond = self._query_oper_condition()
-        # Only once the board confirms it is idle: a running session refuses
-        # the echo setter with -221 (review L4).
+        # Only once the board confirms it is idle (review L4): firmware
+        # between fw#1353 and fw#1635 refused the setter mid-session.
         if cond is not None and not cond & (self.OPER_COND_MEASURING
                                             | self.OPER_COND_SD_LOGGING):
             self._send_disable_echo()
@@ -2071,6 +2167,11 @@ class SerialInterface:
         if not (self._serial and self._serial.is_open):
             return True
         clean = True
+        if self.echo_disable_skipped:
+            # open() never disabled the echo (a stream was kept pouring into
+            # this port), so there is nothing to restore (re-gate #6).
+            self._serial.close()
+            return clean
         try:
             # Refused by CancellablePort once the caller has given up.
             self._serial.write(b"SYSTem:ECHO 1\r\n")

@@ -35,8 +35,11 @@ def test_initialize_stops_before_it_sets_the_echo():
     dev = DaqifiStreamingDevice(
         name="d", transport=fakes._make_fake_transport(SerialStreamTransport))
     dev.connect()
-    dev.initialize()
-    cmds = _sent_commands(dev)
+    try:
+        dev.initialize()
+        cmds = _sent_commands(dev)
+    finally:
+        dev.disconnect()      # re-gate #8: no consumer thread outlives it
     stops = [i for i, c in enumerate(cmds)
              if c in ("SYSTem:StopStreamData", "SYSTem:STReam:STOP")]
     echoes = [i for i, c in enumerate(cmds) if c.startswith("SYSTem:ECHO")]
