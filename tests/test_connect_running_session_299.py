@@ -53,17 +53,24 @@ def _varint(n):
         out.append(b | 0x80)
 
 
-def pb_frame(codes, ts=123456789, extra=None):
+def pb_frame(codes, ts=123456789, extra=None, raw_tail=b""):
     """One length-delimited DaqifiOutMessage, as the firmware's streaming
     encoder writes it: field 1 (timestamp), then field 2 (packed sint32
-    channel codes)."""
+    channel codes), then ``raw_tail`` (encoded fields python-core's proto
+    may not define, e.g. field 76)."""
     msg = DaqifiOutMessage()
     msg.msg_time_stamp = ts
     msg.analog_in_data.extend(codes)
     if extra:
         extra(msg)
-    body = msg.SerializeToString()
+    body = msg.SerializeToString() + raw_tail
     return _varint(len(body)) + body
+
+
+def mask_field(mask):
+    """fw#1346's field 76, analog_in_data_mask (varint), which the firmware
+    adds to a frame missing a sample. Tag (76 << 3) | 0 = E0 04."""
+    return b"\xe0\x04" + _varint(mask)
 
 
 #: Stream filler: one real 8-channel frame, no newline, no "DAQiFi".
@@ -847,8 +854,10 @@ class _PacedBoard(_Board):
     between two whole frames. Random 12-bit codes, so frames end in every
     kind of byte: binary, printable, ASCII digit."""
 
-    def __init__(self, rate, seed, reply_delay_s=0.02, channels=8, **kw):
+    def __init__(self, rate, seed, reply_delay_s=0.02, channels=8,
+                 mask=False, **kw):
         super().__init__(**kw)
+        self.mask = mask
         self.rate = rate
         self.rng = random.Random(seed)
         self.channels = channels
@@ -860,8 +869,12 @@ class _PacedBoard(_Board):
 
     def _frame(self):
         self.ts += 1000
+        # With `mask`, every frame carries field 76, so the frame right
+        # before each reply does too.
+        tail = mask_field(self.rng.randrange(1, 255)) if self.mask else b""
         return pb_frame([self.rng.randrange(4096)
-                         for _ in range(self.channels)], ts=self.ts)
+                         for _ in range(self.channels)], ts=self.ts,
+                        raw_tail=tail)
 
     def _queue(self, data, delay):
         # Replies by wall clock; a STOP's hold still adds its polls.
@@ -902,16 +915,17 @@ def short_listen(monkeypatch):
     monkeypatch.setattr(SerialInterface, "SESSION_PROBE_WINDOW_S", 0.1)
 
 
+@pytest.mark.parametrize("mask", [False, True], ids=["plain", "field76"])
 @pytest.mark.parametrize("rate", [20_000, 400_000, 800_000])
 def test_r4_default_connect_stops_a_real_usb_stream_at_any_rate(
-        monkeypatch, short_listen, rate):
+        monkeypatch, short_listen, rate, mask):
     """Round-4 finding: on real frames the old in-band parse took a frame's
     digit tail for candidates, the state read UNKNOWN, and the default
     stopped 3/5 at 20 kB/s down to 0/5 at 800 kB/s. Frame-aware, it reads
     the state and stops 5/5 at every rate."""
     results = []
     for seed in range(5):
-        board = _PacedBoard(rate, seed, usb_stream=True)
+        board = _PacedBoard(rate, seed, usb_stream=True, mask=mask)
         dev, _ = _connect(monkeypatch, board)
         results.append((STOP in board.written,
                         dev._comm.session_streaming_here_at_open,
@@ -1128,17 +1142,64 @@ Q = "STATus:OPERation:CONDition?"
 
 def test_r5_a_wrong_wire_type_is_not_a_frame():
     """Text the decoder would otherwise swallow: CR is field 1 as fixed32,
-    but field 1 is a varint, so protobuf files it as an unknown field."""
+    but field 1 is a varint, so protobuf files it as an unknown entry under
+    a number the descriptor defines."""
     assert _decodes_as_frame(b"\r\n\x00\x00\x00") is False
+    assert _decodes_as_frame(b"\x08\x01\r1234") is False
     assert _decodes_as_frame(CHUNK[1:]) is True
 
 
+def test_r5_a_reply_glued_to_a_wire_type_mismatch_is_not_read():
+    """Bytes that start like a frame (0x08) but put field 1 as fixed32 are
+    not a frame; they stay text, and the run they dirty gives nothing, so
+    the 5 after them is never read as a reply."""
+    raw = CHUNK + b"\x07\x08\x01\r1234" + b"5\r\n" + CHUNK
+    assert reply_int_candidates(raw, Q) == []
+
+
+def test_r5_a_frame_must_start_with_the_timestamp_tag():
+    msg = DaqifiOutMessage()
+    msg.analog_in_data.extend([1, 2, 3])        # no field 1
+    body = msg.SerializeToString()
+    assert body[0] != 0x08
+    assert _decodes_as_frame(body) is False
+
+
+@pytest.mark.parametrize("tail", [
+    mask_field(0xFE),                            # fw#1346, field 76
+    b"\xc0\x0c\x07",                            # an invented field 200
+    b"\xc2\x0c\x03abc",                          # field 200, length-delimited
+], ids=["field76", "field200-varint", "field200-bytes"])
+def test_r5_a_field_this_proto_does_not_define_is_still_a_frame(tail):
+    """Forward compatibility: a new stream field leaves the frame a frame,
+    so the reply right after it is read."""
+    frame = pb_frame([1200, 1500, 1600, 3400], raw_tail=tail)
+    assert _decodes_as_frame(frame[1:]) is True
+    assert reply_int_candidates(frame + b"16\r\n" + frame, Q) == [16]
+
+
+@pytest.mark.parametrize("code", TAIL_CODES)
+def test_r5_short_frames_with_field_76_still_stop(monkeypatch, code):
+    """Frames missing a sample (a T1 ARDY miss) carry field 76; the reply
+    lands right after one, and the stream is still read and stopped."""
+    frame = pb_frame([1200, 1500, 1600, 1700, 1800, 1900, code],
+                     raw_tail=mask_field(0x7F))
+    board = _Board(usb_stream=True, chunk=frame, chunk_every=3,
+                   reply_delay_polls=3)
+    dev, _ = _connect(monkeypatch, board)
+    assert STOP in board.written
+    assert dev._comm.session_streaming_here_at_open is False
+    assert dev.session_condition == 0
+
+
 def test_r5_text_that_decodes_never_splits_a_line():
-    """'0' then 24 x '0a' is a valid frame made only of text bytes (field 6
-    = 97, repeated). A frame always holds a non-text byte, so this stays
-    text and the line around it is not cut into a false reply."""
+    """'0' then 24 x '0a' is a well-formed DaqifiOutMessage made only of
+    text bytes (field 6 = 97, repeated). It is not a stream frame (no 0x08
+    tag, no non-text byte), so it stays text and the line around it is not
+    cut into a false reply."""
     text_frame = b"0" + b"0a" * 24
-    assert _decodes_as_frame(text_frame[1:]) is True
+    assert len(DaqifiOutMessage.FromString(text_frame[1:]).digital_data_ts) == 24
+    assert _decodes_as_frame(text_frame[1:]) is False
     assert reply_int_candidates(b"x," + text_frame + b"16\r\n", Q) == []
 
 
@@ -1230,3 +1291,18 @@ def test_r5_a_reply_at_the_end_of_the_bytes_is_not_waited_past(monkeypatch):
     value, _, _ = iface._read_state(Q, 0xFFFF, False)
     assert value == 1024
     assert time.monotonic() - start < 0.6
+
+
+def test_r5_an_identity_inside_an_invalid_frame_is_not_taken(monkeypatch):
+    """The disclosed residual, on the most realistic input: 14 channels
+    whose small codes spell a whole identity line, in a frame that fails
+    validation (a field-1 wire-type mismatch after the samples). The frame
+    becomes text, but its own 0x08 tag, before the samples, dirties the
+    run first, so the line is never taken."""
+    inside = b"DAQiFi,Nq9,EVIL,99\r\n"
+    bad = pb_frame(codes_for_bytes(inside), raw_tail=b"\x0d\x00\x00\x00\x00")
+    assert _decodes_as_frame(bad[1:]) is False
+    board = _Board(usb_stream=True, chunk=CHUNK, idn_delay_polls=20,
+                   packet_after={b"*IDN?": bad})
+    dev, _ = _connect(monkeypatch, board, stop_running=False)
+    assert dev._device_info["idn"] == IDN_LINE

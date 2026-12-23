@@ -159,17 +159,29 @@ def _frame_codec():
 
 
 def _decodes_as_frame(payload: bytes) -> bool:
-    """True when ``payload`` is a whole DaqifiOutMessage: the generated
-    decoder accepts it and finds no unknown field. A wire type that does
-    not match its field is an unknown field to protobuf, so text that the
-    decoder would otherwise swallow (``\\r`` is field 1 as fixed32) is
-    refused."""
+    """True when ``payload`` is a whole DaqifiOutMessage stream frame.
+
+    - It starts with tag 0x08 (field 1, msg_time_stamp, varint): every
+      firmware stream frame does (NanoPB_Encoder.c, the
+      Nanopb_EncodeStreamingFast wire format), and no text byte is 0x08.
+    - The generated decoder accepts it.
+    - No unknown entry carries a number the descriptor DEFINES. Protobuf
+      files a wire type that does not match its field (``\\r`` is field 1
+      as fixed32) as an unknown entry under that field's number: that is
+      what text read as a frame looks like. An unknown entry with a number
+      the descriptor does not define is a field this copy of the proto
+      does not know yet (fw#1346's field 76, analog_in_data_mask, on a
+      frame missing a sample), and the frame is still a frame: the
+      decoder only accepts it if its wire format is well formed."""
+    if not payload or payload[0] != 0x08:
+        return False
     _, _, _, message, unknown = _frame_codec()
     try:
         msg = message.FromString(payload)
     except Exception:          # google.protobuf.message.DecodeError
         return False
-    return len(unknown(msg)) == 0
+    defined = message.DESCRIPTOR.fields_by_number
+    return all(f.field_number not in defined for f in unknown(msg))
 
 
 class _InBandReader:
@@ -182,9 +194,10 @@ class _InBandReader:
     write is assumed to hold only whole length-delimited DaqifiOutMessage
     frames (I; checked on hardware by the test suite's #299 USB run).
 
-    So the bytes are walked as frames: a varint length, then a payload the
-    generated decoder accepts with no unknown field, holding at least one
-    byte that is not text. A complete frame is skipped. Where no frame
+    So the bytes are walked as frames: a varint length, then a payload
+    that starts with tag 0x08 and that the generated decoder accepts with
+    no wire-type mismatch on a defined field (see _decodes_as_frame),
+    holding at least one byte that is not text. A complete frame is skipped. Where no frame
     validates, the byte is text. Text between two frames (or a buffer
     edge) is a RUN; a run holding any byte that is not text is DIRTY (a
     frame that did not validate, or the tail of one cut by the read) and
