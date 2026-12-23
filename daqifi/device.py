@@ -254,14 +254,13 @@ class NyquistDevice:
                 refuses setup commands while one runs.
 
                 - ``None`` (default): stop it only if it is a USB stream to
-                  THIS port: bytes that keep arriving before anything is
-                  sent, stream bytes mixed into a reply, or (for a slow
-                  stream between packets) the board measuring with
-                  ``SYSTem:STReam:INTerface?`` at USB or USB+SD. The port is
-                  opened exclusively: on Windows nobody else can be reading
-                  that stream, so it was left behind. On POSIX the lock is
-                  advisory, and a reader that opened without it would
-                  already be losing bytes to this connect. An SD-only
+                  THIS port: the board reports measuring (bit 4 of
+                  ``STATus:OPERation:CONDition?``) with
+                  ``SYSTem:STReam:INTerface?`` at USB or USB+SD. Both are
+                  stream-safe and are read in-band while the stream pours
+                  in; bytes on the port never decide a stop by themselves.
+                  If the state cannot be read, nothing is stopped
+                  (:attr:`session_condition` is then None). An SD-only
                   recording, or a stream to another transport, is left
                   running: :attr:`session_active` is then True, the echo
                   setter and the metadata query run as usual (the firmware
@@ -275,8 +274,8 @@ class NyquistDevice:
 
                 The running session is detected with the stream-safe
                 ``STATus:OPERation:CONDition?`` (bit 4 measuring, bit 10 SD
-                logging). On firmware that does not answer it, only a USB
-                stream that sends within the listen window can be detected.
+                logging). On firmware that does not answer it, the session
+                is unknown and only ``stop_running=True`` stops it.
 
         Returns:
             Connected NyquistDevice instance
@@ -357,7 +356,7 @@ class NyquistDevice:
 
         try:
             # Query device identification
-            if self._comm.session_streaming_here_at_open is True:
+            if self._comm.session_stream_pouring_at_open is True:
                 # #299: a USB stream kept on this port (stop_running=False)
                 # buries the reply; wait for the identity line itself, never
                 # take a sample for it (re-gate #5).
@@ -409,7 +408,7 @@ class NyquistDevice:
             # contract — without this entry a transient I/O hiccup
             # during SYSInfoPB? would abort an otherwise-successful
             # connect via the outer except below.
-            if self._comm.session_streaming_here_at_open is True:
+            if self._comm.session_stream_pouring_at_open is True:
                 # #299: a USB stream kept running on this port
                 # (stop_running=False) buries the reply; SYSInfoPB? itself
                 # is answered during a session (fw#1635).

@@ -5,8 +5,11 @@ then refuses setup commands (-221) until the stream stops, so the next
 connect() used to fail or come up half-configured. The policy (coordinator
 decision B):
 
-- a USB stream to THIS port is heard as bytes nobody asked for (the port is
-  opened exclusively, so nobody else can be reading it): stop it;
+- a USB stream to THIS port is found from stream-safe state only (bit 4 of
+  STATus:OPERation:CONDition? with SYSTem:STReam:INTerface? at USB or
+  USB+SD), read in-band while the stream pours in: stop it. Bytes never
+  decide a STOP (r3); a state that cannot be read is UNKNOWN and is stopped
+  only by stop_running=True;
 - an SD-only recording or another transport's stream is left alone: the
   session is reported (session_active), the echo setter and the metadata
   query run as usual (firmware answers both mid-session, fw#1635), and
@@ -21,7 +24,8 @@ import pytest
 
 from daqifi._internal import comm as comm_mod
 from daqifi._internal.comm import (SerialInterface, parse_oper_condition,
-                                   reply_has_foreign_lines, reply_is_complete)
+                                   reply_has_foreign_lines, reply_int_candidates,
+                                   reply_is_complete)
 from daqifi.device import NyquistDevice
 from daqifi.exceptions import CommandError
 
@@ -29,8 +33,11 @@ STOP = b"SYSTem:STReam:STOP\r\n"
 COND = b"STATus:OPERation:CONDition?\r\n"
 IFACE = b"SYSTem:STReam:INTerface?\r\n"
 ECHO = b"SYSTem:ECHO -1\r\n"
+ERRQ = b"SYSTem:ERRor?\r\n"
+IDN = b"*IDN?\r\n"
 IDN_LINE = "DAQiFi,Nq1,FAKESERIAL,01-02"
 CMD_ERROR = b'**ERROR: -113, "Undefined header"\r\n'
+CMD_ERROR_PLAIN = b'ERROR: -113, "Undefined header"\r\n'
 #: Stream filler with no newline and no "DAQiFi" in it.
 CHUNK = b"\x08\x01\x10\x02\x18\x03"
 
@@ -47,13 +54,22 @@ class _Board:
     whose next packet lands right after a command, i.e. inside its reply.
     `late_once`: bytes that arrive at the next poll only (leftovers of a
     reply still in flight). `timeout_on`: a line whose write times out.
+    `echo`: the board echoes each command before its reply. `prompt`: what
+    follows every reply. `split=(n, polls)`: a reply's first n bytes now,
+    the rest `polls` later. `stop_hold_polls`: STOP holds the SCPI task
+    that long (an SD close), delaying every reply. `packet_after`: stream
+    bytes the board sends right after a given command. `idn_delay_polls`:
+    the *IDN? reply's own delay. `answers_cond="error"` / `"error2"`: the
+    query is unknown, so a SCPI error is printed and queued (`errq`).
     """
 
     def __init__(self, usb_stream=False, sd_logging=False, measuring=None,
                  answers_cond=True, stop_works=True, interface=None,
                  packet_on_write=b"", timeout_on=None,
                  refuses_midsession=False, reply_delay_polls=0,
-                 error_on=None, chunk=None, chunk_every=1):
+                 error_on=None, chunk=None, chunk_every=1, echo=False,
+                 prompt=b"", split=None, stop_hold_polls=0,
+                 packet_after=None, idn_delay_polls=0):
         self.usb_stream = usb_stream
         self.sd_logging = sd_logging
         self.measuring = usb_stream if measuring is None else measuring
@@ -70,6 +86,15 @@ class _Board:
         self.chunk = CHUNK if chunk is None else chunk
         self._pending = []
         self.chunk_every = chunk_every
+        self.echo = echo
+        self.prompt = prompt
+        self.split = split
+        self.stop_hold_polls = stop_hold_polls
+        self.packet_after = packet_after or {}
+        self.idn_delay_polls = idn_delay_polls
+        self.errq = []
+        self._busy_until = 0
+        self._line = b""
         self._polls = 0
         self.written = []
         self.refused = []          # what the firmware would have queued
@@ -78,32 +103,62 @@ class _Board:
         self._rx = bytearray()
 
     # -- what the firmware does with a line --------------------------------
+    def _unknown(self):
+        """The firmware's answer to a query it does not know."""
+        self.errq.append(-113)
+        self._later(CMD_ERROR if self.answers_cond == "error"
+                    else CMD_ERROR_PLAIN)
+
     def _handle(self, line):
+        self._line = line
+        if line in self.packet_after:
+            self._rx += self.packet_after[line]
         if line == STOP.strip():
+            self._busy_until = self._polls + self.stop_hold_polls
             if self.stop_works:
                 self.usb_stream = self.sd_logging = self.measuring = False
         elif line == COND.strip():
-            if self.answers_cond == "error":
-                self._later(CMD_ERROR)
+            if self.answers_cond in ("error", "error2"):
+                self._unknown()
             elif self.answers_cond:
                 cond = (16 if self.measuring else 0) | (
                     1024 if self.sd_logging else 0)
                 self._later(b"%d\r\n" % cond)
         elif line == IFACE.strip():
-            if self.answers_cond:
-                self._rx += b"%d\r\n" % self.interface
+            if self.answers_cond in ("error", "error2"):
+                self._unknown()
+            elif self.answers_cond:
+                self._later(b"%d\r\n" % self.interface)
+        elif line == ERRQ.strip():
+            code = self.errq.pop(0) if self.errq else 0
+            self._later(b'%d,"%s"\r\n' % (
+                code, b"Undefined header" if code else b"No error"))
         elif line == ECHO.strip():
             # Answered during a session since fw#1635; only the builds
             # between fw#1353 and fw#1635 refused it.
             if self.refuses_midsession and (self.measuring or self.sd_logging):
                 self.refused.append((line, -221))
         elif line == b"*IDN?":
-            self._later(IDN_LINE.encode() + b"\r\n")
+            self._later(IDN_LINE.encode() + b"\r\n",
+                        self.idn_delay_polls or None)
 
-    def _later(self, data):
-        """A reply, `reply_delay_polls` polls of in_waiting from now."""
-        if self.reply_delay_polls:
-            self._pending.append([self.reply_delay_polls, data])
+    def _later(self, data, delay=None):
+        """A reply, `reply_delay_polls` polls of in_waiting from now (or
+        `delay`, or later still while a STOP holds the task), behind its
+        echo and followed by the prompt."""
+        delay = self.reply_delay_polls if delay is None else delay
+        delay = max(delay, self._busy_until - self._polls)
+        data = (self._line + b"\r\n" if self.echo else b"") + data + self.prompt
+        if self.split and len(data) > self.split[0]:
+            n, gap = self.split
+            self._queue(data[:n], delay)
+            self._queue(data[n:], delay + gap)
+        else:
+            self._queue(data, delay)
+
+    def _queue(self, data, delay):
+        if delay > 0:
+            self._pending.append([delay, data])
         else:
             self._rx += data
 
@@ -171,10 +226,15 @@ def _open(monkeypatch, board, stop_running=None, probe=True):
 
 # ===================================================================== comm
 
-def test_a_usb_stream_to_this_port_is_stopped_before_anything_else(monkeypatch):
+def test_a_usb_stream_to_this_port_is_read_in_band_then_stopped(monkeypatch):
+    """r3 redesign: the stream decides nothing by its bytes. The state is
+    read in-band: each noisy read is asked twice and must agree (bit 4,
+    then the USB interface), and only then is the STOP sent."""
     board = _Board(usb_stream=True)
     iface = _open(monkeypatch, board)
-    assert board.written == [STOP, COND, ECHO]
+    assert board.written == [COND, COND, IFACE, IFACE, STOP, COND, ECHO]
+    assert iface.session_streaming_here_at_open is False
+    assert iface.session_stream_pouring_at_open is False
     assert iface.session_bytes_at_open > 0
     assert iface.session_stopped_at_open is True
     assert iface.session_active_at_open is False
@@ -228,14 +288,29 @@ def test_a_slow_usb_stream_is_kept_with_stop_running_false(monkeypatch):
     assert iface.session_active_at_open is True
 
 
-def test_a_packet_inside_the_condition_reply_is_a_stream_here(monkeypatch):
-    """Review L1: stream bytes can hold a digits-only line. They arrive
-    with the reply, so the reply is not trusted and the stream is here."""
+def test_a_digit_line_inside_the_reply_is_never_taken_and_never_stops(
+        monkeypatch):
+    """Review L1, r3 redesign: stream bytes can hold a digits-only line.
+    Two candidates in every read never agree on one value, so the state is
+    UNKNOWN: bytes alone never STOP by default, and the setup that would
+    write into the stream is skipped."""
     board = _Board(measuring=True, interface=1,
                    packet_on_write=b"\x0a1040\x0a\x12\x05")
     iface = _open(monkeypatch, board)
-    assert board.written[:2] == [COND, STOP]
-    assert iface.session_stopped_at_open is True
+    assert STOP not in board.written
+    assert set(board.written) == {COND}
+    assert iface.session_condition_at_open is None
+    assert iface.session_streaming_here_at_open is None
+    assert iface.session_stream_pouring_at_open is True
+    assert iface.echo_disable_skipped is True
+
+
+def test_an_unknown_state_is_stopped_by_an_explicit_true(monkeypatch):
+    board = _Board(measuring=True, interface=1,
+                   packet_on_write=b"\x0a1040\x0a\x12\x05")
+    _open(monkeypatch, board, stop_running=True)
+    assert STOP in board.written
+    assert board.measuring is False
 
 
 def test_an_error_reply_to_the_query_is_not_a_stream(monkeypatch):
@@ -289,8 +364,10 @@ def test_close_does_not_restore_an_echo_it_never_disabled(monkeypatch):
     skipped, so close() writes nothing into the session."""
     board = _Board(usb_stream=True)
     iface = _open(monkeypatch, board, stop_running=False)
+    before = list(board.written)
     iface.close()
-    assert board.written == []
+    assert board.written == before          # close() wrote nothing
+    assert all(b"ECHO" not in w for w in board.written)
     assert board.is_open is False
 
 
@@ -357,11 +434,13 @@ def test_stop_running_true_stops_even_a_quiet_recording(monkeypatch):
     assert iface.session_active_at_open is False
 
 
-def test_stop_running_false_never_stops_and_writes_nothing_into_a_stream(
+def test_stop_running_false_never_stops_and_writes_only_stream_safe_queries(
         monkeypatch):
+    """r3 redesign: the state is read with the two stream-safe queries,
+    each asked twice because the read is noisy; nothing else is written."""
     board = _Board(usb_stream=True)
     iface = _open(monkeypatch, board, stop_running=False)
-    assert board.written == []
+    assert board.written == [COND, COND, IFACE, IFACE]
     assert board.usb_stream is True
     assert iface.session_active_at_open is True
     assert iface.session_streaming_here_at_open is True
@@ -381,7 +460,8 @@ def test_firmware_without_the_condition_query_still_connects(monkeypatch):
     iface = _open(monkeypatch, board)
     assert board.written == [COND, ECHO]
     assert iface.session_condition_at_open is None
-    assert iface.session_active_at_open is False
+    assert iface.session_active_at_open is None      # unknown, not idle
+    assert iface.session_stream_pouring_at_open is False   # a quiet port
 
 
 def test_without_the_probe_open_is_byte_identical(monkeypatch):
@@ -447,6 +527,7 @@ def test_parse_oper_condition(raw, want):
     (b"-221\r\n", False),                         # an error reply
     (b"-1.25,3.5\r\n", True),                     # a CSV row
     ("16\n\u00b2", True),                         # a non-ASCII digit
+    (b"\x03\x1c16\r\n", True),       # a reply behind stream bytes is noisy
 ])
 def test_reply_has_foreign_lines(raw, want):
     assert reply_has_foreign_lines(raw, "STATus:OPERation:CONDition?") is want
@@ -458,7 +539,11 @@ def test_reply_has_foreign_lines(raw, want):
     (b"DAQIFI> ", False),
     (b"1024\r\n", True),
     (CMD_ERROR, True),
-    (b"\x12\x05\r\n", True),                     # stream bytes
+    (b"\x12\x05\r\n", False),         # stream bytes complete nothing (r3)
+    (b"\x12\x0516\r\n", True),        # a reply behind a binary byte
+    (b"1", False),                     # a fragment (r3 #0)
+    (b"STATus:", False),               # half an echo (r3 #0)
+    (CMD_ERROR_PLAIN, True),           # r3 #1
 ])
 def test_reply_is_complete(raw, want):
     assert reply_is_complete(raw, "STATus:OPERation:CONDition?") is want
@@ -524,6 +609,8 @@ def test_stop_session_without_a_readable_condition_is_not_confirmed(
     board = _Board(sd_logging=True)
     dev, _ = _connect(monkeypatch, board)
     board.answers_cond = False
+    # The read waits out an SD close (r3 #3); keep the test short.
+    monkeypatch.setattr(SerialInterface, "SESSION_STOP_CONFIRM_S", 0.5)
     board.written.clear()
     with pytest.raises(CommandError, match="not confirmed"):
         dev.stop_session()
@@ -533,7 +620,7 @@ def test_stop_session_without_a_readable_condition_is_not_confirmed(
 def test_connect_stops_a_usb_stream_by_default(monkeypatch):
     board = _Board(usb_stream=True)
     dev, calls = _connect(monkeypatch, board)
-    assert board.written[0] == STOP
+    assert board.written[:5] == [COND, COND, IFACE, IFACE, STOP]
     assert dev.session_stopped_at_connect is True
     assert dev.session_active is False
     assert calls == [2.0]
@@ -569,3 +656,135 @@ def test_stop_running_must_be_none_or_a_bool(monkeypatch, bad):
     with pytest.raises(TypeError):
         NyquistDevice.connect("FAKEPORT", stop_running=bad)
     assert opened == []
+
+
+# ============================================ round-3 gate, one per finding
+
+def test_r3_0_a_fragmented_echo_is_not_a_stream(monkeypatch):
+    """r3 #0: half an echo, then a pause, is not stream bytes; the default
+    must not STOP the recording."""
+    board = _Board(sd_logging=True, echo=True, split=(7, 20))
+    iface = _open(monkeypatch, board)
+    assert STOP not in board.written
+    assert board.sd_logging is True
+    assert iface.session_condition_at_open == 1024
+
+
+def test_r3_0_an_unterminated_digit_is_not_a_confirmed_stop(monkeypatch):
+    """r3 #0: `1`, then 200 ms later `024`, is 1024, not 1: an ignored STOP
+    must not read as a confirmed one."""
+    board = _Board(sd_logging=True)
+    dev, _ = _connect(monkeypatch, board)
+    board.stop_works = False
+    board.split = (1, 20)
+    with pytest.raises(CommandError, match="still reports a session"):
+        dev.stop_session()
+    assert dev.session_condition == 1024
+
+
+@pytest.mark.parametrize("kw", [dict(prompt=b"daqifi> "),
+                                dict(answers_cond="error2")],
+                         ids=["lowercase-prompt", "plain-ERROR"])
+def test_r3_1_prompt_and_error_variants_never_stop(monkeypatch, kw):
+    """r3 #1: forms the library already supports are not stream bytes."""
+    board = _Board(sd_logging=True, **kw)
+    _open(monkeypatch, board)
+    assert STOP not in board.written
+    assert board.sd_logging is True
+
+
+def test_r3_2_a_prompt_in_flight_across_both_windows_is_not_a_stream(
+        monkeypatch):
+    """r3 #2: the rest of verify's prompt lands in both listen windows.
+    Bytes only make the reads noisy; the state says SD only, so no STOP."""
+    board = _Board(sd_logging=True)
+
+    def verify(port):
+        port.write(IDN)
+        port.readline()
+        port._pending += [[27, b"DAQ"], [33, b"IFI> "]]
+        return True
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    iface = SerialInterface("FAKEPORT")
+    iface.verify = verify
+    iface.probe_session = True
+    assert iface.open() is True
+    assert STOP not in board.written
+    assert board.sd_logging is True
+    assert iface.session_condition_at_open == 1024
+    assert iface.session_stopped_at_open is False
+
+
+def test_r3_3_a_slow_sd_close_is_waited_out_by_stop_session(monkeypatch):
+    """r3 #3: STOP holds the SCPI task ~1.5 s closing the file (inside the
+    firmware's 5 s bound); the condition reply is waited for."""
+    board = _Board(sd_logging=True, stop_hold_polls=150)
+    dev, _ = _connect(monkeypatch, board)
+    dev.stop_session()
+    assert dev.session_condition == 0
+    assert dev.session_active is False
+
+
+def test_r3_3_a_slow_sd_close_is_waited_out_by_connect(monkeypatch):
+    board = _Board(sd_logging=True, stop_hold_polls=150)
+    dev, _ = _connect(monkeypatch, board, stop_running=True)
+    assert dev.session_stopped_at_connect is True
+    assert dev._device_info["idn"] == IDN_LINE
+
+
+def test_r3_4_a_refused_probe_leaves_no_error_queued(monkeypatch):
+    """r3 #4: the probe's -113 is popped, so the next setter's
+    SYSTem:ERRor? reads only its own result."""
+    board = _Board(answers_cond="error")
+    board.errq.append(-200)            # one already queued: popped to empty
+    _open(monkeypatch, board)
+    assert ERRQ in board.written
+    assert board.errq == []
+
+
+def test_r3_5_an_ignored_stop_keeps_a_slow_usb_stream_here(monkeypatch):
+    """r3 #5: after an ignored STOP the state is read again (bit 4, then
+    the interface), so the stream is still known to be here: the identity
+    is found inside it, never taken from a CSV row, and nothing is set up."""
+    board = _Board(measuring=True, interface=0, stop_works=False,
+                   packet_after={b"*IDN?": b"12.500,1.25,3.50\r\n"},
+                   idn_delay_polls=30)
+    dev, calls = _connect(monkeypatch, board)
+    assert dev._device_info["idn"] == IDN_LINE
+    assert dev.session_active is True
+    assert ECHO not in board.written
+    assert calls == []
+
+
+def test_r3_6_a_binary_frame_holding_daqifi_is_not_the_identity(monkeypatch):
+    """r3 #6: a protobuf frame whose samples spell `DAQiFi,\\n`."""
+    frame = bytes.fromhex("1908c6ecd8e30412084441516946692c0a2a020000aa0202ffff")
+    board = _Board(usb_stream=True, chunk=frame, reply_delay_polls=5)
+    dev, _ = _connect(monkeypatch, board, stop_running=False)
+    assert dev._device_info["idn"] == IDN_LINE
+    assert dev.session_active is True      # read in-band, behind binary
+
+
+def test_r3_7_an_echo_failure_does_not_hide_a_confirmed_stop(monkeypatch):
+    board = _Board(sd_logging=True)
+    dev, _ = _connect(monkeypatch, board)
+    board.error_on = ECHO
+    dev.stop_session()
+    assert dev.session_active is False
+    assert dev.session_condition == 0
+    assert dev._comm.last_echo_error is not None
+
+
+@pytest.mark.parametrize("raw, want", [
+    (b"16\r\n", [16]),
+    (b"\x03\x1c16\r\n", [16]),          # behind binary bytes
+    (b"12.500,1.25\r\n", []),           # a CSV row is not a candidate
+    (b"x16\r\n", []),                   # printable before the digits
+    (b"1", []),                         # unterminated
+    (b"  5678\r\n", [5678]),
+    (b"DAQiFi> 0\r\n", [0]),
+    (b"daqifi> 7\r\n", [7]),
+    ("\u00b2\r\n", []),                 # a non-ASCII digit is no number
+])
+def test_reply_int_candidates(raw, want):
+    assert reply_int_candidates(raw, "STATus:OPERation:CONDition?") == want

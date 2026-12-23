@@ -18,7 +18,8 @@ from typing import IO, Any, Callable, Generic, List, Optional, Protocol, Sequenc
 from enum import IntEnum
 import builtins
 
-from .scpi import ConnectionStatus
+from .scpi import (ConnectionStatus, contains_scpi_error,
+                   find_system_error_reply)
 
 
 T = TypeVar("T")
@@ -75,63 +76,103 @@ def parse_oper_condition(raw: Any, query: str = "STATus:OPERation:CONDition?"
     """The integer reply to STATus:OPERation:CONDition? in ``raw``, or None.
 
     #299: open() asks this before the echo is disabled, so the bytes can
-    hold the echoed command and a prompt around the value. Only a line that
-    is a bare non-negative integer counts; with several, the last wins (the
-    reply follows its echo). Pure."""
-    if isinstance(raw, (bytes, bytearray)):
-        raw = bytes(raw).decode("latin-1")
-    text = (raw or "").replace(query, "\n")
+    hold the echoed command and a prompt around the value. Only a WHOLE
+    line that is a bare non-negative integer counts; with several, the last
+    wins (the reply follows its echo). Pure."""
     value = None
-    for line in text.replace("\r", "\n").split("\n"):
-        line = line.strip()
-        for prompt in ("DAQiFi>", "DAQIFI>"):
-            if line.startswith(prompt):
-                line = line[len(prompt):].strip()
-        if line and all('0' <= ch <= '9' for ch in line):
+    for line in _reply_parts(raw, query)[0]:
+        if line.isascii() and line.isdigit():
             value = int(line)
     return value
 
 
-_SCPI_ERROR_LINE = re.compile(r'^(\*\*ERROR:.*|-\d+(\s*,\s*".*")?)$')
+#: A SCPI error reply in the negative-code form, ``-113`` or
+#: ``-113,"Undefined header"``. The ``**ERROR``/``ERROR`` forms are the
+#: ones scpi.contains_scpi_error recognises.
+_SCPI_ERROR_LINE = re.compile(r'^-\d+(\s*,\s*".*")?$')
+#: Digits ending a line, right after a byte that is not printable ASCII:
+#: a reply the firmware writes into a protobuf stream has no line break
+#: before it, only the stream's last binary byte (#299 r3).
+_DIGITS_AFTER_BINARY = re.compile(r'(?<=[^\x20-\x7e])([0-9]+)$')
+#: The console prompt, in any case (firmware variants print ``DAQiFi>``
+#: and ``daqifi>``; scpi.find_system_error_reply strips it the same way).
+_PROMPT = "DAQIFI>"
 
 
-def _reply_lines(raw: Any, query: str):
-    """The non-empty lines of ``raw`` with the echoed ``query`` and any
-    leading prompt removed. Pure."""
+def _strip_prompt(line: str) -> str:
+    """``line`` without blanks and without any leading prompt. Only spaces
+    and tabs are blanks: str.strip() would also eat control bytes such as
+    0x1c, and with them the binary prefix that marks a stream line."""
+    line = line.strip(" \t")
+    while line.upper().startswith(_PROMPT):
+        line = line[len(_PROMPT):].strip(" \t")
+    return line
+
+
+def _reply_parts(raw: Any, query: str):
+    """(whole lines, tail) of ``raw``: the lines a line break ended, with
+    the echoed ``query`` and any prompt removed (empty ones dropped), and
+    the unterminated rest. Only a whole line is ever classified: a fragment
+    (``1`` of ``1024``, half an echo) is not a reply yet (r3 #0). Pure."""
     if isinstance(raw, (bytes, bytearray)):
         raw = bytes(raw).decode("latin-1")
     text = (raw or "").replace(query, "\n")
-    for line in text.replace("\r", "\n").split("\n"):
-        line = line.strip()
-        for prompt in ("DAQiFi>", "DAQIFI>"):
-            if line.startswith(prompt):
-                line = line[len(prompt):].strip()
-        if line:
-            yield line
+    pieces = re.split(r"\r\n|\r|\n", text)
+    lines = [p for p in (_strip_prompt(x) for x in pieces[:-1]) if p]
+    return lines, _strip_prompt(pieces[-1])
+
+
+def _is_error_line(line: str) -> bool:
+    """A SCPI error reply in any form the library recognises (r3 #1)."""
+    return contains_scpi_error([line]) or bool(_SCPI_ERROR_LINE.match(line))
+
+
+def _line_int(line: str):
+    """(value, pure) for a whole reply line: ``pure`` when the line is only
+    ASCII digits, impure when the digits follow a binary byte (a reply
+    inside a protobuf stream). (None, False) when it holds no candidate."""
+    if line.isascii() and line.isdigit():
+        return int(line), True
+    m = _DIGITS_AFTER_BINARY.search(line)
+    if m is not None:
+        return int(m.group(1)), False
+    return None, False
+
+
+def reply_int_candidates(raw: Any, query: str) -> List[int]:
+    """Every integer a whole line of ``raw`` could be the reply to ``query``
+    (see _line_int). Pure."""
+    out = []
+    for line in _reply_parts(raw, query)[0]:
+        value, _ = _line_int(line)
+        if value is not None:
+            out.append(value)
+    return out
 
 
 def reply_is_complete(raw: Any, query: str) -> bool:
-    """True when ``raw`` already holds an answer to ``query``: an integer,
-    a SCPI error (``**ERROR: -113, ...`` or ``-113,"..."``), or stream bytes
-    that make any answer untrustworthy. Pure."""
-    for line in _reply_lines(raw, query):
-        if all('0' <= ch <= '9' for ch in line) or _SCPI_ERROR_LINE.match(line):
-            return True
-    return reply_has_foreign_lines(raw, query)
+    """True when a WHOLE line of ``raw`` can answer ``query``: an integer
+    candidate or a SCPI error. Stream bytes alone never complete a reply,
+    and neither does a fragment (r3 #0). Pure."""
+    return any(_line_int(line)[0] is not None or _is_error_line(line)
+               for line in _reply_parts(raw, query)[0])
 
 
 def reply_has_foreign_lines(raw: Any, query: str) -> bool:
-    """True when ``raw``, collected after writing ``query``, holds a line
-    that is not part of a SCPI reply: not the echoed command, a prompt, a
-    bare integer, or a SCPI error (``**ERROR: -113, "Undefined header"`` on
-    firmware without the query, re-gate #1). On a DAQiFi board such bytes
-    can only be a USB stream to this port arriving while the reply was
-    read, so the reply cannot be trusted and the stream is here (#299
-    review L1/M2). Pure."""
-    for line in _reply_lines(raw, query):
-        if not (all('0' <= ch <= '9' for ch in line)
-                or _SCPI_ERROR_LINE.match(line)):
+    """True when ``raw``, collected after writing ``query``, holds bytes
+    that are not a clean SCPI reply: a whole line that is not a bare
+    integer or a SCPI error, or an unterminated rest that is not a piece of
+    the prompt, the echo or a number. Such a read is NOISY, and a noisy
+    read is never trusted alone (see SerialInterface._read_state). It
+    decides nothing else: bytes never decide a STOP (#299 r3). Pure."""
+    lines, tail = _reply_parts(raw, query)
+    for line in lines:
+        if not (_line_int(line)[1] or _is_error_line(line)):
             return True
+    if tail and not (_PROMPT.startswith(tail.upper())
+                     or query.upper().startswith(tail.upper())
+                     or (tail.isascii() and tail.isdigit())):
+        return True
     return False
 
 
@@ -1538,11 +1579,17 @@ class SerialInterface:
         self.session_bytes_at_open: int = 0
         self.session_stopped_at_open: bool = False
         self.session_condition_at_open: Optional[int] = None
-        self.session_active_at_open: bool = False
-        # A USB stream still pouring into THIS port after open() (only with
-        # stop_running=False): replies cannot be read, so the setup skips.
-        self.session_streaming_here_at_open: bool = False
+        # None when the state could not be read (UNKNOWN, never "idle").
+        self.session_active_at_open: Optional[bool] = False
+        # A USB stream to THIS port after open(), from stream-safe state
+        # only (bit 4 + SYSTem:STReam:INTerface?); None = unknown.
+        self.session_streaming_here_at_open: Optional[bool] = False
+        # Replies cannot be read plainly after open(): a stream to this port
+        # is still pouring in, or the state is unknown on a port that is not
+        # quiet. The echo setter and the metadata query are skipped then.
+        self.session_stream_pouring_at_open: bool = False
         self.echo_disable_skipped: bool = False
+        self.last_echo_error: Optional[BaseException] = None
         # Why the last close() could not drain, if it could not. close()
         # never raises: a dying device must not turn a finished session into
         # a teardown traceback. The fault is recorded here and close()
@@ -1650,7 +1697,9 @@ class SerialInterface:
         self.session_condition_at_open = None
         self.session_active_at_open = False
         self.session_streaming_here_at_open = False
+        self.session_stream_pouring_at_open = False
         self.echo_disable_skipped = False
+        self.last_echo_error = None
         try:
             self._serial = serial.Serial(
                 port=self.port,
@@ -1793,21 +1842,32 @@ class SerialInterface:
             raise
 
     # ---- #299: a session someone else left running ------------------------
-    #: How long open() listens, before writing anything of its own, for bytes
-    #: nobody asked for. On a DAQiFi board the only source of those is a USB
-    #: stream to this port. The port is opened with ``exclusive=True``: on
-    #: Windows the OS refuses a second opener, so nobody else can be reading
-    #: it and the stream was left behind. On POSIX that lock is advisory,
-    #: and a client that opened without it is not excluded (re-gate #4);
-    #: there, two readers already split the stream's bytes between them,
-    #: so such a client is broken by this open() whatever it does next. 0.3 s covers one packet of
-    #: a 10 Hz stream with margin; a slower stream can be missed here, which
-    #: is why STATus:OPERation:CONDition? is the authoritative check.
+    #: How long open() listens, before writing anything of its own. What it
+    #: hears decides NOTHING about the session (#299 r3): it only marks the
+    #: port noisy, so the state reads below need two agreeing replies. The
+    #: session itself is read from stream-safe state (see _session_state).
+    #: The port is opened with ``exclusive=True``: on Windows the OS refuses
+    #: a second opener, so a stream to this port was left behind. On POSIX
+    #: that lock is advisory, and a client that opened without it is not
+    #: excluded (re-gate #4); two readers then split the stream's bytes, so
+    #: such a client is broken by this open() whatever it does next.
     SESSION_PROBE_WINDOW_S = 0.3
     #: After a STOP, read until the port has been quiet this long ...
     SESSION_STOP_QUIET_S = 0.2
     #: ... or this much time has passed (the firmware flushes what it holds).
     SESSION_STOP_CAP_S = 3.0
+    #: How long the condition read after a STOP may wait for its reply. STOP
+    #: holds the SCPI task up to 500 x 10 ms while the SD manager closes the
+    #: file (firmware SCPI_PerformStreamingStop; see devices.py), and only
+    #: then is the query answered; 1 s of margin on top (r3 #3).
+    SESSION_STOP_CONFIRM_S = 6.0
+    #: How many times one state query may be asked while a read is noisy,
+    #: and the time all of them may take together (see _read_state).
+    SESSION_READ_TRIES = 6
+    SESSION_READ_BUDGET_S = 4.0
+    #: SYSTem:ERRor? pops after a probe the firmware did not know: its error
+    #: queue holds 17 entries (SCPI_ERROR_QUEUE_SIZE), plus the empty reply.
+    SESSION_ERROR_POPS = 18
     #: STATus:OPERation:CONDition? bits (firmware wiki, OPER condition table).
     OPER_COND_MEASURING = 1 << 4
     OPER_COND_SD_LOGGING = 1 << 10
@@ -1819,6 +1879,7 @@ class SerialInterface:
     #: to this port (see SESSION_PROBE_WINDOW_S on who else could read it).
     _INTERFACE_QUERY = "SYSTem:STReam:INTerface?"
     _USB_INTERFACES = (0, 3)
+    _ERROR_QUERY = "SYSTem:ERRor?"
 
     def _collect(self, cap_s: float, quiet_s: Optional[float] = None,
                  min_s: float = 0.0) -> bytes:
@@ -1848,48 +1909,58 @@ class SerialInterface:
 
     def _collect_reply(self, query: str, cap_s: float = 1.0,
                        quiet_s: float = 0.15) -> bytes:
-        """Read after ``query`` until an answer has arrived and the port has
-        then been quiet ``quiet_s``, or ``cap_s`` passes. A quiet gap BEFORE
-        the answer does not end it (re-gate #2: a reply 200 ms late was
-        missed and a recording read as idle)."""
+        """Read after ``query`` until a WHOLE line that can answer it has
+        arrived and ``quiet_s`` has passed since (whatever else keeps
+        arriving: a USB stream never goes quiet), or ``cap_s`` passes. A
+        quiet gap before the answer does not end it (re-gate #2), and a
+        fragment is not an answer (r3 #0)."""
         out = bytearray()
-        start = last = time.monotonic()
+        start = time.monotonic()
+        done_at = None
         while True:
             now = time.monotonic()
             if now - start >= cap_s:
                 break
-            if (out and now - last >= quiet_s
-                    and reply_is_complete(bytes(out), query)):
+            if done_at is not None and now - done_at >= quiet_s:
                 break
             try:
                 pending = self._serial.in_waiting
                 if pending:
                     out += self._serial.read(pending)
-                    last = time.monotonic()
+                    if done_at is None and reply_is_complete(bytes(out), query):
+                        done_at = time.monotonic()
                     continue
             except (serial.SerialException, OSError):
                 break
             time.sleep(0.01)
         return bytes(out)
 
+    #: A whole identity line: ``DAQiFi`` and at least three more non-empty
+    #: printable fields (model, serial, version), starting at the start of
+    #: what was read, after a line break, or after a binary byte (a reply
+    #: inside a protobuf stream has no line break before it), r3 #6.
+    _IDN_IN_STREAM = re.compile(
+        rb"(?:\A|(?<=[^\x20-\x7e]))(DAQiFi(?:,[\x20-\x2b\x2d-\x7e]+){3,})\r?\n",
+        re.IGNORECASE)
+
     def query_identity_in_stream(self, cap_s: float = 3.0) -> Optional[str]:
         """``*IDN?`` on a port a USB stream is still pouring into: write it,
-        then read until a whole ``DAQiFi,...`` line arrives or ``cap_s``
-        passes. Returns that line, or None. Stream samples are never taken
-        for the identity (re-gate #5)."""
+        then read until a whole identity line arrives (see _IDN_IN_STREAM)
+        or ``cap_s`` passes. Returns that line, or None. A stream sample,
+        text or binary, is never taken for the identity (re-gate #5, r3
+        #6)."""
         if not self.is_open():
             raise RuntimeError("Serial port not open")
         self._serial.write(b"*IDN?\r\n")
         buf = bytearray()
         start = time.monotonic()
-        pat = re.compile(rb"DAQiFi,[^\r\n]*\r?\n", re.IGNORECASE)
         while time.monotonic() - start < cap_s:
             pending = self._serial.in_waiting
             if pending:
                 buf += self._serial.read(pending)
-                m = pat.search(bytes(buf))
+                m = self._IDN_IN_STREAM.search(bytes(buf))
                 if m:
-                    return m.group(0).decode("latin-1").strip()
+                    return m.group(1).decode("ascii").strip()
                 continue
             time.sleep(0.01)
         return None
@@ -1921,98 +1992,175 @@ class SerialInterface:
         except (serial.SerialException, OSError):
             pass
 
-    def _query_int(self, query: str):
-        """Ask ``query`` -> (int or None, foreign). ``foreign`` is True when
-        bytes that are not a reply arrived with it (a stream here); the int
-        is then None, since a stream can contain a digits-only line. Echo
-        may still be ON here, so the reply is parsed, never taken raw."""
-        self._write_line(query)
-        raw = self._collect_reply(query)
-        if reply_has_foreign_lines(raw, query):
-            return None, True
-        return parse_oper_condition(raw, query), False
+    def _read_state(self, query: str, hi: int, noisy: bool,
+                    budget_s: Optional[float] = None,
+                    cap_s: float = 1.0):
+        """Ask the stream-safe ``query`` -> (value, noisy, refused).
 
-    def _query_oper_condition(self) -> Optional[int]:
-        """STATus:OPERation:CONDition? as an int, or None when no reply
-        parses (older firmware, a lost reply, stream bytes mixed in)."""
-        return self._query_int(self._OPER_COND_QUERY)[0]
+        THE in-band read (#299 r3). A USB stream to this port may be pouring
+        in, so the reply is looked for, never assumed:
+
+        - only a WHOLE line counts, and only an integer in 0..``hi`` that is
+          the whole line or follows a binary byte (_line_int);
+        - a CLEAN read (nothing but the reply, its echo and a prompt) gives
+          its one value;
+        - a NOISY read (anything else, or ``noisy`` already, i.e. bytes
+          were heard before any query) is never trusted alone: the query is
+          asked again, and the value is taken only when two reads in a row
+          each hold exactly one candidate and they agree;
+        - a SCPI error (firmware without the query) is ``refused``, and the
+          caller pops the error it queued (r3 #4);
+        - no reply at all on a quiet port is asked once: there is nothing
+          to retry for.
+
+        Bounded by SESSION_READ_TRIES and ``budget_s``; a reply that cannot
+        be read gives None, which means UNKNOWN, never "no session". Bytes
+        decide only whether to ask again."""
+        budget = self.SESSION_READ_BUDGET_S if budget_s is None else budget_s
+        deadline = time.monotonic() + budget
+        prev = None
+        for _ in range(self.SESSION_READ_TRIES):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._write_line(query)
+            raw = self._collect_reply(query, cap_s=min(cap_s, remaining))
+            foreign = reply_has_foreign_lines(raw, query)
+            noisy = noisy or foreign
+            values = {v for v in reply_int_candidates(raw, query)
+                      if 0 <= v <= hi}
+            if not values:
+                lines = _reply_parts(raw, query)[0]
+                if any(_is_error_line(line) for line in lines) and not foreign:
+                    return None, noisy, True
+                if not foreign:
+                    return None, noisy, False      # unanswered, quiet port
+                prev = None
+                continue
+            value = values.pop() if len(values) == 1 else None
+            if value is not None and not noisy:
+                return value, noisy, False
+            if value is not None and value == prev:
+                return value, noisy, False
+            prev = value
+        return None, noisy, False
+
+    def _drain_probe_errors(self) -> None:
+        """Pop what a refused probe queued, until the queue reads empty, so
+        the next caller's SYSTem:ERRor? sees only its own errors (r3 #4).
+        Bounded by SESSION_ERROR_POPS; a reply that does not parse ends it."""
+        for _ in range(self.SESSION_ERROR_POPS):
+            self._write_line(self._ERROR_QUERY)
+            raw = self._collect_reply(self._ERROR_QUERY)
+            lines = _reply_parts(raw, self._ERROR_QUERY)[0]
+            reply = find_system_error_reply(lines)
+            if reply is None or reply.startswith("0,"):
+                return
+
+    def _session_state(self, noisy: bool, after_stop: bool = False):
+        """(cond, streaming_here, noisy) from the stream-safe queries only.
+
+        ``streaming_here`` is True when STATus:OPERation:CONDition? has bit 4
+        (measuring) and SYSTem:STReam:INTerface? is USB or USB+SD, False
+        when either says otherwise, None when either cannot be read."""
+        if after_stop:
+            cond, noisy, refused = self._read_state(
+                self._OPER_COND_QUERY, 0xFFFF, noisy,
+                budget_s=self.SESSION_STOP_CONFIRM_S,
+                cap_s=self.SESSION_STOP_CONFIRM_S)
+        else:
+            cond, noisy, refused = self._read_state(
+                self._OPER_COND_QUERY, 0xFFFF, noisy)
+        if refused:
+            self._drain_probe_errors()
+        if cond is None:
+            return None, None, noisy
+        if not cond & self.OPER_COND_MEASURING:
+            return cond, False, noisy
+        iface, noisy, refused = self._read_state(
+            self._INTERFACE_QUERY, 3, noisy)
+        if refused:
+            self._drain_probe_errors()
+        if iface is None:
+            return cond, None, noisy
+        return cond, iface in self._USB_INTERFACES, noisy
 
     def _settle_running_session(self) -> bool:
         """Find a session left running, stop it if ``stop_running`` says
         to, and record what was found. Returns whether open() should send
-        the echo setter: always, except while a USB stream still pours into
-        this port (stop_running=False), where nothing can be confirmed.
-        Firmware answers the setter during a session (fw#1635), so an
-        SD-only recording or another transport's stream does not stop it.
+        the echo setter: always, except while a USB stream may still pour
+        into this port (the setter is answered during a session since
+        fw#1635, so an SD-only recording does not stop it).
 
-        1. Listen SESSION_PROBE_WINDOW_S without writing; if anything
-           arrived, listen once more. Bytes in BOTH windows = a USB stream
-           to this port (bytes that stop are leftovers of an earlier reply,
-           review M1).
-        2. Otherwise ask STATus:OPERation:CONDition?. Stream bytes mixed
-           into its reply also mean a stream here (review L1). Bit 4
-           (measuring) with SYSTem:STReam:INTerface? at USB or USB+SD is a
-           stream to this port too: a slow one, between packets (review M2).
-        3. Stop when ``stop_running`` is True, or when it is None and a
-           stream to this port was found. False never stops. Bit 4 or bit 10
-           (SD logging) still set afterwards = a session is running: an
-           SD-only recording, or a stream to another transport, which the
-           default leaves alone.
+        No byte content ever decides a STOP (#299 r3). What decides it is
+        stream-safe state only (see _session_state): bit 4 (measuring) with
+        SYSTem:STReam:INTerface? at USB or USB+SD is a stream to this port.
+
+        1. Listen SESSION_PROBE_WINDOW_S, and once more if anything
+           arrived. What was heard only makes the reads below noisy, so a
+           value needs two agreeing reads (see _read_state).
+        2. Read the state. UNKNOWN (unreadable) is never "no session".
+        3. Stop when ``stop_running`` is True, or when it is None and the
+           state says a stream to this port. Unknown state is stopped only
+           by an explicit True. After a stop the state is read again, the
+           condition waiting out the firmware's SD close (r3 #3), and
+           ``streaming_here`` comes from that read, never from the earlier
+           one or from bytes (r3 #5).
         """
         heard = self._collect(self.SESSION_PROBE_WINDOW_S)
-        streaming_here = False
         if heard:
-            again = self._collect(self.SESSION_PROBE_WINDOW_S)
-            heard += again
-            streaming_here = bool(again)
+            heard += self._collect(self.SESSION_PROBE_WINDOW_S)
         self.session_bytes_at_open = len(heard)
-        cond = None
-        if not streaming_here:
-            # Asked even when stop_running is True, so that
-            # session_stopped_at_open can say whether a session was there
-            # to stop (re-gate #7).
-            cond, streaming_here = self._query_int(self._OPER_COND_QUERY)
-            if (not streaming_here and cond is not None
-                    and cond & self.OPER_COND_MEASURING):
-                iface, streaming_here = self._query_int(self._INTERFACE_QUERY)
-                streaming_here = streaming_here or (
-                    iface in self._USB_INTERFACES)
-        found = streaming_here or (cond is not None and bool(
-            cond & (self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING)))
+        session_bits = self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING
+        # Asked even when stop_running is True, so that
+        # session_stopped_at_open can say whether a session was there to
+        # stop (re-gate #7).
+        cond, streaming_here, noisy = self._session_state(bool(heard))
+        found = cond is not None and bool(cond & session_bits)
         stop = self.stop_running is True or (
-            self.stop_running is None and streaming_here)
+            self.stop_running is None and streaming_here is True)
         if stop:
             self._stop_and_drain()
             # What was read before the stop no longer describes the board.
-            cond, streaming_here = self._query_int(self._OPER_COND_QUERY)
-        active = streaming_here or (cond is not None and bool(
-            cond & (self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING)))
+            cond, streaming_here, noisy = self._session_state(
+                False, after_stop=True)
+        active = None if cond is None else bool(cond & session_bits)
         # Only a session that was there, and is confirmed gone (re-gate #7).
-        self.session_stopped_at_open = bool(
-            stop and found and cond is not None and not active)
+        self.session_stopped_at_open = bool(stop and found and active is False)
         self.session_condition_at_open = cond
         self.session_active_at_open = active
-        # stop_running=False with a USB stream running here, or stream
-        # bytes still arriving after a STOP: replies cannot be read.
         self.session_streaming_here_at_open = streaming_here
-        return not streaming_here
+        # Replies on this port cannot be read plainly: a stream to it, or an
+        # unknown state on a port that is not quiet.
+        pouring = streaming_here is True or (streaming_here is None and noisy)
+        self.session_stream_pouring_at_open = pouring
+        return not pouring
 
     def stop_running_session(self) -> Optional[int]:
         """Stop whatever session the board is running, whoever started it,
-        then read STATus:OPERation:CONDition?, disable the echo once it
-        confirms the board is idle (open() skipped that if a stream was
-        kept pouring into this port), and return that condition (None when
-        it does not parse). Raises RuntimeError when the port is not open."""
+        then read STATus:OPERation:CONDition? (waiting out the firmware's SD
+        close, r3 #3), disable the echo once it confirms the board is idle
+        (open() skipped that if a stream was kept pouring into this port),
+        and return that condition (None when it cannot be read). A failure
+        of the echo setter is recorded in ``last_echo_error`` and does not
+        hide the confirmed stop (r3 #7). Raises RuntimeError when the port
+        is not open."""
         if not self.is_open():
             raise RuntimeError("Serial port not open")
         self._stop_and_drain()
-        cond = self._query_oper_condition()
+        cond, _, _ = self._session_state(False, after_stop=True)
         # Only once the board confirms it is idle (review L4): firmware
         # between fw#1353 and fw#1635 refused the setter mid-session.
         if cond is not None and not cond & (self.OPER_COND_MEASURING
                                             | self.OPER_COND_SD_LOGGING):
-            self._send_disable_echo()
-            self.echo_disable_skipped = False
+            try:
+                self._send_disable_echo()
+                self.echo_disable_skipped = False
+                self.last_echo_error = None
+            except (serial.SerialException, OSError) as exc:
+                # The stop is confirmed whatever the echo does; close()
+                # keeps skipping its restore, as for a skipped setter.
+                self.last_echo_error = exc
         return cond
 
     def _send_disable_echo(self) -> None:
