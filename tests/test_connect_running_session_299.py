@@ -491,11 +491,18 @@ def test_close_does_not_restore_an_echo_it_never_disabled(monkeypatch):
 
 
 def _verify_leaving(rx=b"", late=b""):
+    """`rx`: bytes already received when verify returns. `late`: bytes
+    still in flight, arriving 0.1 s later by the clock: after open()'s
+    reset (microseconds later), inside its 1.2 s listen. By the clock and
+    not "at the next poll", because open() itself polls in_waiting before
+    the reset (r10 #5), and a real port's bytes do not arrive because it
+    is polled."""
     def verify(port):
         port.write(b"*IDN?\r\n")
         port.readline()               # reads the reply, not the prompt
         port._rx += rx
-        port.late_once = late
+        if late:
+            port._timed.append([time.monotonic() + 0.1, late])
         return True
     return verify
 
