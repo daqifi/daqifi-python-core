@@ -123,6 +123,27 @@ def _frame_has_metadata_fields(data: Any) -> bool:
     return False
 
 
+
+def _is_sd_get_refusal(reply: bytes) -> bool:
+    """Whether ``reply``, all a device sent after an ``SD:GET``'s echo, is
+    only its refusal of the command, so no file is coming (#268).
+
+    The firmware refuses a GET before sending any of the file, and without
+    an end-of-file marker: ``Error !! Please Enabled SD Card`` with SD
+    storage off, ``Error !! No SD Card Detected`` with no card, and a
+    ``**ERROR: ...`` line when it is busy, in standby, or the name or
+    parameters are invalid (``SCPI_StorageSDGetData``). Each ends with a line
+    end. Anything else, or a line not yet ended, may be a file arriving.
+    """
+    text = reply.decode("ascii", errors="replace")
+    if not text.strip() or not text.endswith("\n"):
+        return False
+    return all(
+        line.startswith(("Error !!", "**ERROR"))
+        for line in (raw.strip() for raw in text.splitlines())
+        if line
+    )
+
 class NyquistDevice:
     """
     Main controller for DAQiFi Nyquist devices.
@@ -161,6 +182,9 @@ class NyquistDevice:
             baudrate: Serial baud rate (default 115200)
         """
         self._comm = SerialInterface(port, baudrate)
+        # #268: an SD:GET went out whose end-of-file marker was not read, so
+        # the rest of that file may still be arriving. See _send_sd_get.
+        self._sd_get_unfinished = False
         self._variant = BoardVariant.UNKNOWN
         self._device_info: Dict[str, Any] = {}
         self._connected = False
@@ -1107,6 +1131,7 @@ class NyquistDevice:
         Example:
             device.sd_enable(True)
         """
+        self._refuse_while_sd_get_unfinished("set SD")  # #268
         # Can change what is on the card, so a listed size is no longer a
         # safe answer from sd_get_file_size() (see _forget_sd_file_sizes).
         self._forget_sd_file_sizes()
@@ -1129,6 +1154,7 @@ class NyquistDevice:
             for f in files:
                 print(f)
         """
+        self._refuse_while_sd_get_unfinished("list")  # #268
         if directory:
             cmd = scpi_commands.get_sd_file_list_for_directory(directory)
         else:
@@ -1331,6 +1357,10 @@ class NyquistDevice:
         Raises:
             TimeoutError: no ``__END_OF_FILE__`` arrived within ``timeout``.
             RuntimeError: the serial port is not open.
+            SdCardBusyException: an earlier download on this object did not
+                finish, so the rest of that file may still be arriving and
+                would be read as this one (#268). Nothing is sent. Reconnect
+                before downloading again.
 
         ⚠ Does NOT raise ``SdCardTransferErrorException``. A file may
         legitimately contain ``__TRANSFER_ERROR__``, so this path stopped
@@ -1348,12 +1378,7 @@ class NyquistDevice:
 
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
-        cmd_bytes = (cmd + "\r").encode('ascii')
-        self._comm._serial.write(cmd_bytes)
-        # #263: bounded, no flush(); a stall raises SerialTimeoutException.
-        drain_output_bounded(
-            self._comm._serial,
-            getattr(self._comm, "send_drain_timeout", SEND_DRAIN_TIMEOUT_S))
+        self._send_sd_get(cmd)
 
         # ⛔ SAME RECEIVE AS THE BINARY SIBLING, and the sweeps that used to
         # be here are gone with it. This path removed the command text, the
@@ -1399,6 +1424,8 @@ class NyquistDevice:
         Raises:
             TimeoutError: If __END_OF_FILE__ marker not received within timeout
             RuntimeError: If serial port not open
+            SdCardBusyException: an earlier download on this object did not
+                finish (see :meth:`sd_get_file`, #268)
 
         ⚠ Does NOT raise ``SdCardTransferErrorException`` -- see
         :meth:`sd_get_file`.
@@ -1416,14 +1443,48 @@ class NyquistDevice:
 
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
-        cmd_bytes = (cmd + "\r").encode('ascii')
-        self._comm._serial.write(cmd_bytes)
+        self._send_sd_get(cmd)
+
+        return self._receive_sd_file(filename, cmd, timeout, idle_reset=False)
+
+    def _refuse_while_sd_get_unfinished(self, call: str) -> None:
+        """Raise ``SdCardBusyException``, before anything is sent, while an
+        ``SD:GET`` is owed its end (#268): the rest of that file would be read
+        as this call's reply. ``call`` names what the caller then repeats."""
+        from .exceptions import SdCardBusyException
+        if self._sd_get_unfinished:
+            raise SdCardBusyException(
+                (),
+                message=(
+                    "An earlier SD card download on this connection did not "
+                    "finish, so the rest of that file may still be arriving "
+                    "and would be read as the reply. Reconnect the device "
+                    f"(connect() again), then {call} again."
+                ),
+            )
+
+    def _send_sd_get(self, cmd: str) -> None:
+        """Write an ``SD:GET``, unless an earlier one is still owed its end.
+
+        A download that ends without its end-of-file marker (a timeout, a
+        read error, an interrupt) leaves the rest of that file arriving on
+        the port, and the next download would read it as its own file, with
+        no error (#268). So until a marker has been read, this object
+        refuses further downloads, as daqifi-core does after a download it
+        abandoned: reconnect (``connect()`` gives a new object). The state is set
+        before the write, because a write that fails part-way may still have
+        sent the command. It is cleared when the response ends: at its
+        marker, or when all the device sent was its refusal of the command
+        (:func:`_is_sd_get_refusal`).
+        """
+        self._refuse_while_sd_get_unfinished("download")
+        data = (cmd + "\r").encode("ascii")  # before the state: may raise
+        self._sd_get_unfinished = True
+        self._comm._serial.write(data)
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
         drain_output_bounded(
             self._comm._serial,
             getattr(self._comm, "send_drain_timeout", SEND_DRAIN_TIMEOUT_S))
-
-        return self._receive_sd_file(filename, cmd, timeout, idle_reset=False)
 
     def _read_sd_response(
         self, timeout: float, idle_reset: bool, echo: bytes = b"",
@@ -1544,9 +1605,13 @@ class NyquistDevice:
             if pending and idle_reset:
                 deadline = time.monotonic() + timeout
             if done:
+                self._sd_get_unfinished = False  # the response ended (#268)
                 break
             if not pending:
                 time.sleep(0.01)
+        else:
+            if head is not None and _is_sd_get_refusal(bytes(out[head:])):
+                self._sd_get_unfinished = False  # refused: no file is coming (#268)
         return bytes(out)
 
 
@@ -1631,6 +1696,9 @@ class NyquistDevice:
             preamble=cmd.encode("ascii"),
             eof_only=True,
         )
+        # The receiver found the end, also when the read loop above did not
+        # (its documented latency case), so nothing more is coming.
+        self._sd_get_unfinished = False
         return destination.getvalue()
 
 
@@ -1644,6 +1712,7 @@ class NyquistDevice:
         Example:
             device.sd_delete_file("old_data.csv")
         """
+        self._refuse_while_sd_get_unfinished("delete")  # #268
         # Can change what is on the card, so a listed size is no longer a
         # safe answer from sd_get_file_size() (see _forget_sd_file_sizes).
         self._forget_sd_file_sizes()
@@ -1661,6 +1730,7 @@ class NyquistDevice:
         Example:
             device.sd_format()  # Careful!
         """
+        self._refuse_while_sd_get_unfinished("format")  # #268
         # Can change what is on the card, so a listed size is no longer a
         # safe answer from sd_get_file_size() (see _forget_sd_file_sizes).
         self._forget_sd_file_sizes()
@@ -1690,6 +1760,7 @@ class NyquistDevice:
             device.sd_set_logging("data.csv")
             # Now streaming will log to SD card
         """
+        self._refuse_while_sd_get_unfinished("set the log")  # #268
         # Names the file a following recording appends to, and the legacy
         # API has no separate "start logging" step that would invalidate
         # later. Forgetting costs a listing; keeping costs a rejected
@@ -1714,6 +1785,7 @@ class NyquistDevice:
             results = device.sd_benchmark(1024)
             print(f"Speed: {results['speed_mbps']:.2f} MB/s")
         """
+        self._refuse_while_sd_get_unfinished("run the benchmark")  # #268
         # Can change what is on the card, so a listed size is no longer a
         # safe answer from sd_get_file_size() (see _forget_sd_file_sizes).
         self._forget_sd_file_sizes()
