@@ -104,12 +104,17 @@ def test_the_streaming_device_leaves_a_paired_manifest_out_and_it_still_download
 # ---- NyquistDevice -----------------------------------------------------------
 
 
-def test_the_nyquist_listing_leaves_a_paired_manifest_out_and_keeps_its_size() -> None:
+def test_the_nyquist_listing_still_shows_every_manifest() -> None:
+    # NyquistDevice has no delete cascade, so hiding a paired manifest there
+    # would leave it behind after a "delete every listed file" loop. Its
+    # listing stays as before #313; #302 stays open for this class.
     device = NyquistDevice("/dev/null-fake")
     device._comm = mock.MagicMock()
     device._comm.send_command.return_value = (
         "DAQiFi/exp.csv 4\r\nDAQiFi/exp.csv.mfst 28\r\nDAQiFi/old.csv.mfst 28\r\n"
         "__END_OF_LIST__ OK"
     )
-    assert device.sd_list_files() == ["DAQiFi/exp.csv", "DAQiFi/old.csv.mfst"]
+    assert device.sd_list_files() == [
+        "DAQiFi/exp.csv", "DAQiFi/exp.csv.mfst", "DAQiFi/old.csv.mfst"
+    ]
     assert device.sd_get_file_size("DAQiFi/exp.csv.mfst") == 28
