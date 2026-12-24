@@ -18,12 +18,19 @@ aims to follow [Semantic Versioning](https://semver.org/).
   part of it (`exp-1.csv`, or a part in a `P001/` folder), is listed. A
   manifest whose recording is gone is still listed, because the firmware
   refuses a new recording of that name while it is there. A left-out
-  manifest still works by its listed path: it can be downloaded or deleted,
-  and `sd_get_file_size()` knows its size. The pairing is by name, as in
-  daqifi-core (daqifi/daqifi-core#1325), with case ignored.
+  manifest can still be downloaded by its listed path, and
+  `sd_get_file_size()` knows its size. `NyquistDevice.sd_delete_file()`
+  deletes it by its path; `DaqifiStreamingDevice.delete_sd_card_file()`
+  deletes it by its file name (`exp.csv.mfst`), like any file in the log
+  directory. The pairing is by name, as in daqifi-core
+  (daqifi/daqifi-core#1325), with case ignored.
   Deleting a recording does not yet delete its manifest (still #302). Until
   it does, the leftover manifest is listed after the delete, and
-  `overwrite=True` reuses the name.
+  `overwrite=True` reuses the name. **A loop that deletes every listed file
+  no longer deletes the manifests**, because they are not listed while
+  their recordings are: after it, the firmware refuses a new recording under
+  those names unless `overwrite=True` is passed. List again and delete what
+  is left, or pass `overwrite=True`.
 
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders

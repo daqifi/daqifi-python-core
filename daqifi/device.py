@@ -1128,7 +1128,11 @@ class NyquistDevice:
             it, is listed; one whose recording is gone is listed, since it
             stops a new recording of that name. A left-out manifest can still
             be downloaded or deleted by its path, and
-            :meth:`sd_get_file_size` still knows its size (#302).
+            :meth:`sd_get_file_size` still knows its size (#302). Deleting a
+            recording does not delete its manifest, so a loop that deletes
+            every listed file leaves the paired manifests behind, and the
+            firmware then refuses a new recording under those names unless
+            the overwrite is granted (``sd_set_logging(..., overwrite=True)``).
 
         Example:
             files = device.sd_list_files()

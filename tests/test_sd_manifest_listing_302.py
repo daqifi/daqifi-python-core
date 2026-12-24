@@ -56,6 +56,17 @@ def test_the_places_a_files_manifest_can_be_are_nearest_first() -> None:
         (["DAQiFi/exp.csv", "Lab/exp.csv.mfst"], ["DAQiFi/exp.csv", "Lab/exp.csv.mfst"]),
         # A .mfst with no file of its name is shown.
         (["DAQiFi/notes.mfst"], ["DAQiFi/notes.mfst"]),
+        # A part number starts at 1 and has no leading zero.
+        (["DAQiFi/exp-0.csv", "DAQiFi/exp.csv.mfst"], ["DAQiFi/exp-0.csv", "DAQiFi/exp.csv.mfst"]),
+        (["DAQiFi/exp-01.csv", "DAQiFi/exp.csv.mfst"], ["DAQiFi/exp-01.csv", "DAQiFi/exp.csv.mfst"]),
+        # A bucket folder is P and three digits, in any case, also at the root.
+        (["DAQiFi/p001/exp-1.csv", "DAQiFi/exp.csv.mfst"], ["DAQiFi/p001/exp-1.csv"]),
+        (["DAQiFi/P0001/exp-1.csv", "DAQiFi/exp.csv.mfst"], ["DAQiFi/P0001/exp-1.csv", "DAQiFi/exp.csv.mfst"]),
+        (["P001/exp-1.csv", "exp.csv.mfst"], ["P001/exp-1.csv"]),
+        # The extension is the last dot's, and a part's name has a stem.
+        (["DAQiFi/my.run-1.csv", "DAQiFi/my.run.csv.mfst"], ["DAQiFi/my.run-1.csv"]),
+        (["DAQiFi/exp-1.tar.gz", "DAQiFi/exp.tar.gz.mfst"], ["DAQiFi/exp-1.tar.gz", "DAQiFi/exp.tar.gz.mfst"]),
+        (["DAQiFi/-1.csv", "DAQiFi/.csv.mfst"], ["DAQiFi/-1.csv", "DAQiFi/.csv.mfst"]),
     ],
 )
 def test_a_manifest_is_left_out_while_its_recording_is_listed(listing, shown) -> None:

@@ -3123,8 +3123,13 @@ class DaqifiStreamingDevice(DaqifiDevice):
         A firmware manifest (``<recording>.mfst``, v3.10.0 and later) is left
         out while its recording, or a part of it, is listed; one whose
         recording is gone is listed, since it stops a new recording of that
-        name. A left-out manifest can still be downloaded or deleted by its
-        listed path (#302).
+        name. A left-out manifest can still be downloaded by its listed path,
+        and deleted by its file name (``exp.csv.mfst``) like any file in the
+        log directory (#302).
+        Deleting a recording does not delete its manifest, so a loop that
+        deletes every listed file leaves the paired manifests behind, and the
+        firmware then refuses a new recording under those names unless
+        ``overwrite=True`` is passed.
         """
         return tuple(without_paired_manifests(self._sd_card_files, attrgetter("path")))
 
@@ -3637,8 +3642,13 @@ class DaqifiStreamingDevice(DaqifiDevice):
         A firmware manifest (``<recording>.mfst``, v3.10.0 and later) is left
         out while its recording, or a part of it, is listed; one whose
         recording is gone is listed, since it stops a new recording of that
-        name. A left-out manifest can still be downloaded or deleted by its
-        listed path (#302).
+        name. A left-out manifest can still be downloaded by its listed path,
+        and deleted by its file name (``exp.csv.mfst``) like any file in the
+        log directory (#302).
+        Deleting a recording does not delete its manifest, so a loop that
+        deletes every listed file leaves the paired manifests behind, and the
+        firmware then refuses a new recording under those names unless
+        ``overwrite=True`` is passed.
         """
         if not self.is_connected:
             raise DeviceNotConnectedError()
