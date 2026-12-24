@@ -15,6 +15,20 @@ aims to follow [Semantic Versioning](https://semver.org/).
   reported firmware v3.8.0 or later on this connection; any other name with a
   folder raises `ValueError`, as before, and the message says what is missing.
 
+### Fixed
+- **`start_streaming()` over WiFi no longer reports streaming when SD storage
+  is on** (#300). Firmware v3.10.0 refuses a stream START over WiFi while SD
+  storage is on: it answers -221 and only queues it, so the call returned,
+  `is_streaming` read `True` and no frames arrived. On firmware v3.10.0 or
+  later, `DaqifiStreamingDevice.start_streaming()` over WiFi now reads
+  `SYSTem:STORage:SD:ENAble?` on the idle connection first. If SD storage is
+  on, it raises `ConfigurationError` and sends no START. Turn SD storage off or
+  stream over USB. This catches #300's known cause only: other START refusals
+  over WiFi are not detected yet, because reading a reply after a START that
+  succeeded would share the link with the stream. USB, older or unknown
+  firmware, and a session that already streams are not checked; an unanswered
+  query lets the START go ahead as before.
+
 ### Behaviour changes
 - **`NyquistDevice.connect()` never stops a session on its own** (#299).
   This reverses the default of an earlier, never-released revision of this
