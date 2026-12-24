@@ -458,6 +458,11 @@ class NyquistDevice:
                     # clean window.
                     idn = find_identity_line(raw, terminated=True)
                     if idn is None:
+                        # Merge audit #6: no whole identity line came, so
+                        # the first query may have been refused with its
+                        # reply lost: the queue may hold its -113. Pop it
+                        # below even when the retry is answered.
+                        idn_refused = True
                         idn = self._comm.query_identity()
                 else:
                     idn = find_identity_line(reply)
