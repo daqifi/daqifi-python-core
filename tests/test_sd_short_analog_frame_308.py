@@ -285,3 +285,32 @@ def test_an_empty_channel_list_names_nothing() -> None:
     assert [e.analog_channels for e in entries] == [None, (1, 2)]
     assert session.rows_skipped == 0
     assert not warned
+
+
+@pytest.mark.parametrize(
+    "make, expected",
+    [
+        (lambda: iter([]), [None, (1, 2)]),          # truthy while empty
+        (lambda: iter([0, 5, 7]), [(0, 5, 7), (5, 7)]),
+        ("numpy", [(0, 5, 7), (5, 7)]),              # no truth value
+    ],
+)
+def test_the_channel_list_is_tested_after_it_is_converted(make, expected) -> None:
+    # Audit round 6: the empty-list check ran on the caller's own object.
+    if make == "numpy":
+        import numpy as np
+
+        make = lambda: np.array([0, 5, 7])  # noqa: E731
+    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301], mask=0b110))
+    session, entries, warned = _parse(data, dataclasses.replace(_options(), analog_channels=make()))
+    assert [e.analog_channels for e in entries] == expected
+    assert session.rows_skipped == 0
+    assert not warned
+
+
+def test_a_one_channel_numpy_list_naming_channel_0_is_kept() -> None:
+    import numpy as np
+
+    data = _log(_frame(1000, [100]), _frame(1010, [101]))
+    _, entries, _ = _parse(data, dataclasses.replace(_options(), analog_channels=np.array([0])))
+    assert [e.analog_channels for e in entries] == [(0,), (0,)]

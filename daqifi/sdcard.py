@@ -2135,8 +2135,12 @@ def _produce_samples(
     elapsed_seconds = 0.0
     # An empty list names nothing, as None does (daqifi-core:
     # channelNumbers is { Count: > 0 }); kept as (), every masked frame would
-    # fail mask_fits(mask, n, 0) and be dropped.
-    channels = tuple(channels) if channels else None
+    # fail mask_fits(mask, n, 0) and be dropped. Converted first and tested
+    # after: the caller's own object may have no truth value (a numpy array)
+    # or be truthy while empty (an iterator).
+    channels = tuple(channels) if channels is not None else None
+    if not channels:
+        channels = None
     warned_unscaled = False
     warned_channel_count = False
     warned_skipped = False
