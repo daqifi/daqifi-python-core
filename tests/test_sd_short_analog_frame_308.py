@@ -15,6 +15,7 @@ number. python-core does not yet read the channels the file header names
 caller naming the channels; the log-width tests have no counterpart (no
 export width is computed here).
 """
+import dataclasses
 import io
 import warnings
 
@@ -270,3 +271,17 @@ def test_a_mask_that_does_not_fit_its_frame_leaves_only_that_frame_out() -> None
     session, entries, _ = _parse(data, _options())
     assert [len(e.analog_values) for e in entries] == [3, 3]
     assert session.rows_skipped == 1
+
+
+def test_an_empty_channel_list_names_nothing() -> None:
+    # Audit round 5: analog_channels=[] was a list of length 0, so every
+    # masked short frame failed its fit and was dropped. daqifi-core treats an
+    # empty list as no list.
+    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301], mask=0b110))
+    session, entries, warned = _parse(data, _options())
+    expected = [(e.analog_channels, e.analog_values) for e in entries]
+    session, entries, warned = _parse(data, dataclasses.replace(_options(), analog_channels=[]))
+    assert [(e.analog_channels, e.analog_values) for e in entries] == expected
+    assert [e.analog_channels for e in entries] == [None, (1, 2)]
+    assert session.rows_skipped == 0
+    assert not warned

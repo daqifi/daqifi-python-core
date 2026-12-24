@@ -2133,7 +2133,10 @@ def _produce_samples(
         base_time = anchor_time
     previous_timestamp: Optional[int] = None
     elapsed_seconds = 0.0
-    channels = tuple(channels) if channels is not None else None
+    # An empty list names nothing, as None does (daqifi-core:
+    # channelNumbers is { Count: > 0 }); kept as (), every masked frame would
+    # fail mask_fits(mask, n, 0) and be dropped.
+    channels = tuple(channels) if channels else None
     warned_unscaled = False
     warned_channel_count = False
     warned_skipped = False

@@ -28,7 +28,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - **A short protobuf frame no longer puts SD log readings on the wrong
-  channel, and is no longer dropped silently from a live stream** (#308).
+  channel when its channels can be told, and is no longer dropped silently
+  from a live stream** (#308). (When they cannot be told, see below: a log
+  from firmware before 3.10.0 needs `analog_channels`.)
   Firmware leaves an enabled channel out of a frame when it has no valid
   sample that tick, and from v3.10.0 says which enabled channels the frame
   holds (`analog_in_data_mask`, field 76: bit j is the j-th enabled channel,
