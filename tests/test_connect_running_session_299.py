@@ -2901,3 +2901,92 @@ def test_r10_an_unterminated_rest_after_the_interface_is_foreign(
     assert iface.session_condition_at_open == 16
     assert iface.session_streaming_here_at_open is None
     assert iface.session_stream_pouring_at_open is True
+
+
+# ============== pc#307 follow-up: residuals r10 #4-#6, merge audit #5-#7
+#
+# Each test is the audit's own recipe and fails on the merged pc#307
+# (88f80f68).
+
+@pytest.mark.parametrize("late_s", [1.06, 1.1])
+def test_fu_a_late_identity_refusal_in_the_deferred_branch_is_popped(
+        monkeypatch, late_s):
+    """r10 #4 / merge audit #5: a quiet USB session defers the metadata and
+    reads the identity with query_identity(). Its first attempt is refused
+    (-113 queued) and the refusal comes after the read timed out; matched
+    late, the retry succeeds. The -113 must be popped before connect()
+    returns, so power_up()'s own check reads only its own result."""
+    board = _RefusedFirstIdn(measuring=True, interface=0,
+                             timed={b"*IDN?": [late_s]})
+    dev, _ = _connect(monkeypatch, board)
+    assert board.refused_once is True
+    assert dev._device_info["idn"] == IDN_LINE
+    assert dev.session_active is True
+    assert board.errq == []
+    dev.power_up()                        # must not raise CommandError
+
+
+def test_fu_b_a_verify_error_reply_discarded_at_open_is_popped(monkeypatch):
+    """r10 #5: the verify callback writes a query this firmware does not
+    know and returns without reading the refusal. open() discards the
+    unread bytes before the probe, so nothing heard marks the queue; the
+    -113 must still be popped before connect() returns."""
+    board = _CondButNoInterface()
+    dev, _ = _connect(monkeypatch, board,
+                      verify=_verify_then_query(IFACE))
+    assert dev.session_active is False
+    assert board.errq == []
+    dev.power_up()                        # must not raise CommandError
+
+
+class _LostFirstRefusal(_Board):
+    """The first plain *IDN? is refused (-113 queued), but the refusal's
+    bytes are lost on the way; the retry is answered."""
+
+    lost_once = False
+
+    def _handle(self, line):
+        if line == b"*IDN?" and not self.lost_once:
+            self.lost_once = True
+            self._line = line
+            self.errq.append(-113)
+            return
+        super()._handle(line)
+
+
+def test_fu_d_a_lost_first_identity_refusal_is_popped(monkeypatch):
+    """Merge audit #6: on an idle board the first plain *IDN? queues -113
+    and its reply never arrives; the identity retry is answered. The queue
+    must be popped before connect() returns."""
+    board = _LostFirstRefusal()
+    dev, _ = _connect(monkeypatch, board)
+    assert board.lost_once is True
+    assert dev._device_info["idn"] == IDN_LINE
+    assert dev.session_active is False
+    assert board.errq == []
+    dev.power_up()                        # must not raise CommandError
+
+
+@pytest.mark.parametrize("fail", ["write", "read"])
+def test_fu_c_an_applied_stop_whose_confirm_fails_forgets_sd_sizes(
+        monkeypatch, fail):
+    """r10 #6 / merge audit #7: a listing cached a size, then a recording
+    from another transport grew the file. stop_session(): STOP applies,
+    but the confirmation fails (its write raises, or its reply never
+    comes). It raises and marks the session unknown, and the cached size
+    must be forgotten too: sd_get_file_size() answers the cache-miss 0."""
+    board = _Board()
+    dev, _ = _connect(monkeypatch, board)
+    dev._file_sizes = {"DAQiFi/log.bin": 3}
+    assert dev.sd_get_file_size("DAQiFi/log.bin") == 3
+    board.sd_logging = True               # recording started elsewhere
+    if fail == "write":
+        board.error_on = COND
+    else:
+        board.answers_cond = False
+        monkeypatch.setattr(SerialInterface, "SESSION_STOP_CONFIRM_S", 0.5)
+    with pytest.raises(CommandError):
+        dev.stop_session()
+    assert board.sd_logging is False      # the STOP was applied
+    assert dev.session_active is None
+    assert dev.sd_get_file_size("DAQiFi/log.bin") == 0
