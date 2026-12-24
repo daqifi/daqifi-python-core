@@ -60,6 +60,7 @@ from typing import (
     runtime_checkable,
 )
 
+from daqifi._internal.analog_mask import mask_fits, mask_positions
 from daqifi.communication import ProtobufMessageParser
 from daqifi.enums import SdCardLogFormat
 
@@ -2060,24 +2061,6 @@ def _read_all_messages(
     return messages
 
 
-def _analog_mask_fits(mask: int, value_count: int, enabled: Optional[int]) -> bool:
-    """Whether ``analog_in_data_mask`` can describe a frame: one set bit per
-    value, and none past the last enabled channel when that count is known.
-    Bit j is the j-th ENABLED channel in ascending order, not channel j
-    (firmware ``NanoPB_Encoder.c``, #62; daqifi-core ``AnalogDataMask.Fits``)."""
-    return (
-        mask > 0
-        and bin(mask).count("1") == value_count
-        and (enabled is None or mask.bit_length() <= enabled)
-    )
-
-
-def _mask_positions(mask: int) -> List[int]:
-    """The enabled-channel positions a mask names, in the order of the
-    frame's values (lowest bit first)."""
-    return [bit for bit in range(mask.bit_length()) if mask >> bit & 1]
-
-
 def _resolve_entry_channels(
     value_count: int, mask: int, named: Optional[Tuple[int, ...]]
 ) -> Tuple[bool, Optional[Tuple[int, ...]]]:
@@ -2105,9 +2088,9 @@ def _resolve_entry_channels(
         if named is not None and value_count < len(named):
             return False, None
         return True, named if named is not None and value_count == len(named) else None
-    if not _analog_mask_fits(mask, value_count, len(named) if named is not None else None):
+    if not mask_fits(mask, value_count, len(named) if named is not None else None):
         return False, None
-    positions = _mask_positions(mask)
+    positions = mask_positions(mask)
     return True, tuple(named[p] if named is not None else p for p in positions)
 
 
