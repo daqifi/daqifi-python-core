@@ -1393,6 +1393,11 @@ class StreamManager:
           each block of ``len(channels)`` values becomes its own
           ``Sample``, with per-sample timestamps from
           ``analog_in_data_ts`` when available.
+        - A short frame (an enabled channel had no valid sample that
+          tick) with an ``analog_in_data_mask`` that fits gives one
+          ``Sample`` holding only the channels the mask names (#308).
+          One it cannot place is dropped and counted in
+          :attr:`short_frames_dropped`.
         """
         values = list(getattr(message, "analog_in_data_float", None) or [])
         if not values:
