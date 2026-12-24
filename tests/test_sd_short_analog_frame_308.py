@@ -314,3 +314,21 @@ def test_a_one_channel_numpy_list_naming_channel_0_is_kept() -> None:
     data = _log(_frame(1000, [100]), _frame(1010, [101]))
     _, entries, _ = _parse(data, dataclasses.replace(_options(), analog_channels=np.array([0])))
     assert [e.analog_channels for e in entries] == [(0,), (0,)]
+
+
+@pytest.mark.parametrize("set_later", [False, True])
+def test_a_one_shot_channel_list_is_read_once_and_reused_across_parses(set_later) -> None:
+    # Audit round 7: the list was read inside each parse, so a reused one-shot
+    # iterable was empty the second time and that parse named nothing.
+    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301]))
+    if set_later:
+        options = _options()
+        options.analog_channels = map(int, "0,5,7".split(","))
+    else:
+        options = dataclasses.replace(_options(), analog_channels=map(int, "0,5,7".split(",")))
+    first = _parse(data, options)
+    second = _parse(data, options)
+    for session, entries, _ in (first, second):
+        assert [e.analog_channels for e in entries] == [(0, 5, 7)]
+        assert session.rows_skipped == 1
+    assert [e.analog_values for e in first[1]] == [e.analog_values for e in second[1]]

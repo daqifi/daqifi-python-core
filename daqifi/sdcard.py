@@ -973,8 +973,20 @@ class SdCardParseOptions:
     # the firmware packs them (the enabled channels, ascending). The log
     # doesn't record them, so without this calibration and range are applied
     # by position and entries carry analog_channels=None. CSV and JSON logs
-    # name their channels and ignore this.
+    # name their channels and ignore this. Stored as a tuple, or None when
+    # empty, whenever it is set (see __setattr__).
     analog_channels: Optional[Sequence[int]] = None
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Read analog_channels once, when it is set (at construction or
+        # later; the options are mutable on purpose), not at each parse: a
+        # one-shot iterable read per parse is empty on the second parse,
+        # which then silently names nothing (#308). An empty list names
+        # nothing, as None does (daqifi-core: channelNumbers is
+        # { Count: > 0 }).
+        if name == "analog_channels" and value is not None:
+            value = tuple(value) or None
+        super().__setattr__(name, value)
 
 
 @dataclass(frozen=True)
