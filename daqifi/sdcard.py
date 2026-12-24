@@ -2080,8 +2080,10 @@ def _resolve_entry_channels(
     - No mask: a frame with fewer values than ``named`` is short and is not
       known (firmware before 3.10.0 says nothing about which channel is
       missing). With nothing named, a full frame's size is not known, so the
-      frame is read by position (reading the channel list from the file's
-      header is #290). More values than named is the caller's list being
+      frame is read by position. Firmware before 3.10.0 writes neither a
+      mask nor the header's channel list (field 22, #290), so for its logs
+      only the caller's list can catch a short frame. More values than
+      named is the caller's list being
       wrong; the caller warns about it as before.
     - A mask that fits: each value goes to the channel at its position,
       ``named[position]``, or the position itself when nothing names them,

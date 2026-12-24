@@ -147,8 +147,9 @@ def test_unmasked_short_frame_with_nothing_else_in_it_yields_no_entry_and_the_cl
 
 def test_unmasked_frames_when_nothing_names_the_channels_are_read_by_position() -> None:
     # How many values a full frame holds is not known here, so no frame can be
-    # called short (daqifi-core reads these by position too). Reading the
-    # channel list from the file's header is #290. Round 2 and 3 of the audit
+    # called short (daqifi-core reads these by position too). Firmware before
+    # 3.10.0 writes no header channel list either (#290 reads it from
+    # 3.10.0 on), so only the caller's list catches it. Round 2 and 3 of the audit
     # judged frames against the log's widest frame instead; round 4 showed
     # that one damaged frame then drops every good one.
     data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [101, 201]))

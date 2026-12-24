@@ -46,9 +46,10 @@ aims to follow [Semantic Versioning](https://semver.org/).
     once. The warning also gives the counts, since an `analog_channels`
     list longer than the log's frames makes every frame look short.
     Without `analog_channels` and without a mask, a frame cannot be told
-    short and is read by position, as before: on firmware before 3.10.0,
-    pass `analog_channels` to catch short frames (reading the channel list
-    from the file's header is #290). For a masked short frame in a log
+    short and is read by position, as before. Firmware before 3.10.0
+    writes neither the mask nor the header's channel list, so for its logs
+    pass `analog_channels` to catch short frames: it is the only source of
+    the channel count. For a masked short frame in a log
     whose channels nothing names, `SdCardLogEntry.analog_channels` gives
     the values' enabled-channel positions, not channel numbers.
   - `StreamManager` (behind `NyquistDevice` streaming) dropped every short
