@@ -14,6 +14,7 @@ import time
 
 from ._internal import scpi, scpi_commands
 from ._internal.scpi import check_setter_response
+from ._internal.sd_manifest import without_paired_manifests
 from .channels import (
     AnalogOutputChannel,
     AnalogInputChannel,
@@ -1122,7 +1123,12 @@ class NyquistDevice:
             directory: Optional directory path (default: root/DAQiFi)
 
         Returns:
-            List of file paths
+            List of file paths. A firmware manifest (``<recording>.mfst``,
+            v3.10.0 and later) is left out while its recording, or a part of
+            it, is listed; one whose recording is gone is listed, since it
+            stops a new recording of that name. A left-out manifest can still
+            be downloaded or deleted by its path, and
+            :meth:`sd_get_file_size` still knows its size (#302).
 
         Example:
             files = device.sd_list_files()
@@ -1218,7 +1224,7 @@ class NyquistDevice:
         with self._file_sizes_lock:
             if self._file_sizes_generation == generation_at_entry:
                 self._file_sizes = sizes
-        return files
+        return without_paired_manifests(files)
 
     def sd_get_file_size(self, filename: str) -> int:
         """Get cached file size from last LIST command (0 if the file wasn't

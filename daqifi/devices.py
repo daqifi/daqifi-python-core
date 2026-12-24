@@ -24,6 +24,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from itertools import takewhile
+from operator import attrgetter
 from typing import IO, Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 _log = logging.getLogger(__name__)
@@ -43,6 +44,7 @@ from ._internal.comm import (
 )
 from ._internal.scpi import ChannelDirection, ConnectionStatus, DeviceState, StreamInterface
 from ._internal import scpi_commands
+from ._internal.sd_manifest import without_paired_manifests
 from .channels import ChannelsPopulatedEventArgs
 from .communication import (
     LineBasedMessageParser,
@@ -3117,8 +3119,14 @@ class DaqifiStreamingDevice(DaqifiDevice):
         Returns the cached :class:`SdCardFileInfo` records from the last
         :meth:`get_sd_card_files` (or :meth:`delete_sd_card_file`,
         which re-LISTs after the delete). Empty before the first call.
+
+        A firmware manifest (``<recording>.mfst``, v3.10.0 and later) is left
+        out while its recording, or a part of it, is listed; one whose
+        recording is gone is listed, since it stops a new recording of that
+        name. A left-out manifest can still be downloaded or deleted by its
+        listed path (#302).
         """
-        return tuple(self._sd_card_files)
+        return tuple(without_paired_manifests(self._sd_card_files, attrgetter("path")))
 
     # ---- SD card facade (SdCardOperations Protocol impl) -----------------
     #
@@ -3624,7 +3632,14 @@ class DaqifiStreamingDevice(DaqifiDevice):
     def get_sd_card_files(self) -> Sequence[SdCardFileInfo]:
         """Fetch + return the SD-card file listing (and refresh the cache).
         Stops any stream and doesn't resume it (see
-        :meth:`_stop_streaming_for_sd`)."""
+        :meth:`_stop_streaming_for_sd`).
+
+        A firmware manifest (``<recording>.mfst``, v3.10.0 and later) is left
+        out while its recording, or a part of it, is listed; one whose
+        recording is gone is listed, since it stops a new recording of that
+        name. A left-out manifest can still be downloaded or deleted by its
+        listed path (#302).
+        """
         if not self.is_connected:
             raise DeviceNotConnectedError()
         self._ensure_sd_transfer_supported()
@@ -3668,7 +3683,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
 
         self._sd_card_files = files
         self._sd_listing_generation = generation
-        return tuple(files)
+        return tuple(without_paired_manifests(files, attrgetter("path")))
 
     @_exclusive_sd_operation
     def download_sd_card_file(

@@ -1536,7 +1536,8 @@ class SdCardOperations(Protocol):
 
     @property
     def sd_card_files(self) -> Sequence[SdCardFileInfo]:
-        """Most recently retrieved file listing.
+        """Most recently retrieved file listing, without the manifests
+        :meth:`get_sd_card_files` leaves out.
 
         Read-only sequence — implementations should return a tuple or
         an immutable view rather than a live list.
@@ -1545,6 +1546,10 @@ class SdCardOperations(Protocol):
 
     def get_sd_card_files(self) -> Sequence[SdCardFileInfo]:
         """Fetch and return the current list of files on the SD card.
+
+        A firmware manifest (``<recording>.mfst``) is left out while its
+        recording, or a part of it, is listed, and still works by its path
+        (#302).
 
         Raises:
             RuntimeError: if the device is not connected.

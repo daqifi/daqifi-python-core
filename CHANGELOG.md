@@ -6,6 +6,25 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+<!-- #302 goes in the release after 0.3.0: when 0.3.0's section is cut from
+     Unreleased, this entry stays here. -->
+### Changed (after 0.3.0)
+- **SD listings leave out a firmware manifest while its recording is
+  listed** (#302). Firmware v3.10.0 writes `<recording>.mfst` next to each
+  SD recording, and the listing returned it as one more log file, which
+  `SdCardFileParserFactory` cannot parse (`ValueError`). Now
+  `DaqifiStreamingDevice.get_sd_card_files()`, `sd_card_files` and
+  `NyquistDevice.sd_list_files()` leave it out while its recording, or a
+  part of it (`exp-1.csv`, or a part in a `P001/` folder), is listed. A
+  manifest whose recording is gone is still listed, because the firmware
+  refuses a new recording of that name while it is there. A left-out
+  manifest still works by its listed path: it can be downloaded or deleted,
+  and `sd_get_file_size()` knows its size. The pairing is by name, as in
+  daqifi-core (daqifi/daqifi-core#1325), with case ignored.
+  Deleting a recording does not yet delete its manifest (still #302). Until
+  it does, the leftover manifest is listed after the delete, and
+  `overwrite=True` reuses the name.
+
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders
   (#287). On `DaqifiStreamingDevice`, `download_sd_card_file` and
