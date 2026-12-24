@@ -23,7 +23,11 @@ aims to follow [Semantic Versioning](https://semver.org/).
   deletes it by its path; `DaqifiStreamingDevice.delete_sd_card_file()`
   deletes it by its file name (`exp.csv.mfst`), like any file in the log
   directory. The pairing is by name, as in daqifi-core
-  (daqifi/daqifi-core#1325), with case ignored.
+  (daqifi/daqifi-core#1325), with case ignored. A part number follows the
+  firmware's own rule (1 to 10063, no leading zero, ahead of the name's last
+  dot), which is narrower than daqifi-core's, so a name such as
+  `run-20261101.csv` is not taken for a part and cannot hide an orphan
+  manifest.
   Deleting a recording does not yet delete its manifest (still #302). Until
   it does, the leftover manifest is listed after the delete, and
   `overwrite=True` reuses the name. **A loop that deletes every listed file

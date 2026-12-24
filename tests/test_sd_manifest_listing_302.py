@@ -67,6 +67,13 @@ def test_the_places_a_files_manifest_can_be_are_nearest_first() -> None:
         (["DAQiFi/my.run-1.csv", "DAQiFi/my.run.csv.mfst"], ["DAQiFi/my.run-1.csv"]),
         (["DAQiFi/exp-1.tar.gz", "DAQiFi/exp.tar.gz.mfst"], ["DAQiFi/exp-1.tar.gz", "DAQiFi/exp.tar.gz.mfst"]),
         (["DAQiFi/-1.csv", "DAQiFi/.csv.mfst"], ["DAQiFi/-1.csv", "DAQiFi/.csv.mfst"]),
+        # The firmware's part numbers run from 1 to 10063 (audit round 2).
+        (["DAQiFi/run-10063.csv", "DAQiFi/run.csv.mfst"], ["DAQiFi/run-10063.csv"]),
+        (["DAQiFi/run-10064.csv", "DAQiFi/run.csv.mfst"], ["DAQiFi/run-10064.csv", "DAQiFi/run.csv.mfst"]),
+        (["DAQiFi/run-20261101.csv", "DAQiFi/run.csv.mfst"], ["DAQiFi/run-20261101.csv", "DAQiFi/run.csv.mfst"]),
+        # The number runs up to the last dot, or to the end with no dot.
+        (["DAQiFi/data.backup-1", "DAQiFi/data.backup.mfst"], ["DAQiFi/data.backup-1", "DAQiFi/data.backup.mfst"]),
+        (["DAQiFi/exp-1", "DAQiFi/exp.mfst"], ["DAQiFi/exp-1"]),
     ],
 )
 def test_a_manifest_is_left_out_while_its_recording_is_listed(listing, shown) -> None:

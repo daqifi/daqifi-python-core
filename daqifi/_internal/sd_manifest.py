@@ -23,8 +23,10 @@ T = TypeVar("T")
 _EXTENSION = ".mfst"
 
 _BUCKET_FOLDER = re.compile(r"^(.*/)?P[0-9]{3}/([^/]+)$", re.IGNORECASE)
-# A part's name: the recording's, with -N ahead of the extension.
-_PART_NUMBER = re.compile(r"^(.*[^/])-[1-9][0-9]*(\.[^./]*)?$")
+
+# The highest part index a recording can have: the firmware's
+# SDMANIFEST_PART_INDEX_MAX (Util/SdManifest.h).
+_PART_INDEX_MAX = 10063
 
 
 def _key(path: str) -> str:
@@ -42,7 +44,7 @@ def possible_paths(path: str) -> List[str]:
     manifest."""
     if is_manifest_name(path):
         return []
-    recording = _PART_NUMBER.sub(r"\1\2", path)
+    recording = _recording_of_part(path)
     out: List[str] = []
     for candidate in (path, _without_bucket_folder(path), recording,
                       _without_bucket_folder(recording)):
@@ -68,6 +70,29 @@ def without_paired_manifests(
                 paired.add(_key(candidate))
                 break
     return [f for f in files if _key(path(f)) not in paired]
+
+
+def _recording_of_part(path: str) -> str:
+    """The recording ``path`` is a part of, or ``path`` when it is not a part.
+
+    A part's name is its recording's with ``-N`` ahead of the extension. This
+    follows the firmware's own rule (Util/SdPartScan.h and
+    SdManifest_ParsePartIndexDigits): the extension starts at the name's last
+    dot, and N is digits only, with no leading zero, from 1 to 10063. It is
+    narrower than daqifi-core's pattern, so a name such as
+    ``run-20261101.csv`` is not taken for a part, and an orphan manifest it
+    would hide stays listed. As in daqifi-core, a part's stem is never empty.
+    """
+    cut = path.rfind("/") + 1
+    folder, leaf = path[:cut], path[cut:]
+    dot = leaf.rfind(".")
+    stem, ext = (leaf[:dot], leaf[dot:]) if dot != -1 else (leaf, "")
+    dash = stem.rfind("-")
+    digits = stem[dash + 1:]
+    if (dash < 1 or not digits.isascii() or not digits.isdigit()
+            or digits[0] == "0" or int(digits) > _PART_INDEX_MAX):
+        return path
+    return folder + stem[:dash] + ext
 
 
 def _without_bucket_folder(path: str) -> str:
