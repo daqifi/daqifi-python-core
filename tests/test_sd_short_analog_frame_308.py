@@ -298,7 +298,7 @@ def test_an_empty_channel_list_names_nothing() -> None:
 def test_the_channel_list_is_tested_after_it_is_converted(make, expected) -> None:
     # Audit round 6: the empty-list check ran on the caller's own object.
     if make == "numpy":
-        import numpy as np
+        np = pytest.importorskip("numpy")
 
         make = lambda: np.array([0, 5, 7])  # noqa: E731
     data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301], mask=0b110))
@@ -309,7 +309,7 @@ def test_the_channel_list_is_tested_after_it_is_converted(make, expected) -> Non
 
 
 def test_a_one_channel_numpy_list_naming_channel_0_is_kept() -> None:
-    import numpy as np
+    np = pytest.importorskip("numpy")
 
     data = _log(_frame(1000, [100]), _frame(1010, [101]))
     _, entries, _ = _parse(data, dataclasses.replace(_options(), analog_channels=np.array([0])))
@@ -332,3 +332,19 @@ def test_a_one_shot_channel_list_is_read_once_and_reused_across_parses(set_later
         assert [e.analog_channels for e in entries] == [(0, 5, 7)]
         assert session.rows_skipped == 1
     assert [e.analog_values for e in first[1]] == [e.analog_values for e in second[1]]
+
+
+def test_a_channel_list_edited_in_place_is_read_as_it_is_at_parse_time() -> None:
+    # Audit round 8: the options are mutable on purpose; round 7's snapshot on
+    # assignment made an in-place edit raise or leave a stale list.
+    channels = [0, 5, 7, 9]
+    options = dataclasses.replace(_options(), analog_channels=channels)
+    channels.remove(9)
+    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301], mask=0b110))
+    session, entries, _ = _parse(data, options)
+    assert [e.analog_channels for e in entries] == [(0, 5, 7), (5, 7)]
+    assert session.rows_skipped == 0
+    assert options.analog_channels is channels
+    empty = dataclasses.replace(_options(), analog_channels=[])
+    empty.analog_channels.append(0)
+    assert empty.analog_channels == [0]

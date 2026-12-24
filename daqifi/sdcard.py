@@ -973,20 +973,8 @@ class SdCardParseOptions:
     # the firmware packs them (the enabled channels, ascending). The log
     # doesn't record them, so without this calibration and range are applied
     # by position and entries carry analog_channels=None. CSV and JSON logs
-    # name their channels and ignore this. Stored as a tuple, or None when
-    # empty, whenever it is set (see __setattr__).
+    # name their channels and ignore this.
     analog_channels: Optional[Sequence[int]] = None
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        # Read analog_channels once, when it is set (at construction or
-        # later; the options are mutable on purpose), not at each parse: a
-        # one-shot iterable read per parse is empty on the second parse,
-        # which then silently names nothing (#308). An empty list names
-        # nothing, as None does (daqifi-core: channelNumbers is
-        # { Count: > 0 }).
-        if name == "analog_channels" and value is not None:
-            value = tuple(value) or None
-        super().__setattr__(name, value)
 
 
 @dataclass(frozen=True)
@@ -2369,13 +2357,20 @@ class SdCardFileParser:
         )
         # The generator counts the samples it leaves out on the session
         # (rows_skipped, #308), so it is made once the session exists.
+        channels = options.analog_channels
+        if channels is not None and iter(channels) is channels:
+            # A one-shot iterator (a list, tuple or array is read afresh by
+            # each parse): read it once and keep what it held, so the next
+            # parse with these options sees the same channels, not an empty
+            # one (#308).
+            channels = options.analog_channels = tuple(channels)
         session.samples = _produce_samples(
             all_messages,
             stream_start_index,
             file_created_date,
             tick_period,
             config,
-            options.analog_channels,
+            channels,
             session,
         )
         return session
