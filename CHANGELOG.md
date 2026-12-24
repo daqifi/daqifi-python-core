@@ -64,10 +64,13 @@ aims to follow [Semantic Versioning](https://semver.org/).
   reply window, and the echo setter and the metadata query wait for
   `stop_session()`. Any error a probe query, a refusal (`**ERROR`,
   `-113,"..."` or unquoted `-113,...`, matched or late), a refused first
-  `*IDN?` or bytes heard unasked may have queued is popped before
+  `*IDN?` (matched late, or its reply lost entirely, also when the session
+  defers the setup), bytes heard unasked or a `verify` callback's reply
+  that `connect()` discarded unread may have queued is popped before
   `connect()` returns. A `stop_session()` that cannot confirm its stop, or
   fails or is interrupted while sending it, leaves `session_active`
-  `None`. The identity is always a whole
+  `None`; it forgets the cached SD file sizes on every exit, a raise
+  included. The identity is always a whole
   `DAQiFi,<model>,<serial>,<version>` line whose terminator was received.
   Residuals: a reply to `verify` more than 1.2 s late can be read as the
   interface, so a stream to another transport is taken for one to this

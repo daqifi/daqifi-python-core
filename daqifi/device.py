@@ -645,7 +645,9 @@ class NyquistDevice:
         the state (``*IDN?;:STATus:OPERation:CONDition?``, see
         :meth:`connect`) after that silence. When the stop
         is not confirmed, :attr:`session_active` is None (unknown); when
-        the port keeps pouring, True.
+        the port keeps pouring, True. Cached SD file sizes are forgotten on
+        every exit, a raise included: once the STOP may have gone out, a
+        recording may have changed the card.
 
         Do not use it to stop a stream this object started with
         :meth:`create_stream`: call that manager's ``stop()``, which also
