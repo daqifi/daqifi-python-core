@@ -114,6 +114,11 @@ aims to follow [Semantic Versioning](https://semver.org/).
   - `SYSTem:ERRor?` replies more than about 1.1 s late, during the pop at
     the end of `connect()`, can make the next setter the board refused
     read as a success.
+  Pending acceptance (not yet accepted):
+  - A `verify` refusal that arrives after `connect()` has returned
+    (measured: 3.0 s after `verify` returned, on an idle board) is not
+    popped, and the next setter's error check reads it. `connect()`
+    cannot pop an error whose reply has not arrived.
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
   refuses the start, instead of returning as if logging had begun. It clears
   the error queue first with `*CLS` (which also clears the event status

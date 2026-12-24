@@ -367,6 +367,14 @@ class NyquistDevice:
                   during the pop at the end of connect(), can make the
                   next setter the board refused read as a success.
 
+                Pending acceptance (not yet accepted):
+
+                - A `verify` refusal that arrives after connect() has
+                  returned (measured: 3.0 s after `verify` returned, on
+                  an idle board) is not popped, and the next setter's
+                  error check reads it. connect() cannot pop an error
+                  whose reply has not arrived.
+
         Returns:
             Connected NyquistDevice instance
 
