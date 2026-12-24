@@ -5,6 +5,7 @@ gives up before the file's end-of-file marker, the rest of that file is still
 coming, and on the same object the next download used to read it as its own
 file, with no error.
 """
+import pickle
 import time
 
 import pytest
@@ -19,10 +20,12 @@ OLD = b"OLD-" * 2000
 
 class _InOrderBoard:
     """Answers each GET after the previous answer has been sent in full. The
-    files named in ``slow`` send half at once and the rest ``delay_s`` later."""
+    files named in ``slow`` send half at once and the rest ``delay_s`` later.
+    A name in ``replies`` is answered with exactly those bytes instead."""
 
-    def __init__(self, files, slow=(), delay_s=0.6):
+    def __init__(self, files, slow=(), delay_s=0.6, replies=None):
         self.files, self.slow, self.delay_s = files, set(slow), delay_s
+        self.replies = replies or {}
         self.timeline = []  # (due, bytes)
         self.written = []
         self.out_waiting = 0
@@ -32,7 +35,7 @@ class _InOrderBoard:
     def write(self, data):
         self.written.append(bytes(data))
         name = bytes(data).decode().split('"')[1]
-        body = self.files[name] + MARKER
+        body = self.replies[name] if name in self.replies else self.files[name] + MARKER
         start = max([due for due, _ in self.timeline] + [time.monotonic()])
         if name in self.slow:
             half = len(body) // 2
@@ -133,3 +136,85 @@ def test_the_other_sd_calls_are_refused_too_and_send_nothing(call, args) -> None
     with pytest.raises(SdCardBusyException, match=r"Reconnect the device \(connect\(\) again\)"):
         getattr(device, call)(*args)
     assert len(board.written) == sent
+
+
+# ---- what clears the state (audit round 2) --------------------------------
+
+# The firmware's refusals of a GET, sent before any of the file and without
+# an end-of-file marker (SCPI_StorageSDGetData).
+REFUSALS = [
+    b"\r\nError !! Please Enabled SD Card\r\n",
+    b"\r\nError !! No SD Card Detected\r\n",
+    b'**ERROR: -200, "Execution error"\r\n',
+]
+
+
+@pytest.mark.parametrize("reply", REFUSALS, ids=["sd-off", "no-card", "scpi-error"])
+def test_a_refused_get_does_not_block_the_remedy(reply) -> None:
+    board = _InOrderBoard({"a.bin": b"AAAA"}, replies={"off.bin": reply})
+    device = _device(board)
+    with pytest.raises(TimeoutError):
+        device.sd_get_file("off.bin", timeout=0.2)  # as before: no marker comes
+    device._comm.send_command_with_error = lambda *a, **k: (True, None)
+    device.sd_enable(True)  # the remedy is not refused
+    assert _get(device, "sd_get_file_binary", "a.bin", timeout=2.0) == b"AAAA"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        b"\r\nError !! Please Enabled",          # a line not yet ended
+        REFUSALS[0] + b"OLD-ROW,1\r\n",          # something besides the refusal
+        b"OLD-ROW,1\r\n",
+        b"error,3\r\n",                          # a row that starts like an error
+        b"\r\n",                                  # only a line end
+        b"",                                      # nothing at all
+    ],
+)
+def test_anything_but_a_whole_refusal_still_blocks(reply) -> None:
+    board = _InOrderBoard({"a.bin": b"AAAA"}, replies={"x.bin": reply})
+    device = _device(board)
+    with pytest.raises(TimeoutError):
+        device.sd_get_file("x.bin", timeout=0.2)
+    with pytest.raises(SdCardBusyException):
+        device.sd_get_file("a.bin", timeout=2.0)
+
+
+def test_a_download_that_returns_its_file_does_not_block_the_next() -> None:
+    # The read loop's documented latency case: the content is the echo's
+    # prefix and the name starts with the marker, so the loop waits out the
+    # timeout and the receiver then finds the end. The file came in full.
+    name = "__END_OF_FILE__x.bin"
+    content = b'SYSTem:STORage:SD:GET "'
+    board = _InOrderBoard(
+        {"a.bin": b"AAAA"}, replies={name: content + b"__END_OF_FILE__"}
+    )
+    device = _device(board)
+    assert device.sd_get_file_binary(name, timeout=0.3) == content
+    assert _get(device, "sd_get_file_binary", "a.bin", timeout=2.0) == b"AAAA"
+
+
+def test_a_name_that_cannot_be_sent_does_not_block_the_next() -> None:
+    board = _InOrderBoard({"a.bin": b"AAAA"})
+    device = _device(board)
+    with pytest.raises(UnicodeEncodeError):
+        device.sd_get_file("\u00e9t\u00e9.bin", timeout=1.0)
+    assert board.written == []
+    assert _get(device, "sd_get_file_binary", "a.bin", timeout=2.0) == b"AAAA"
+
+
+def test_the_message_survives_pickling() -> None:
+    e = pickle.loads(pickle.dumps(SdCardBusyException(("x",), "-200", message="Reconnect.")))
+    assert str(e) == "Reconnect."
+    assert e.raw_device_response == ("x",) and e.last_scpi_error == "-200"
+
+
+@pytest.mark.parametrize(
+    "reply, refused",
+    [(r, True) for r in REFUSALS]
+    + [(b"", False), (b"\r\n", False), (b"\r\nError !! Please", False), (b"error,3\r\n", False)],
+)
+def test_what_counts_as_a_refusal(reply, refused) -> None:
+    from daqifi.device import _is_sd_get_refusal
+
+    assert _is_sd_get_refusal(reply) is refused

@@ -123,6 +123,27 @@ def _frame_has_metadata_fields(data: Any) -> bool:
     return False
 
 
+
+def _is_sd_get_refusal(reply: bytes) -> bool:
+    """Whether ``reply``, all a device sent after an ``SD:GET``'s echo, is
+    only its refusal of the command, so no file is coming (#268).
+
+    The firmware refuses a GET before sending any of the file, and without
+    an end-of-file marker: ``Error !! Please Enabled SD Card`` with SD
+    storage off, ``Error !! No SD Card Detected`` with no card, and a
+    ``**ERROR: ...`` line when it is busy, in standby, or the name or
+    parameters are invalid (``SCPI_StorageSDGetData``). Each ends with a line
+    end. Anything else, or a line not yet ended, may be a file arriving.
+    """
+    text = reply.decode("ascii", errors="replace")
+    if not text.strip() or not text.endswith("\n"):
+        return False
+    return all(
+        line.startswith(("Error !!", "**ERROR"))
+        for line in (raw.strip() for raw in text.splitlines())
+        if line
+    )
+
 class NyquistDevice:
     """
     Main controller for DAQiFi Nyquist devices.
@@ -1452,11 +1473,14 @@ class NyquistDevice:
         refuses further downloads, as daqifi-core does after a download it
         abandoned: reconnect (``connect()`` gives a new object). The state is set
         before the write, because a write that fails part-way may still have
-        sent the command.
+        sent the command. It is cleared when the response ends: at its
+        marker, or when all the device sent was its refusal of the command
+        (:func:`_is_sd_get_refusal`).
         """
         self._refuse_while_sd_get_unfinished("download")
+        data = (cmd + "\r").encode("ascii")  # before the state: may raise
         self._sd_get_unfinished = True
-        self._comm._serial.write((cmd + "\r").encode("ascii"))
+        self._comm._serial.write(data)
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
         drain_output_bounded(
             self._comm._serial,
@@ -1585,6 +1609,9 @@ class NyquistDevice:
                 break
             if not pending:
                 time.sleep(0.01)
+        else:
+            if head is not None and _is_sd_get_refusal(bytes(out[head:])):
+                self._sd_get_unfinished = False  # refused: no file is coming (#268)
         return bytes(out)
 
 
@@ -1669,6 +1696,9 @@ class NyquistDevice:
             preamble=cmd.encode("ascii"),
             eof_only=True,
         )
+        # The receiver found the end, also when the read loop above did not
+        # (its documented latency case), so nothing more is coming.
+        self._sd_get_unfinished = False
         return destination.getvalue()
 
 

@@ -20,12 +20,16 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `sd_enable`, `sd_format`, `sd_set_logging`, `sd_benchmark`) with
   `SdCardBusyException`, sending nothing: reconnect (`connect()` again),
   then repeat the call. This follows daqifi-core after a download it
-  abandoned. Other queries on the same object are not refused and can still
+  abandoned, for `NyquistDevice` only (`DaqifiStreamingDevice` is #315). A
+  GET the device refused (SD storage off, no card, busy, a bad name: its
+  `Error !!` or `**ERROR` line and nothing else) still times out as
+  before, but sends no file, so it does not block the remedy, such as
+  `sd_enable(True)`. Other queries on the same object are not refused and can still
   read the old file's bytes as their reply until it has all arrived (still
   #268): measured with an in-order fake board, a plain `*IDN?` after a
   timed-out download returned the old file's rows. **Reconnect after a
   timed-out download** before using the object for anything else.
-  `SdCardBusyException` takes an optional `message`.
+  `SdCardBusyException` takes an optional `message`, kept when pickled.
 
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders

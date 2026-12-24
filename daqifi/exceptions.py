@@ -304,6 +304,14 @@ class SdCardBusyException(SdCardOperationException):
             last_scpi_error,
         )
 
+    def __reduce__(self):
+        # Pickle (multiprocessing) rebuilds from these, the message included.
+        return (
+            type(self),
+            (self.raw_device_response, self.last_scpi_error, str(self)),
+            self.__dict__,
+        )
+
 
 class SdCardFilesystemException(SdCardOperationException):
     """Raised when the device's SD card filesystem cannot satisfy a
