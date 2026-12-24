@@ -297,9 +297,9 @@ class SdCardBusyException(SdCardOperationException):
     for future firmware error-marker mappings.
     """
 
-    def __init__(self, raw_device_response, last_scpi_error=None):
+    def __init__(self, raw_device_response, last_scpi_error=None, message=None):
         super().__init__(
-            "The SD card is busy and cannot complete the requested operation.",
+            message or "The SD card is busy and cannot complete the requested operation.",
             raw_device_response,
             last_scpi_error,
         )

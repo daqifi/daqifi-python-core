@@ -161,6 +161,9 @@ class NyquistDevice:
             baudrate: Serial baud rate (default 115200)
         """
         self._comm = SerialInterface(port, baudrate)
+        # #268: an SD:GET went out whose end-of-file marker was not read, so
+        # the rest of that file may still be arriving. See _send_sd_get.
+        self._sd_get_unfinished = False
         self._variant = BoardVariant.UNKNOWN
         self._device_info: Dict[str, Any] = {}
         self._connected = False
@@ -1331,6 +1334,10 @@ class NyquistDevice:
         Raises:
             TimeoutError: no ``__END_OF_FILE__`` arrived within ``timeout``.
             RuntimeError: the serial port is not open.
+            SdCardBusyException: an earlier download on this object did not
+                finish, so the rest of that file may still be arriving and
+                would be read as this one (#268). Nothing is sent. Reconnect
+                before downloading again.
 
         ⚠ Does NOT raise ``SdCardTransferErrorException``. A file may
         legitimately contain ``__TRANSFER_ERROR__``, so this path stopped
@@ -1348,12 +1355,7 @@ class NyquistDevice:
 
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
-        cmd_bytes = (cmd + "\r").encode('ascii')
-        self._comm._serial.write(cmd_bytes)
-        # #263: bounded, no flush(); a stall raises SerialTimeoutException.
-        drain_output_bounded(
-            self._comm._serial,
-            getattr(self._comm, "send_drain_timeout", SEND_DRAIN_TIMEOUT_S))
+        self._send_sd_get(cmd)
 
         # ⛔ SAME RECEIVE AS THE BINARY SIBLING, and the sweeps that used to
         # be here are gone with it. This path removed the command text, the
@@ -1399,6 +1401,8 @@ class NyquistDevice:
         Raises:
             TimeoutError: If __END_OF_FILE__ marker not received within timeout
             RuntimeError: If serial port not open
+            SdCardBusyException: an earlier download on this object did not
+                finish (see :meth:`sd_get_file`, #268)
 
         ⚠ Does NOT raise ``SdCardTransferErrorException`` -- see
         :meth:`sd_get_file`.
@@ -1416,14 +1420,39 @@ class NyquistDevice:
 
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
-        cmd_bytes = (cmd + "\r").encode('ascii')
-        self._comm._serial.write(cmd_bytes)
+        self._send_sd_get(cmd)
+
+        return self._receive_sd_file(filename, cmd, timeout, idle_reset=False)
+
+    def _send_sd_get(self, cmd: str) -> None:
+        """Write an ``SD:GET``, unless an earlier one is still owed its end.
+
+        A download that ends without its end-of-file marker (a timeout, a
+        read error, an interrupt) leaves the rest of that file arriving on
+        the port, and the next download would read it as its own file, with
+        no error (#268). So until a marker has been read, this object
+        refuses further downloads, as daqifi-core does after a download it
+        abandoned: reconnect (``connect()`` gives a new object). The state is set
+        before the write, because a write that fails part-way may still have
+        sent the command.
+        """
+        from .exceptions import SdCardBusyException
+        if self._sd_get_unfinished:
+            raise SdCardBusyException(
+                (),
+                message=(
+                    "An earlier SD card download on this connection did not "
+                    "finish, so the rest of that file may still be arriving "
+                    "and would be read as this one. Reconnect the device "
+                    "before downloading again."
+                ),
+            )
+        self._sd_get_unfinished = True
+        self._comm._serial.write((cmd + "\r").encode("ascii"))
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
         drain_output_bounded(
             self._comm._serial,
             getattr(self._comm, "send_drain_timeout", SEND_DRAIN_TIMEOUT_S))
-
-        return self._receive_sd_file(filename, cmd, timeout, idle_reset=False)
 
     def _read_sd_response(
         self, timeout: float, idle_reset: bool, echo: bytes = b"",
@@ -1544,6 +1573,7 @@ class NyquistDevice:
             if pending and idle_reset:
                 deadline = time.monotonic() + timeout
             if done:
+                self._sd_get_unfinished = False  # the response ended (#268)
                 break
             if not pending:
                 time.sleep(0.01)

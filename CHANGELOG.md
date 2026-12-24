@@ -6,6 +6,19 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+<!-- #268 goes in the release after 0.3.0: when 0.3.0's section is cut from
+     Unreleased, this entry stays here. -->
+### Fixed (after 0.3.0)
+- **A download after a timed-out one no longer returns the previous file's
+  bytes** (#268). When `NyquistDevice.sd_get_file()` or
+  `sd_get_file_binary()` ended without the file's end-of-file marker (a
+  timeout, a read error, an interrupt), the rest of that file kept arriving,
+  and the next download on the same object read it as its own file, with no
+  error. Now such a download leaves the object refusing further downloads
+  with `SdCardBusyException`, sending nothing, until the device is connected
+  again, as daqifi-core does after a download it abandoned.
+  `SdCardBusyException` takes an optional `message`.
+
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders
   (#287). On `DaqifiStreamingDevice`, `download_sd_card_file` and
