@@ -60,8 +60,15 @@ def test_field_numbers_match_firmware_contract() -> None:
     )] == [80, 81, 82, 83, 84, 85]
 
 
+# The firmware's own fields in 73-79 (DaqifiOutMessage.proto on firmware
+# main): analog_in_data_mask (#62, fw#1346) and digital_port_logged (fw#1377),
+# copied with python-core#308. Any other field there is a client one.
+_FIRMWARE_FIELDS_73_79 = {76: "analog_in_data_mask", 77: "digital_port_logged"}
+
+
 def test_no_client_field_squats_the_firmware_growth_range() -> None:
-    """73-79 are left for the firmware's timebase block to grow into."""
-    squatters = [f.name for f in DaqifiOutMessage.DESCRIPTOR.fields
-                 if 73 <= f.number <= 79]
-    assert squatters == []
+    """73-79 are left for the firmware to grow into: only fields the
+    firmware itself defines there may sit in that range."""
+    in_range = {f.number: f.name for f in DaqifiOutMessage.DESCRIPTOR.fields
+                if 73 <= f.number <= 79}
+    assert in_range == _FIRMWARE_FIELDS_73_79
