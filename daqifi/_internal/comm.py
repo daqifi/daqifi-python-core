@@ -1737,6 +1737,10 @@ class SerialInterface:
         self._may_have_errors = False
         # Within one probe: an anomaly was seen.
         self._anomaly_seen = False
+        # This open's verify callback left bytes that open() then discarded
+        # unread (or their count could not be read): they may have carried
+        # a refusal whose error is still queued (r10 #5).
+        self._verify_left_bytes = False
         # The serial in this open's first session-state reply; every later
         # one must carry it (#299 r10).
         self._board_serial: Optional[str] = None
@@ -1854,6 +1858,7 @@ class SerialInterface:
             write_timeout = self.timeout
         self.last_open_error = None
         self.session_bytes_at_open = 0
+        self._verify_left_bytes = False
         self.session_stopped_at_open = False
         self.session_condition_at_open = None
         self.session_active_at_open = False
@@ -1936,9 +1941,18 @@ class SerialInterface:
                     # unread (the rest of a reply, an echo, a prompt) must
                     # not be heard as a stream by the probe below.
                     try:
+                        # r10 #5: what is discarded unread may hold a
+                        # refusal of the callable's own query, so the probe
+                        # pops the queue (_settle_running_session). A count
+                        # that cannot be read counts as bytes.
+                        try:
+                            left = self._serial.in_waiting
+                        except (serial.SerialException, OSError):
+                            left = None
+                        self._verify_left_bytes = left != 0
                         self._serial.reset_input_buffer()
                     except (serial.SerialException, OSError):
-                        pass
+                        self._verify_left_bytes = True
             # Disable echo + prompt for the rest of the session.
             # A failed WRITE doesn't abort the connection — the existing
             # response-stripping fallbacks compensate; we just won't
@@ -2499,7 +2513,7 @@ class SerialInterface:
         self._board_serial = None
         verdict, count = self._listen()
         self.session_bytes_at_open = count
-        self._may_have_errors = count > 0
+        self._may_have_errors = count > 0 or self._verify_left_bytes
         session_bits = self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING
         stop = self.stop_running is True
         if verdict == "pouring":
