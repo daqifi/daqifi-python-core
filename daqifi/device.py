@@ -657,36 +657,42 @@ class NyquistDevice:
         if not self._connected:
             raise DAQiFiConnectionError("Not connected")
         try:
-            cond = self._comm.stop_running_session()
-        except BaseException as e:
-            # The STOP may have gone out: what was known before no longer
-            # holds (r8 #6), an interrupt included (r9 #10).
-            self._session_active = None
-            self._session_condition = None
-            if isinstance(e, Exception):
-                raise CommandError(f"Failed to stop the session: {e}") from e
-            raise
-        self._session_condition = cond
-        if self._comm.last_stop_left_port_pouring:
-            self._session_active = True
-            raise CommandError(
-                "STOP was sent but the stream did not stop: the port never "
-                "went quiet")
-        if cond is None:
-            # Review L4: no readable condition is not a confirmed stop, and
-            # whatever was known before the STOP no longer holds (r7 #6).
-            self._session_active = None
-            raise CommandError(
-                f"STOP was sent but {SESSION_STATE_QUERY} gave no "
-                "readable reply, so the stop is not confirmed")
-        if cond & (SerialInterface.OPER_COND_MEASURING
-                   | SerialInterface.OPER_COND_SD_LOGGING):
-            self._session_active = True
-            raise CommandError(
-                "the board still reports a session after STOP "
-                f"(condition {cond})")
-        self._session_active = False
-        self._forget_sd_file_sizes()   # a recording may have changed the card
+            try:
+                cond = self._comm.stop_running_session()
+            except BaseException as e:
+                # The STOP may have gone out: what was known before no longer
+                # holds (r8 #6), an interrupt included (r9 #10).
+                self._session_active = None
+                self._session_condition = None
+                if isinstance(e, Exception):
+                    raise CommandError(
+                        f"Failed to stop the session: {e}") from e
+                raise
+            self._session_condition = cond
+            if self._comm.last_stop_left_port_pouring:
+                self._session_active = True
+                raise CommandError(
+                    "STOP was sent but the stream did not stop: the port "
+                    "never went quiet")
+            if cond is None:
+                # Review L4: no readable condition is not a confirmed stop, and
+                # whatever was known before the STOP no longer holds (r7 #6).
+                self._session_active = None
+                raise CommandError(
+                    f"STOP was sent but {SESSION_STATE_QUERY} gave no "
+                    "readable reply, so the stop is not confirmed")
+            if cond & (SerialInterface.OPER_COND_MEASURING
+                       | SerialInterface.OPER_COND_SD_LOGGING):
+                self._session_active = True
+                raise CommandError(
+                    "the board still reports a session after STOP "
+                    f"(condition {cond})")
+            self._session_active = False
+        finally:
+            # On every exit, a raise included: once the STOP may have gone
+            # out, a recording may have changed the card, whether or not
+            # the stop could be confirmed (r10 #6, merge audit #7).
+            self._forget_sd_file_sizes()
         try:
             self.refresh_metadata(timeout=2.0)
             self._last_metadata_refresh_error = None
