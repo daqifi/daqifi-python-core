@@ -33,6 +33,7 @@ import pytest
 
 from daqifi._internal import comm as comm_mod
 from daqifi._internal.comm import (REPLY_ERRQ, REPLY_IDN, REPLY_INT,
+                                   REPLY_STATE, SESSION_STATE_QUERY,
                                    SerialInterface, classify_reply_window,
                                    identity_line, parse_oper_condition)
 from daqifi._internal.proto.DaqifiOutMessage_pb2 import DaqifiOutMessage
@@ -42,12 +43,20 @@ from daqifi.exceptions import ConnectionError as DAQiFiConnectionError
 from daqifi.exceptions import StreamRunningError
 
 STOP = b"SYSTem:STReam:STOP\r\n"
-COND = b"STATus:OPERation:CONDition?\r\n"
+COND = b"*IDN?;:STATus:OPERation:CONDition?\r\n"
 IFACE = b"SYSTem:STReam:INTerface?\r\n"
 ECHO = b"SYSTem:ECHO -1\r\n"
 ERRQ = b"SYSTem:ERRor?\r\n"
 IDN = b"*IDN?\r\n"
-IDN_LINE = "DAQiFi,Nq1,FAKESERIAL,01-02"
+IDN_LINE = "DAQiFi,Nq1,0123456789ABCDEF,01-02"
+#: The plain condition query, which the firmware answers too (a bare int).
+PLAIN_COND = b"STATus:OPERation:CONDition?\r\n"
+
+
+def state_reply(cond, idn=IDN_LINE):
+    """The board's reply to COND (#299 r10): its identity and condition on
+    one CRLF line, no space after the ';' (the shape read on hardware)."""
+    return b"%s;%d\r\n" % (idn.encode(), cond)
 CMD_ERROR = b'**ERROR: -113, "Undefined header"\r\n'
 CMD_ERROR_PLAIN = b'ERROR: -113, "Undefined header"\r\n'
 
@@ -182,13 +191,14 @@ class _Board:
             self._busy_until = self._polls + self.stop_hold_polls
             if self.stop_works:
                 self.usb_stream = self.sd_logging = self.measuring = False
-        elif line == COND.strip():
+        elif line in (COND.strip(), PLAIN_COND.strip()):
             if self.answers_cond in ("error", "error2"):
                 self._unknown()
             elif self.answers_cond:
                 cond = (16 if self.measuring else 0) | (
                     1024 if self.sd_logging else 0)
-                self._later(b"%d\r\n" % cond)
+                self._later(state_reply(cond) if line == COND.strip()
+                            else b"%d\r\n" % cond)
         elif line == IFACE.strip():
             if self.answers_cond in ("error", "error2"):
                 self._unknown()
@@ -1515,7 +1525,7 @@ class _TailAfterReply(_Board):
     def _handle(self, line):
         if line == COND.strip():
             self._line = line
-            self._rx += b"%d\r\n" % (16 if self.measuring else 0)
+            self._rx += state_reply(16 if self.measuring else 0)
             self._rx += self.FRAME[:-2]
             self._timed.append([time.monotonic() + 0.115, self.FRAME[-2:]])
             return
@@ -1557,7 +1567,7 @@ def test_r7_f5_an_unterminated_identity_fragment_is_not_the_identity(
         monkeypatch):
     """r6 #5: the *IDN? reply is cut after `01-`; only a line whose
     terminator arrived counts, so the version is 01-02, not 01-."""
-    board = _Board(split=(25, 20))
+    board = _Board(split=(31, 20))       # after `01-`
     dev, _ = _connect(monkeypatch, board)
     assert dev._device_info["idn"] == IDN_LINE
     assert dev.firmware_version == "01-02"
@@ -2145,14 +2155,14 @@ def test_r8_a_late_refusal_of_a_timed_out_read_is_popped(monkeypatch):
 
 
 class _WholeFrameAfterReply(_TailAfterReply):
-    """The condition reply, then a whole frame 50 ms later in one read. The
+    """The interface reply, then a whole frame 50 ms later in one read. The
     frame begins and ends with a line feed, so it splits into blank lines
     and one complete binary line with no rest left over."""
 
     def _handle(self, line):
-        if line == COND.strip():
+        if line == IFACE.strip():
             self._line = line
-            self._rx += b"%d\r\n" % (16 if self.measuring else 0)
+            self._rx += b"%d\r\n" % self.interface
             self._timed.append([time.monotonic() + 0.05, self.FRAME])
             return
         _Board._handle(self, line)
@@ -2161,11 +2171,13 @@ class _WholeFrameAfterReply(_TailAfterReply):
 def test_r8_a_whole_binary_line_after_a_clean_reply_is_an_anomaly(
         monkeypatch):
     """A complete line holding bytes no reply holds is stream data, not
-    filler: the read is UNKNOWN."""
+    filler: the interface read is UNKNOWN (r10: the frame follows the
+    interface reply, whose tail only _judge guards)."""
     assert _WholeFrameAfterReply.FRAME.endswith(b"\n")
     board = _WholeFrameAfterReply(measuring=True, interface=1)
     iface = _open(monkeypatch, board)
-    assert iface.session_condition_at_open is None
+    assert iface.session_condition_at_open == 16
+    assert iface.session_streaming_here_at_open is None
     assert STOP not in board.written
 
 
@@ -2233,8 +2245,8 @@ def test_r8_an_out_of_range_interface_is_unknown(monkeypatch):
 
 
 class _CondTerminatorLate(_Board):
-    """From the `nth` condition query on, a reply's digits arrive at once
-    but its line break is held back until the test sends it."""
+    """At the `nth` state query, the reply line arrives at once but its
+    line break is held back until the test sends it."""
 
     nth = 2
     seen = 0
@@ -2244,8 +2256,8 @@ class _CondTerminatorLate(_Board):
             self.seen += 1
             if self.seen == self.nth:
                 self._line = line
-                self._rx += b"%d" % ((16 if self.measuring else 0)
-                                    | (1024 if self.sd_logging else 0))
+                self._rx += state_reply((16 if self.measuring else 0)
+                                        | (1024 if self.sd_logging else 0))[:-2]
                 return
         super()._handle(line)
 
@@ -2253,7 +2265,7 @@ class _CondTerminatorLate(_Board):
 def test_r8_stop_session_keeps_the_part_of_an_owed_reply_already_read(
         monkeypatch):
     """r8 #7: a first stop_session() on a recording that ignores STOP reads
-    `1024` but never its line break, so it cannot confirm and raises. The
+    the state line (`...;1024`) but never its line break, so it cannot confirm and raises. The
     retry keeps that part across its own STOP and its new proof of
     silence: when the line break lands 3 s later, after the proof, it
     completes the owed reply, and the retry's own read confirms the stop."""
@@ -2340,16 +2352,15 @@ def test_r9_r8f3_a_late_plain_reply_never_confirms_an_ignored_stop(
     """r8 #3, the auditor's board: a plain query times out, its reply `1`
     comes 3.73 s after it, and the caller stops at once. The recording
     ignores STOP; the real condition reply is 0.42 s late. The late `1` is
-    the plain query's owed reply, never the condition: the stop is not
-    confirmed and stop_session() raises."""
+    never the condition (r10: it cannot have the state's shape): the stop
+    is not confirmed and stop_session() raises."""
     board = _SlowPlainReply(sd_logging=True, stop_works=False,
                             timed={COND.strip(): [0, 0.42]})
     dev, _ = _connect(monkeypatch, board)
     assert dev._comm.send_query("SYSTem:POWer:STATe?") == ""
-    with pytest.raises(CommandError, match="still reports a session"):
+    with pytest.raises(CommandError, match="not confirmed"):
         dev.stop_session()
-    assert dev.session_condition == 1024
-    assert dev.session_active is True
+    assert dev.session_active is None
     assert board.sd_logging is True
 
 
@@ -2458,15 +2469,435 @@ class _SilentLogQuery(_Board):
         super()._handle(line)
 
 
-def test_r9_an_unanswered_plain_query_stops_being_owed(monkeypatch):
-    """A plain query that is never answered is owed only for
-    SESSION_PLAIN_OWED_S from its write; after that a stop is confirmed as
-    usual instead of waiting on a reply that will not come."""
-    monkeypatch.setattr(SerialInterface, "SESSION_PLAIN_OWED_S", 0.5)
+def test_r9_an_unanswered_plain_query_never_blocks_a_stop(monkeypatch):
+    """A plain query that is never answered owes nothing (r10: no late
+    plain reply can have the state's shape), so a stop right after it is
+    confirmed as usual."""
     board = _SilentLogQuery(sd_logging=True)
     dev, _ = _connect(monkeypatch, board)
     assert dev._comm.send_query("SYSTem:LOG?") == ""
-    time.sleep(0.6)
     dev.stop_session()
     assert dev.session_active is False
     assert dev.session_condition == 0
+
+
+# ============================================== r10: r9 findings, one each
+
+class _TenMsClock:
+    """A deterministic clock: time.sleep() advances it, nothing else does.
+    Integer milliseconds, so deadlines land exactly (the auditor's 10 ms
+    polling clock)."""
+
+    def __init__(self):
+        self.ms = 0
+
+    def monotonic(self):
+        return self.ms / 1000.0
+
+    def sleep(self, seconds):
+        self.ms += max(1, round(seconds * 1000))
+
+
+def test_r10_r9f6_the_listen_polls_once_more_before_it_declares_silence(
+        monkeypatch):
+    """r9 #6, the auditor's board: verify leaves an interface query whose
+    reply `2` lands 1.195 s later, inside the 1.2 s listen but after its
+    last poll; the real condition is 0.2 s slow. The listen must poll after
+    its deadline, hear the `2`, and prove silence before any query, so the
+    stale `2` is never read as the condition."""
+    clock = _TenMsClock()
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    board = _Board(sd_logging=True, interface=2,
+                   timed={IFACE.strip(): [1.195], COND.strip(): [0.20]})
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    iface = SerialInterface("FAKEPORT")
+    iface.verify = _verify_then_query(IFACE)
+    iface.probe_session = True
+    assert iface.open() is True
+    assert iface.session_bytes_at_open > 0          # the `2` was heard
+    assert iface.session_condition_at_open == 1024
+    assert iface.session_active_at_open is True
+
+
+class _ReceiveErrorsFirst(_SlowStream):
+    """Reading the port fails (EIO) for its first polls; writes work."""
+
+    fail_polls = 3
+
+    @property
+    def in_waiting(self):
+        if self.fail_polls:
+            self.fail_polls -= 1
+            raise OSError(5, "Input/output error")
+        return _SlowStream.in_waiting.fget(self)
+
+
+def test_r10_r9f8_a_receive_error_is_never_silence(monkeypatch):
+    """r9 #8, the auditor's board: a 1 Hz stream, and the first polls of
+    the listen fail with EIO. A failed read proves nothing: connect()
+    raises with the state unknown and writes nothing into the stream."""
+    board = _ReceiveErrorsFirst(1)
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    with pytest.raises(DAQiFiConnectionError,
+                       match="the state is unknown") as info:
+        NyquistDevice.connect("FAKEPORT")
+    assert board.written == []
+    assert info.value.session_condition is None
+    assert board.is_open is False
+
+
+def test_r10_r9f9_a_late_refusal_of_the_first_identity_is_popped(
+        monkeypatch):
+    """r9 #9, the auditor's board: the first *IDN? is refused, but the
+    refusal comes 1.35 s late, after the plain read timed out. Nothing is
+    owed for a plain query (r10), so it is an anomaly, which marks the
+    queue: the -113 is popped before connect() returns."""
+    board = _RefusedFirstIdn(timed={b"*IDN?": [1.35]})
+    dev, _ = _connect(monkeypatch, board)
+    assert board.refused_once is True
+    assert dev._device_info["idn"] == IDN_LINE
+    assert board.errq == []
+    dev.power_up()                        # must not raise CommandError
+
+
+def test_r10_r9f10_an_interrupted_stop_leaves_the_state_unknown(
+        monkeypatch):
+    """r9 #10: the board honours STOP, and the caller interrupts during the
+    silence wait that follows. The interrupt propagates, and the device no
+    longer claims the recording it may have ended."""
+    board = _Board(sd_logging=True)
+    dev, _ = _connect(monkeypatch, board)
+    assert dev.session_active is True
+
+    def interrupted(self, quiet_s, timeout_s):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(SerialInterface, "_silence", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        dev.stop_session()
+    assert board.sd_logging is False
+    assert dev.session_active is None
+    assert dev.session_condition is None
+
+
+def test_r10_r9f7_the_reply_tail_is_polled_once_more_after_it_closes(
+        monkeypatch):
+    """r9 #7, the auditor's recipe: an ignored stop, a stale `0` read at
+    once, and the real `1024` 95 ms later, inside the 100 ms tail. The tail
+    must be polled after its window closes, see the second line and refuse
+    to confirm the stop."""
+    board = _Board(sd_logging=True, stop_works=False)
+    dev, _ = _connect(monkeypatch, board)
+    board.once_after = {COND.strip(): b"0\r\n"}
+    board.timed = {COND.strip(): [0.095]}
+    with pytest.raises(CommandError):
+        dev.stop_session()
+    assert board.sd_logging is True
+    assert dev.session_active is None
+
+
+class _DrainFailsOnce(_Board):
+    """out_waiting raises EIO once, while ``fail_on`` is draining. The
+    command was already written, so the board still answers it."""
+
+    fail_on = None
+    _last = b""
+
+    def write(self, data):
+        self._last = bytes(data)
+        return _Board.write(self, data)
+
+    @property
+    def out_waiting(self):
+        if self.fail_on is not None and self._last.strip() == self.fail_on:
+            self.fail_on = None
+            raise OSError(5, "Input/output error")
+        return 0
+
+    @out_waiting.setter
+    def out_waiting(self, value):
+        pass
+
+
+def test_r10_r9f5_a_query_whose_drain_failed_is_still_owed(monkeypatch):
+    """r9 #5, the auditor's recipe: a measuring WiFi board that ignores
+    STOP. During stop_session() the interface query is written and its
+    drain fails; its `1` comes 2.7 s later. A retry at once must not read
+    that `1` as its condition while the real `16` is 0.42 s slow (r10: a
+    bare `1` cannot have the state's shape)."""
+    board = _DrainFailsOnce(measuring=True, interface=1, stop_works=False)
+    dev, _ = _connect(monkeypatch, board)
+    board.fail_on = IFACE.strip()
+    board.timed = {IFACE.strip(): [2.70]}
+    with pytest.raises(CommandError):
+        dev.stop_session()
+    board.timed = {COND.strip(): [0.42]}
+    with pytest.raises(CommandError):
+        dev.stop_session()
+    assert board.measuring is True
+    assert dev.session_active is not False
+
+
+
+# ================================== r10: the compound session-state read
+
+SERIAL = IDN_LINE.split(",")[2]
+#: The three reply shapes read on hardware (fw main 91a26cff), verbatim but
+#: for the serial.
+HW_USB_IDLE = (b"*IDN?;:STATus:OPERation:CONDition?\r\n"
+               b"DAQiFi,Nq1," + SERIAL.encode() + b",01-02;0\r\nDAQIFI> ")
+HW_TCP_IDLE = (b"DAQIFI> *IDN?;:STATus:OPERation:CONDition?\r\n"
+               b"DAQiFi,Nq1," + SERIAL.encode() + b",01-02;0\r\nDAQIFI> ")
+HW_USB_STREAM = (b"*IDN?;:STATus:OPERation:CONDition?\r\n"
+                 b"DAQiFi,Nq1," + SERIAL.encode() + b",01-02;16\r\nDAQIFI> "
+                 + b"\t\x08\xb1" + CHUNK)
+SQ = SESSION_STATE_QUERY
+
+
+@pytest.mark.parametrize("raw, cond", [(HW_USB_IDLE, "0"), (HW_TCP_IDLE, "0"),
+                                       (HW_USB_STREAM, "16")])
+def test_r10_the_hardware_shapes_are_read(raw, cond):
+    """The reply line of each shape read on hardware is clean."""
+    status, line = classify_reply_window(raw, SQ, REPLY_STATE)
+    assert status == "clean"
+    assert line == IDN_LINE + ";" + cond
+
+
+@pytest.mark.parametrize("raw", [
+    b"1\r\n",                                       # a late plain reply
+    b"3\r\n" + state_reply(0),                      # a split tail first
+    b"SYSTem:POWer:STATe?\r\n" + state_reply(0),    # another command's echo
+    SQ.encode() + b"\r\n" + SQ.encode() + b"\r\n" + state_reply(0),  # 2 echoes
+    b"\r\n" + state_reply(0),                       # an empty line
+    IDN_LINE.encode() + b"\r\n0\r\n",               # identity and cond apart
+    IDN_LINE.encode() + b"; 0\r\n",                 # a space after ';'
+    IDN_LINE.encode() + b";0;1\r\n",                # a tail on the line
+    b"DAQiFi,Nq1,0123456789ABCDEF;0\r\n",           # a field missing
+    b"DAQiFi,Nq1,NOTHEX,01-02;0\r\n",               # not a serial
+    b"12" + state_reply(0),                         # a fragment before it
+])
+def test_r10_nothing_else_is_the_session_state(raw):
+    """r9 #1-#5, #7 by construction: none of these can be the reply."""
+    assert classify_reply_window(raw, SQ, REPLY_STATE)[0] == "noisy"
+
+
+@pytest.mark.parametrize("raw", [IDN_LINE.encode() + b";0",
+                                 IDN_LINE.encode() + b";0\r",
+                                 IDN_LINE.encode() + b";0\n1\n"])
+def test_r10_an_unterminated_state_line_is_not_read(raw):
+    """Only a CRLF ends the line: a lone CR or LF is not a terminator."""
+    assert classify_reply_window(raw, SQ, REPLY_STATE)[0] == "pending"
+
+
+def test_r10_a_hardware_shaped_open_reads_the_condition(monkeypatch):
+    """The board echoes and prompts exactly as on hardware: the open reads
+    the recording, and the bytes it got are the hardware shape."""
+    board = _Board(sd_logging=True, echo=True, prompt=b"DAQIFI> ")
+    iface = _open(monkeypatch, board)
+    assert iface.session_condition_at_open == 1024
+    assert iface.session_active_at_open is True
+
+
+class _OtherBoard(_Board):
+    """After the open, the state replies carry ``other`` as the serial."""
+
+    other = None
+
+    def _later(self, data, delay=None):
+        if self.other and data.startswith(b"DAQiFi,"):
+            data = data.replace(SERIAL.encode(), self.other)
+        super()._later(data, delay)
+
+
+def test_r10_a_state_reply_from_another_board_is_unknown(monkeypatch):
+    """The serial must be the one this connection proved at open (in any
+    case): another board's reply never confirms the stop."""
+    board = _OtherBoard(sd_logging=True)
+    dev, _ = _connect(monkeypatch, board)
+    board.other = b"1234567890123456"
+    with pytest.raises(CommandError, match="no readable reply"):
+        dev.stop_session()
+    assert board.sd_logging is False      # it stopped; we cannot tell
+
+
+def test_r10_the_serial_is_compared_in_any_case(monkeypatch):
+    """Hex in lower case is the same serial."""
+    board = _OtherBoard(sd_logging=True)
+    dev, _ = _connect(monkeypatch, board)
+    board.other = SERIAL.lower().encode()
+    dev.stop_session()
+    assert dev.session_condition == 0
+    assert dev.session_active is False
+
+
+class _LatePlain(_Board):
+    """Plain queries in ``late`` are answered only by scheduled bytes:
+    {line: [[(seconds, bytes), ...] per call, ...]}."""
+
+    def __init__(self, late, **kw):
+        super().__init__(**kw)
+        self.late = {k: list(v) for k, v in late.items()}
+
+    def _handle(self, line):
+        if self.late.get(line):
+            self._line = line
+            for wait, data in self.late[line].pop(0):
+                if wait:
+                    self._timed.append([time.monotonic() + wait, data])
+                else:
+                    self._rx += data
+            return
+        super()._handle(line)
+
+
+def _slow_cond(board):
+    board.timed = {COND.strip(): [0.42], PLAIN_COND.strip(): [0.42]}
+
+
+def _never_confirmed(dev, board):
+    with pytest.raises(CommandError):
+        dev.stop_session()
+    assert board.sd_logging is True
+    assert dev.session_active is not False
+
+
+POWER = b"SYSTem:POWer:STATe?"
+
+
+def test_r10_r9f1_two_late_plain_replies_never_confirm(monkeypatch):
+    """r9 #1, the auditor's recipe: two power reads time out, their `1`s
+    come 2.40 s and 3.88 s after their writes, and the caller stops at once
+    (the real reply 0.42 s late). A bare `1` is not the state's shape."""
+    board = _LatePlain({POWER: [[(2.40, b"1\r\n")], [(3.88, b"1\r\n")]]},
+                       sd_logging=True, stop_works=False)
+    dev, _ = _connect(monkeypatch, board)
+    for _ in range(2):
+        assert dev._comm.send_query(POWER.decode()) == ""
+    _slow_cond(board)
+    _never_confirmed(dev, board)
+
+
+def test_r10_r9f2_a_late_channel_reply_never_confirms(monkeypatch):
+    """r9 #2: `CONFigure:ADC:CHANnel? 0` does not end in '?'; its `1`
+    comes 3.73 s late."""
+    q = b"CONFigure:ADC:CHANnel? 0"
+    board = _LatePlain({q: [[(3.73, b"1\r\n")]]},
+                       sd_logging=True, stop_works=False)
+    dev, _ = _connect(monkeypatch, board)
+    assert dev._comm.send_query(q.decode()) == ""
+    _slow_cond(board)
+    _never_confirmed(dev, board)
+
+
+def test_r10_r9f3_a_split_plain_reply_never_confirms(monkeypatch):
+    """r9 #3: a port mask `123` comes as `12` at once and `3\\r\\n` 2.78 s
+    later; the `3` is not the state's shape."""
+    q = b"DIO:PORt:STATe?"
+    board = _LatePlain({q: [[(0, b"12"), (2.78, b"3\r\n")]]},
+                       sd_logging=True, stop_works=False)
+    dev, _ = _connect(monkeypatch, board)
+    dev._comm.send_query(q.decode())
+    _slow_cond(board)
+    _never_confirmed(dev, board)
+
+
+def test_r10_r9f4_a_late_echo_then_reply_never_confirms(monkeypatch):
+    """r9 #4: a board that refuses the mid-session echo setter echoes the
+    power query 1.20 s late and answers `1` at 3.84 s."""
+    board = _LatePlain({POWER: [[(1.20, POWER + b"\r\n"),
+                                 (3.84, b"1\r\n")]]},
+                       sd_logging=True, stop_works=False,
+                       refuses_midsession=True)
+    dev, _ = _connect(monkeypatch, board)
+    assert dev._comm.send_query(POWER.decode()) == ""
+    _slow_cond(board)
+    _never_confirmed(dev, board)
+
+
+class _EchoAfterState(_Board):
+    """After the open, a copy of the query's echo follows the state line."""
+
+    after = False
+
+    def _later(self, data, delay=None):
+        if self.after and data.startswith(b"DAQiFi,"):
+            data += COND
+        super()._later(data, delay)
+
+
+def test_r10_only_a_bare_prompt_may_follow_the_state_line(monkeypatch):
+    """Every state read is on a port proven silent, so a whole line after
+    the state line, even the query's echo, makes the read unknown."""
+    board = _EchoAfterState(sd_logging=True)
+    dev, _ = _connect(monkeypatch, board)
+    board.after = True
+    with pytest.raises(CommandError, match="no readable reply"):
+        dev.stop_session()
+    assert dev.session_active is None
+
+
+def test_r10_each_open_proves_its_own_serial(monkeypatch):
+    """The serial is pinned per open: the same interface reopened on
+    another board reads that board's state."""
+    first = _Board(sd_logging=True)
+    second = _OtherBoard(sd_logging=True)
+    second.other = b"1234567890123456"
+    boards = [first, second]
+    monkeypatch.setattr(comm_mod.serial, "Serial",
+                        lambda *a, **k: boards.pop(0))
+    iface = SerialInterface("FAKEPORT")
+    iface.probe_session = True
+    assert iface.open() is True
+    assert iface.session_condition_at_open == 1024
+    iface.close()
+    assert iface.open() is True
+    assert iface.session_condition_at_open == 1024
+
+
+class _Trailing(_Board):
+    """After the open, ``trail`` arrives ``trail_s`` after each state line."""
+
+    trail = None
+    trail_s = 0.095
+
+    def _later(self, data, delay=None):
+        super()._later(data, delay)
+        if self.trail is not None and data.startswith(b"DAQiFi,"):
+            self._timed.append([time.monotonic() + self.trail_s, self.trail])
+
+
+def test_r10_a_line_in_the_last_tail_interval_is_an_anomaly(monkeypatch):
+    """r9 #7 on the 10 ms clock: a line lands 95 ms after the state line,
+    inside the 100 ms tail but after its last sleep began. The tail is
+    polled once more after it closes, sees it, and the stop is not
+    confirmed."""
+    board = _Trailing(sd_logging=True)
+    dev, _ = _connect(monkeypatch, board)
+    clock = _TenMsClock()
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    board.trail = COND
+    with pytest.raises(CommandError, match="no readable reply"):
+        dev.stop_session()
+    assert dev.session_active is None
+
+
+class _IfaceRest(_Board):
+    """The interface reply is followed by an unterminated `10`."""
+
+    def _later(self, data, delay=None):
+        if self._line == IFACE.strip():
+            data += b"10"
+        super()._later(data, delay)
+
+
+def test_r10_an_unterminated_rest_after_the_interface_is_foreign(
+        monkeypatch):
+    """r8 #4 for the interface read: a rest that is not a prompt makes it
+    unknown, and a measuring board with an unknown interface may be
+    streaming here."""
+    board = _IfaceRest(measuring=True, interface=1)
+    iface = _open(monkeypatch, board)
+    assert iface.session_condition_at_open == 16
+    assert iface.session_streaming_here_at_open is None
+    assert iface.session_stream_pouring_at_open is True

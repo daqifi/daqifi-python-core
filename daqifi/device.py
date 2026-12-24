@@ -8,6 +8,7 @@ import threading
 from typing import Callable, Dict, Any, Optional, Union, List
 from ._internal.comm import (DataSample, SerialInterface, PowerState, DeviceMetadata,
                              find_identity_line, reply_has_error,
+                             SESSION_STATE_QUERY,
                              SEND_DRAIN_TIMEOUT_S, drain_output_bounded)
 import time
 
@@ -267,9 +268,9 @@ class NyquistDevice:
                   is running on this port; pass stop_running=True to stop
                   it") before it writes a single byte; the port is released
                   and the stream left as it was. On a quiet port it reads
-                  the state with the stream-safe
-                  ``STATus:OPERation:CONDition?`` (bit 4 measuring, bit 10
-                  SD logging) and, while measuring,
+                  the state with one stream-safe compound query,
+                  ``*IDN?;:STATus:OPERation:CONDition?`` (bit 4 measuring,
+                  bit 10 SD logging), and, while measuring,
                   ``SYSTem:STReam:INTerface?``, then connects and reports
                   it: :attr:`session_active` is True for an SD recording or
                   a stream to another transport, and :meth:`stop_session`
@@ -279,14 +280,20 @@ class NyquistDevice:
                   port may still reach it (state names USB, or measuring
                   with the interface unknown): then only ``*IDN?`` is read,
                   from a clean reply window, until :meth:`stop_session`.
-                  When the state cannot be read (a byte other than the
-                  echo, a prompt or the reply in a reply window),
+                  The state's reply must be one CRLF-terminated line
+                  ``DAQiFi,<model>,<serial>,<rev>;<condition>`` carrying
+                  this board's serial (case ignored; the serial the first
+                  such reply on this connection gave), after at most one
+                  echo of the query and prompts, followed by nothing but a
+                  bare prompt. A late reply to any other query cannot have
+                  that shape. When the state cannot be read (any other
+                  byte in its reply window),
                   :attr:`session_condition` and :attr:`session_active` are
                   None: unknown, not idle. ``None`` and ``False`` behave the
                   same.
                 - ``True``: stop whatever runs, whoever started it, and
                   confirm it, or raise. STOP is sent, the port must then be
-                  silent 2.5 s (within 8.5 s), and a read of the condition
+                  silent 2.5 s (within 8.5 s), and a read of the state
                   after that silence must show no session. If the port
                   never goes quiet, the condition cannot be read, or it
                   still shows a session, connect() raises ConnectionError
@@ -308,10 +315,9 @@ class NyquistDevice:
                   (``SESSION_POUR_S``), are a stream to this port.
                 - A query whose reply does not come stays owed; no other
                   probe query is written until a whole line answering it
-                  arrives, and then the port must be silent 2.5 s again. A
-                  plain query (``send_query``) not answered in time is owed
-                  for 6 s from its write (the firmware's longest hold is
-                  its 5 s SD close).
+                  arrives, and then the port must be silent 2.5 s again.
+                  A plain query (``send_query``) owes nothing: its late
+                  reply cannot have the state's shape.
                 - Added latency: 1.2 s on every connect (0.9 s more than
                   before); up to 4 s more when bytes were heard (2.5 s for
                   a leftover); a stop adds 2.5 s, and so does each reply
@@ -320,9 +326,12 @@ class NyquistDevice:
                 Residuals (#299):
 
                 - A reply to `verify` that comes more than 1.2 s after it
-                  returns can land in the first reply window and be read
-                  as the condition or the interface, so the reported state
-                  can be wrong; two parts of one reply left in flight more
+                  returns can land in the interface's reply window and be
+                  read as the interface: a stream to another transport is
+                  then taken for one to this port, and the echo setter and
+                  the metadata query wait for :meth:`stop_session` (never
+                  read as the condition: it cannot have the state's
+                  shape); two parts of one reply left in flight more
                   than 0.3 s apart read as a stream, and connect() raises
                   StreamRunningError (nothing is stopped). Read `verify`'s
                   replies in full before returning from it.
@@ -330,13 +339,14 @@ class NyquistDevice:
                   reply never comes, the state, the identity and a stop's
                   confirmation stay unreadable on this connection
                   (connect() or :meth:`stop_session` raises, after the
-                  STOP went out), until it is connected again or, for a
-                  plain query's reply, 6 s after that query.
-                - A reply to a plain query more than 6 s late can be read
-                  as the next probe query's reply: one 8.6 s late, with a
-                  condition reply 0.42 s slow, confirmed a stop the
-                  recording had ignored. The firmware's longest hold is
-                  5 s.
+                  STOP went out), until it is connected again.
+                - A plain query's reply that lands in the state's reply
+                  window makes the state unknown: a stop that worked is
+                  then reported unconfirmed (stop_session() raises,
+                  session_active None). It never confirms one.
+                - With ``stop_running=True`` on a pouring port, no state
+                  is read before the STOP, so the confirm's own reply
+                  gives the serial it is held to.
 
         Returns:
             Connected NyquistDevice instance
@@ -627,7 +637,8 @@ class NyquistDevice:
 
         Sends the stream-safe ``SYSTem:STReam:STOP``, requires 2.5 s of
         silence on the port (within 8.5 s), and confirms with a read of
-        ``STATus:OPERation:CONDition?`` after that silence. When the stop
+        the state (``*IDN?;:STATus:OPERation:CONDition?``, see
+        :meth:`connect`) after that silence. When the stop
         is not confirmed, :attr:`session_active` is None (unknown); when
         the port keeps pouring, True.
 
@@ -647,12 +658,14 @@ class NyquistDevice:
             raise DAQiFiConnectionError("Not connected")
         try:
             cond = self._comm.stop_running_session()
-        except Exception as e:
+        except BaseException as e:
             # The STOP may have gone out: what was known before no longer
-            # holds (r8 #6).
+            # holds (r8 #6), an interrupt included (r9 #10).
             self._session_active = None
             self._session_condition = None
-            raise CommandError(f"Failed to stop the session: {e}") from e
+            if isinstance(e, Exception):
+                raise CommandError(f"Failed to stop the session: {e}") from e
+            raise
         self._session_condition = cond
         if self._comm.last_stop_left_port_pouring:
             self._session_active = True
@@ -664,14 +677,14 @@ class NyquistDevice:
             # whatever was known before the STOP no longer holds (r7 #6).
             self._session_active = None
             raise CommandError(
-                "STOP was sent but STATus:OPERation:CONDition? gave no "
+                f"STOP was sent but {SESSION_STATE_QUERY} gave no "
                 "readable reply, so the stop is not confirmed")
         if cond & (SerialInterface.OPER_COND_MEASURING
                    | SerialInterface.OPER_COND_SD_LOGGING):
             self._session_active = True
             raise CommandError(
                 "the board still reports a session after STOP "
-                f"(STATus:OPERation:CONDition? = {cond})")
+                f"(condition {cond})")
         self._session_active = False
         self._forget_sd_file_sizes()   # a recording may have changed the card
         try:

@@ -30,7 +30,7 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `True`, and `stop_session()` ends it when the caller decides to. Only
   `stop_running=True` stops: it sends `SYSTem:STReam:STOP`, needs 2.5 s of
   silence after it (within 8.5 s, the firmware's 5 s SD close plus margin)
-  and a read of `STATus:OPERation:CONDition?` showing no session, and
+  and a read of the state showing no session, and
   raises `ConnectionError` if any of the three fails.
   How the port is read. A query is written only to a port proven silent
   for longer than one stream frame period, so no reply is read out of bytes
@@ -43,36 +43,44 @@ aims to follow [Semantic Versioning](https://semver.org/).
   callback still in flight). If anything is heard, it listens on until
   2.5 s of silence (`SESSION_PROVE_S`: a leftover) or until the bytes come
   back after a 0.3 s gap or never pause for 1.5 s (a stream to this port, a
-  1 Hz one included). On a proven port the state is read with the
-  stream-safe `STATus:OPERation:CONDition?` and, while measuring,
-  `SYSTem:STReam:INTerface?`, both before `SYSTem:ECHO -1`. Any byte in a
-  reply window (or in the 0.1 s after the reply line, an unterminated one
-  included) that is not the echo, a prompt or the reply makes the read
-  unknown: `session_condition` and `session_active` are then `None`, not
-  idle. A query whose reply does not come stays owed; no other query is
-  written until a whole line answering it arrives, and then the port must
-  be silent 2.5 s again. A plain query not answered in time is owed for
-  6 s from its write, so its late reply is never read as a stop's
-  confirmation. Added latency: 1.2 s on every connect (0.9 s more than
+  1 Hz one included). On a proven port the state is read with one
+  stream-safe compound query, `*IDN?;:STATus:OPERation:CONDition?`, and,
+  while measuring, `SYSTem:STReam:INTerface?`, both before
+  `SYSTem:ECHO -1`. The state's reply must be one CRLF-terminated line
+  `DAQiFi,<model>,<serial>,<rev>;<condition>` carrying the serial the
+  connection's first such reply gave (case ignored), after at most one
+  echo of the query and prompts, and followed by nothing but a bare
+  prompt (the shape read on hardware). A late reply to any other query, a
+  split tail or an echo cannot have that shape, so it is never read as the
+  condition. Any other byte in a reply window (or in the 0.1 s after the
+  reply line) makes the read unknown: `session_condition` and
+  `session_active` are then `None`, not idle; so does a receive error
+  while the port is listened to. A query whose reply does not come stays
+  owed; no other query is written until a whole line answering it arrives, and then the
+  port must be silent 2.5 s again. Added latency: 1.2 s on every connect (0.9 s more than
   before); up to 4 s more when bytes were heard; 2.5 s per stop and per
   reply that times out. With a stream to this port named by the state (or
   measuring with its interface unknown), only `*IDN?` is read, from a clean
   reply window, and the echo setter and the metadata query wait for
   `stop_session()`. Any error a probe query, a refusal (`**ERROR`,
-  `-113,"..."` or unquoted `-113,...`), a refused first `*IDN?` or bytes
-  heard unasked may have queued is popped before `connect()` returns. A
-  `stop_session()` that cannot confirm its stop, or fails while sending
-  it, leaves `session_active` `None`. The identity is always a whole
+  `-113,"..."` or unquoted `-113,...`, matched or late), a refused first
+  `*IDN?` or bytes heard unasked may have queued is popped before
+  `connect()` returns. A `stop_session()` that cannot confirm its stop, or
+  fails or is interrupted while sending it, leaves `session_active`
+  `None`. The identity is always a whole
   `DAQiFi,<model>,<serial>,<version>` line whose terminator was received.
   Residuals: a reply to `verify` more than 1.2 s late can be read as the
-  condition or interface, and two parts of one such reply more than 0.3 s
+  interface, so a stream to another transport is taken for one to this
+  port and the setup waits for `stop_session()` (it is never read as the
+  condition), and two parts of one such reply more than 0.3 s
   apart read as a stream (`connect()` raises `StreamRunningError`, nothing
   is stopped); after an anomaly while a reply is owed, or a probe reply
   that never comes, that connection reads the state, the identity and a
-  stop's confirmation as unknown until it is connected again (6 s after it,
-  for a plain query's reply); a plain query's reply more than 6 s late
-  (beyond the firmware's 5 s longest hold) can be read as the next probe
-  reply, which can confirm a stop that did not happen.
+  stop's confirmation as unknown until it is connected again; a plain
+  query's reply landing in the state's reply window makes a stop that
+  worked read as unconfirmed (it never confirms one); with
+  `stop_running=True` on a pouring port, the confirm's own reply gives the
+  serial it is held to.
   `DaqifiStreamingDevice` sends `SYSTem:STReam:STOP` before the echo setter
   instead of after it. Discovery probes are unchanged.
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device

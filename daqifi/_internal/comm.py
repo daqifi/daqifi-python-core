@@ -179,15 +179,29 @@ def find_identity_line(text: Any, terminated: bool = False
 REPLY_INT = "int"
 REPLY_ERRQ = "errq"
 REPLY_IDN = "idn"
-#: The reply to a plain query (send_command) that did not come: any line.
-REPLY_ANY = "any"
+#: The reply to SESSION_STATE_QUERY: one line of SESSION_STATE_REPLY.
+REPLY_STATE = "state"
+
+#: #299 r10: the ONE query that judges a session, and the ONE shape its
+#: reply may take: one CRLF-terminated line holding the board's identity
+#: and its STATus:OPERation:CONDition?, ``DAQiFi,<model>,<serial>,<rev>;
+#: <cond>`` with no space after the ``;`` (read on hardware, fw main
+#: 91a26cff: USB and TCP, idle and mid-stream). A late reply to any other
+#: query, a split tail or an echo cannot have that shape, so it can never
+#: be read as the condition. See _classify_state_window.
+SESSION_STATE_QUERY = "*IDN?;:STATus:OPERation:CONDition?"
+SESSION_STATE_REPLY = re.compile(
+    r"DAQiFi,(?P<model>[^,;\r\n]+),(?P<serial>[0-9A-Fa-f]+),"
+    r"(?P<rev>[^,;\r\n]+);(?P<cond>\d{1,5})")
 
 
 def _answers(piece: str, kind: str) -> bool:
-    if _is_error_line(piece) or kind == REPLY_ANY:
+    if _is_error_line(piece):
         return True
     if kind == REPLY_INT:
         return _is_int_line(piece)
+    if kind == REPLY_STATE:
+        return SESSION_STATE_REPLY.fullmatch(piece) is not None
     if kind == REPLY_ERRQ:
         return bool(_ERROR_QUEUE_LINE.match(piece))
     return identity_line(piece) is not None
@@ -218,6 +232,8 @@ def _classify_window(raw: Any, query: str, kind: str):
     if isinstance(raw, str):
         raw = raw.encode("utf-8")
     raw = bytes(raw or b"")
+    if kind == REPLY_STATE:
+        return _classify_state_window(raw, query)
     echo = query.upper()
     start = 0
     for m in re.finditer(rb"\r\n|\r|\n", raw):
@@ -233,6 +249,43 @@ def _classify_window(raw: Any, query: str, kind: str):
         return "noisy", None, 0
     tail = raw[start:]
     if any(b not in _TEXT_BYTES for b in tail):
+        return "noisy", None, 0
+    return "pending", None, 0
+
+
+#: What may follow a REPLY_STATE line: nothing, or an unterminated prompt.
+_BARE_PROMPT = re.compile(rb"[ \t]*(?:DAQIFI>[ \t]*)?", re.IGNORECASE)
+
+
+def _classify_state_window(raw: bytes, query: str):
+    """_classify_window for REPLY_STATE, to the bytes read on hardware
+    (#299 r10): lines end in CRLF, and before the reply line may come at
+    most one exact echo of ``query`` and lines holding only a prompt (a
+    leading prompt is removed from any line). Any other complete line, a
+    second echo included, is noisy. The reply line fullmatches
+    SESSION_STATE_REPLY, or is a SCPI error line (a refusal). What follows
+    it is judged by the caller."""
+    start = 0
+    echoed = False
+    while True:
+        end = raw.find(b"\r\n", start)
+        if end < 0:
+            break
+        chunk = raw[start:end]
+        start = end + 2
+        if any(b not in _TEXT_BYTES for b in chunk):
+            return "noisy", None, 0
+        text = chunk.decode("ascii")
+        piece = _strip_prompt(text)
+        if piece == query and not echoed:
+            echoed = True
+            continue
+        if not piece and text.strip(" \t"):
+            continue                       # a prompt alone
+        if SESSION_STATE_REPLY.fullmatch(piece) or _is_error_line(piece):
+            return "clean", piece, start
+        return "noisy", None, 0
+    if any(b not in _TEXT_BYTES for b in raw[start:]):
         return "noisy", None, 0
     return "pending", None, 0
 
@@ -1548,6 +1601,16 @@ class _SessionPouring(Exception):
         self.error = error
 
 
+class _ReceiveFailed(Exception):
+    """Reading the port failed while the probe listened or read (#299 r9
+    #8). The port's state is UNKNOWN, never silent. Not a SerialException,
+    so the open's tolerant handlers cannot swallow it."""
+
+    def __init__(self, cause: BaseException):
+        super().__init__(f"receive failed: {cause}")
+        self.cause = cause
+
+
 class _OpenDrainFailed(serial.SerialException):
     """open()'s echo-disable drain did not finish (#262): it missed its
     bound, the port failed under it (an I/O error), or the caller cancelled
@@ -1674,11 +1737,12 @@ class SerialInterface:
         self._may_have_errors = False
         # Within one probe: an anomaly was seen.
         self._anomaly_seen = False
+        # The serial in this open's first session-state reply; every later
+        # one must carry it (#299 r10).
+        self._board_serial: Optional[str] = None
         # The kind of the one query whose reply has not come, or None. Kept
         # on the instance, never reset per call (r6 #0).
         self._outstanding: Optional[str] = None
-        # When an owed plain query's reply stops being owed (REPLY_ANY).
-        self._owed_until = 0.0
         # The unterminated end of the bytes read outside a query window.
         self._rxbuf = b""
         # stop_running_session(): the port never went quiet after STOP.
@@ -1909,6 +1973,8 @@ class SerialInterface:
                         self._drain_probe_errors()
                 else:
                     self.echo_disable_skipped = True
+            except _ReceiveFailed as failed:
+                return self._refuse_open(self._receive_error(failed))
             except _OpenDrainFailed as drain_exc:
                 if self._cancelled():
                     return self._refuse_open(None)
@@ -2008,10 +2074,6 @@ class SerialInterface:
     #: than a prompt in that time makes the read an anomaly (a stale line
     #: read first is caught by the real reply right behind it).
     SESSION_REPLY_TAIL_S = 0.1
-    #: How long a plain query's reply that did not come in time stays owed,
-    #: from its write: the firmware's longest SCPI hold (the 5 s SD close
-    #: after STOP) plus margin (r8 #3).
-    SESSION_PLAIN_OWED_S = 6.0
     #: How many times one query may be asked, and the time all of them may
     #: take together, a new proof of silence after a timeout included.
     SESSION_READ_TRIES = 6
@@ -2022,7 +2084,7 @@ class SerialInterface:
     #: STATus:OPERation:CONDition? bits (firmware wiki, OPER condition table).
     OPER_COND_MEASURING = 1 << 4
     OPER_COND_SD_LOGGING = 1 << 10
-    _OPER_COND_QUERY = "STATus:OPERation:CONDition?"
+    _SESSION_QUERY = SESSION_STATE_QUERY
     _STOP_COMMAND = "SYSTem:STReam:STOP"
     #: SYSTem:STReam:INTerface? (0=USB, 1=WiFi, 2=SD, 3=USB+SD). Answered
     #: during a session, and its setter is refused while one runs, so it
@@ -2033,17 +2095,18 @@ class SerialInterface:
     _IDN_QUERY = "*IDN?"
     #: What the board echoes back while its echo is on.
     _ECHOES = frozenset(c.upper() for c in (
-        _OPER_COND_QUERY, _STOP_COMMAND, _INTERFACE_QUERY, _ERROR_QUERY,
+        _SESSION_QUERY, _STOP_COMMAND, _INTERFACE_QUERY, _ERROR_QUERY,
         _IDN_QUERY, "SYSTem:ECHO -1"))
 
     def _drain_now(self) -> bytes:
-        """Read and discard whatever is waiting; the bytes."""
+        """Read and discard whatever is waiting; the bytes. A receive error
+        is never silence (r9 #8): it raises _ReceiveFailed."""
         try:
             pending = self._serial.in_waiting
             if pending:
                 return self._serial.read(pending)
-        except (serial.SerialException, OSError):
-            pass
+        except (serial.SerialException, OSError) as exc:
+            raise _ReceiveFailed(exc) from exc
         return b""
 
     def _anomaly(self) -> None:
@@ -2128,10 +2191,8 @@ class SerialInterface:
         reply owed after an anomaly is never waited for; ``lost_ok`` (the
         error-queue pops, whose replies decide no state) writes past it."""
         def owed():
-            self._owed_kind_expires()
             return self._outstanding is not None and not self._owed_lost
 
-        self._owed_kind_expires()
         if self._owed_lost and not lost_ok:
             return False
         if self._proven and not owed():
@@ -2156,14 +2217,17 @@ class SerialInterface:
         run_start = last = None
         count = 0
         while True:
+            # The clock is read BEFORE the poll, so a verdict of silence
+            # always follows a poll made after its deadline (r9 #6).
             now = time.monotonic()
-            if last is None:
-                if now - start >= self.SESSION_QUIET_S + self.VERIFY_GUARD_S:
-                    return "silent", 0
-            elif now - last >= self.SESSION_PROVE_S:
-                return "leftover", count
             data = self._drain_now()
             if not data:
+                if last is None:
+                    if now - start >= (self.SESSION_QUIET_S
+                                       + self.VERIFY_GUARD_S):
+                        return "silent", 0
+                elif now - last >= self.SESSION_PROVE_S:
+                    return "leftover", count
                 time.sleep(0.01)
                 continue
             count += len(data)
@@ -2217,9 +2281,18 @@ class SerialInterface:
                 # judged too: anything but a prompt makes it an anomaly.
                 tail = bytes(buf[end:])
                 until = time.monotonic() + self.SESSION_REPLY_TAIL_S
-                while time.monotonic() < until:
+                while True:
+                    # Polled once more after the window closes, so a byte
+                    # that came in its last sleep is judged (r9 #7).
+                    now = time.monotonic()
                     tail += self._drain_now()
+                    if now >= until:
+                        break
                     time.sleep(0.01)
+                if kind == REPLY_STATE and not _BARE_PROMPT.fullmatch(tail):
+                    # Only a bare prompt may follow the state line: every
+                    # read is on a port proven silent (r10).
+                    self._anomaly()
                 self._judge(tail)
                 # An unterminated rest that is not the start of a prompt is
                 # a foreign byte too (r8 #4).
@@ -2270,7 +2343,16 @@ class SerialInterface:
                 return None, True
             if kind == REPLY_IDN:
                 return line, False
-            value = int(line)
+            if kind == REPLY_STATE:
+                # Only THIS board's identity makes it the reply (r10).
+                m = SESSION_STATE_REPLY.fullmatch(line)
+                serial = m["serial"].upper()
+                if self._board_serial is None:
+                    self._board_serial = serial
+                value = (int(m["cond"]) if serial == self._board_serial
+                         else -1)
+            else:
+                value = int(line)
             if 0 <= value <= hi:
                 return value, False
             self._anomaly()
@@ -2309,15 +2391,18 @@ class SerialInterface:
     def _session_state(self, after_stop: bool = False):
         """(cond, streaming_here) from the stream-safe queries.
 
-        ``streaming_here`` is True when STATus:OPERation:CONDition? has bit 4
+        The condition comes from SESSION_STATE_QUERY, whose reply must be
+        one line of SESSION_STATE_REPLY carrying the serial this open's
+        first such reply proved; anything else is UNKNOWN (#299 r10).
+        ``streaming_here`` is True when the condition has bit 4
         (measuring) and SYSTem:STReam:INTerface? is USB or USB+SD, False
         when either says otherwise, None when either cannot be read."""
         if after_stop:
-            cond = self._state(self._OPER_COND_QUERY, 0xFFFF,
+            cond = self._state(self._SESSION_QUERY, 0xFFFF, kind=REPLY_STATE,
                                budget_s=self.SESSION_STOP_CONFIRM_S,
                                cap_s=self.SESSION_STOP_CONFIRM_S)
         else:
-            cond = self._state(self._OPER_COND_QUERY, 0xFFFF)
+            cond = self._state(self._SESSION_QUERY, 0xFFFF, kind=REPLY_STATE)
         if cond is None:
             return None, None
         if not cond & self.OPER_COND_MEASURING:
@@ -2349,6 +2434,19 @@ class SerialInterface:
         value, _ = self._read_state(self._IDN_QUERY, 0, kind=REPLY_IDN)
         return value
 
+    def _receive_error(self, failed: "_ReceiveFailed"):
+        """The ConnectionError for a receive failure during the probe: the
+        state is unknown, so the open is refused (r9 #8)."""
+        from ..exceptions import ConnectionError as DAQiFiConnectionError
+        err = DAQiFiConnectionError(
+            f"reading {self.port} failed while its state was being read "
+            f"({failed.cause}); the state is unknown, so the port was "
+            "released")
+        err.session_stream_pouring = None
+        err.session_condition = None
+        err.__cause__ = failed.cause
+        return err
+
     def _stop_error(self, cond: Optional[int]):
         """The ConnectionError for a stop_running=True stop that was not
         confirmed: the port never went quiet after STOP (``cond`` None and
@@ -2360,12 +2458,11 @@ class SerialInterface:
                    f"{self._STOP_COMMAND}: the port never went quiet")
         elif cond is None:
             msg = (f"{self._STOP_COMMAND} was sent to {self.port} but "
-                   "STATus:OPERation:CONDition? gave no readable reply, so "
-                   "the stop is not confirmed")
+                   f"{self._SESSION_QUERY} gave no readable reply, so the "
+                   "stop is not confirmed")
         else:
             msg = (f"the board on {self.port} still reports a session after "
-                   f"{self._STOP_COMMAND} (STATus:OPERation:CONDition? = "
-                   f"{cond})")
+                   f"{self._STOP_COMMAND} (condition {cond})")
         err = DAQiFiConnectionError(msg)
         err.session_stream_pouring = bool(self.last_stop_left_port_pouring)
         err.session_condition = cond
@@ -2395,6 +2492,7 @@ class SerialInterface:
         self._rxbuf = b""
         self._may_have_errors = False
         self._anomaly_seen = False
+        self._board_serial = None
         verdict, count = self._listen()
         self.session_bytes_at_open = count
         self._may_have_errors = count > 0
@@ -2454,7 +2552,7 @@ class SerialInterface:
         """Stop whatever session the board is running, whoever started it.
         Sends STOP and requires SESSION_PROVE_S of silence (within
         SESSION_STOP_QUIET_TIMEOUT_S + SESSION_PROVE_S); then reads
-        STATus:OPERation:CONDition? on the proven port, waiting out the
+        the state (SESSION_STATE_QUERY) on the proven port, waiting out the
         firmware's SD close (r3 #3). Disables the echo once the board
         confirms it is idle, and returns that condition. None when the port
         never went quiet (``last_stop_left_port_pouring`` is then True) or
@@ -2681,7 +2779,6 @@ class SerialInterface:
             self._settle_owed_before_plain_write()
             # Send command with CR terminator
             cmd_bytes = (command + "\r").encode('ascii')
-            written_at = time.monotonic()
             self._serial.write(cmd_bytes)
             # #299 r8: its reply may still be in flight when this returns,
             # so the probe proves the port silent again before its next
@@ -2726,42 +2823,20 @@ class SerialInterface:
 
             # Clean up whitespace and control characters
             response_str = response_str.strip()
-            if (not response_str and command.rstrip().endswith("?")
-                    and self._outstanding is None):
-                # #299 r8 #3: a query not answered in time is owed until
-                # SESSION_PLAIN_OWED_S after it was written, so a late reply
-                # is matched, never read as the next probe query's (a stop's
-                # confirm). A reply later still is not expected (the
-                # firmware's longest hold is the 5 s SD close).
-                self._outstanding = REPLY_ANY
-                self._owed_until = written_at + self.SESSION_PLAIN_OWED_S
 
             return response_str
 
-        except (serial.SerialException, OSError) as e:
+        except (serial.SerialException, OSError, _ReceiveFailed) as e:
             raise RuntimeError(f"Serial communication error: {e}")
 
     def _settle_owed_before_plain_write(self) -> None:
         """Wait, bounded by SESSION_READ_BUDGET_S, for a probe reply still
-        owed (#299 r8 #5). One that never comes stays owed, so the probe's
-        next read (a stop's confirm) is UNKNOWN rather than misattributed."""
-        if self._owed_kind_expires():
-            return                  # a plain reply owed: see SESSION_PLAIN_OWED_S
+        owed (#299 r8 #5), so this read cannot swallow it. One that never
+        comes stays owed, and the probe's next read is UNKNOWN."""
         end = time.monotonic() + self.SESSION_READ_BUDGET_S
         while (self._outstanding is not None and not self._owed_lost
                and time.monotonic() < end):
             self._read_more()
-
-    def _owed_kind_expires(self) -> bool:
-        """Whether the owed reply is a plain query's, which expires (see
-        SESSION_PLAIN_OWED_S); clears it once expired."""
-        if self._outstanding != REPLY_ANY:
-            return False
-        if time.monotonic() >= self._owed_until:
-            # Not expected any more, lost or not: the probe may read again.
-            self._outstanding = None
-            self._owed_lost = False
-        return True
 
     def send_query(self, query: str, delay: float = 0.1) -> str:
         """

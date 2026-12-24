@@ -272,8 +272,8 @@ def test_connect_raises_when_the_open_drain_is_stuck(monkeypatch):
         NyquistDevice.connect("FAKEPORT")
     assert "64" in str(caught.value)
     # #299: connect()'s first write is now the session probe's
-    # STATus:OPERation:CONDition?, drained the same bounded way; nothing may
+    # *IDN?;:STATus:OPERation:CONDition?, drained the same bounded way; nothing may
     # follow it, the echo setter included.
-    assert port.written == [b"STATus:OPERation:CONDition?\r\n"], \
+    assert port.written == [b"*IDN?;:STATus:OPERation:CONDition?\r\n"], \
         "connect() wrote past the failed open"
     assert port.closed == 1
