@@ -218,9 +218,7 @@ def test_a_sample_with_fewer_values_than_the_named_channels_is_left_out() -> Non
     # Was read by position with analog_channels None; a short frame's values
     # then land on the next channels (#308). With no mask, which channel is
     # missing cannot be told, so the values are left out and counted.
-    # A full frame is in the log too: in a log where no sample reaches the
-    # named count, the list itself is taken to be wrong (see
-    # test_sd_short_analog_frame_308.py).
+    # The full frame beside it keeps its channels.
     options = SdCardParseOptions(analog_channels=[1, 2, 3])
     data = _wire(
         _status(),
