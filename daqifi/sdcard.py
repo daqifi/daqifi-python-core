@@ -2107,16 +2107,21 @@ def _resolve_entry_channels(
 
 
 def _widest_analog_frame(messages: Sequence[Any], start_index: int) -> int:
-    """The most analog values any protobuf sample in the log holds: a full
-    frame's count, unless every frame of the log is short."""
-    return max(
-        (
-            len(getattr(m, "analog_in_data_float", ()) or ())
-            or len(getattr(m, "analog_in_data", ()) or ())
-            for m in messages[start_index:]
-        ),
-        default=0,
-    )
+    """A full analog frame's width, as far as the log shows it: the most
+    analog values any protobuf sample holds, or more where a short frame's
+    analog_in_data_mask names a later enabled channel (a log in which one
+    channel never converts holds no full frame, but its masks still count
+    the channels). A mask that does not fit its own frame is not counted."""
+    widest = 0
+    for m in messages[start_index:]:
+        count = len(getattr(m, "analog_in_data_float", ()) or ()) or len(
+            getattr(m, "analog_in_data", ()) or ()
+        )
+        mask = int(getattr(m, "analog_in_data_mask", 0) or 0)
+        if mask and mask_fits(mask, count, None):
+            count = max(count, mask.bit_length())
+        widest = max(widest, count)
+    return widest
 
 
 _SHORT_FRAME_SKIPPED_WARNING = (
@@ -2156,13 +2161,14 @@ def _produce_samples(
     warned_skipped = False
     widest = _widest_analog_frame(messages, start_index)
     if channels is not None and 0 < widest < len(channels):
-        # No sample in the log holds as many values as the caller named, so
-        # the list is wrong for this log (too long), not every frame short.
+        # No sample in the log holds, or by its mask names, as many channels
+        # as the caller named, so the list is wrong for this log (too long),
+        # not every frame short.
         # It is not applied; samples are read as if nothing named them.
         warnings.warn(
             f"SdCardParseOptions.analog_channels names {len(channels)} "
-            f"channels but no protobuf sample in this log has more than "
-            f"{widest} values; analog_channels is not applied to this log.",
+            f"channels but no protobuf sample in this log has, or names, more "
+            f"than {widest}; analog_channels is not applied to this log.",
             UserWarning,
             stacklevel=2,
         )

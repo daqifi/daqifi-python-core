@@ -44,8 +44,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
     frame with nothing else yields no entry, the clock still advances,
     `SdCardLogSession.rows_skipped` counts it and the parse warns once. A
     full frame's size is `len(analog_channels)`, or, when nothing names the
-    channels, the widest analog frame in the log. An `analog_channels` list
-    longer than every frame in the log is wrong for that log: it is not
+    channels, the widest analog frame in the log (counting the channels a
+    short frame's mask names). An `analog_channels` list longer than every
+    frame in the log, masks included, is wrong for that log: it is not
     applied, the parse says so, and samples are read as if nothing named
     them. For a masked short frame in a log whose channels nothing names,
     `SdCardLogEntry.analog_channels` gives the values' enabled-channel

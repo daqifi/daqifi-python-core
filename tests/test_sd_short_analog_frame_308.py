@@ -239,3 +239,38 @@ def test_the_skip_warning_is_given_once_per_parse() -> None:
     session, entries, warned = _parse(data, _options(0, 5, 7))
     assert session.rows_skipped == 2
     assert sum("rows_skipped" in w for w in warned) == 1
+
+
+def test_a_log_of_only_masked_short_frames_keeps_a_correct_channel_list() -> None:
+    # Audit round 3: AI0 never converts, so no frame is full, but each mask
+    # names the third enabled channel; the list was taken to be too long and
+    # AI5/AI7 came back as channels 1 and 2 with their calibration.
+    data = _log(_frame(1000, [201, 301], mask=0b110), _frame(1010, [202, 302], mask=0b110))
+    session, entries, warned = _parse(data, _options(0, 5, 7))
+    _assert_reads(entries[0], (5, 201), (7, 301))
+    _assert_reads(entries[1], (5, 202), (7, 302))
+    assert session.rows_skipped == 0
+    assert not [w for w in warned if "not applied" in w]
+
+
+def test_a_list_longer_than_any_mask_names_is_still_not_applied() -> None:
+    data = _log(_frame(1000, [201, 301], mask=0b110), _frame(1010, [101, 201, 301]))
+    session, entries, warned = _parse(data, _options(0, 5, 7, 9))
+    assert [w for w in warned if "not applied to this log" in w]
+    assert entries[0].analog_channels == (1, 2)
+    assert entries[1].analog_channels is None
+
+
+def test_an_unmasked_frame_narrower_than_a_mask_names_is_short_when_nothing_names_the_channels() -> None:
+    data = _log(_frame(1000, [201, 301], mask=0b110), _frame(1010, [202, 302]))
+    session, entries, _ = _parse(data, _options())
+    assert [e.analog_channels for e in entries] == [(1, 2)]
+    assert session.rows_skipped == 1
+
+
+def test_a_mask_that_does_not_fit_its_frame_does_not_widen_the_log() -> None:
+    # Bit 4 of an untrusted mask must not make every full frame look short.
+    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301], mask=0b11100), _frame(1020, [102, 202, 302]))
+    session, entries, _ = _parse(data, _options())
+    assert [len(e.analog_values) for e in entries] == [3, 3]
+    assert session.rows_skipped == 1
