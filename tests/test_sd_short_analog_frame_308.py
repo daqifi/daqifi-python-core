@@ -315,7 +315,7 @@ def test_an_iterator_reused_for_a_second_parse_warns() -> None:
     assert all(e.analog_channels is None for e in entries)
 
 
-def test_a_channel_list_edited_in_place_is_read_as_it_is_at_parse_time() -> None:
+def test_a_channel_list_edited_before_parsing_is_honoured() -> None:
     # Audit round 8: the options are mutable on purpose; round 7's snapshot on
     # assignment made an in-place edit raise or leave a stale list.
     channels = [0, 5, 7, 9]
@@ -326,3 +326,19 @@ def test_a_channel_list_edited_in_place_is_read_as_it_is_at_parse_time() -> None
     assert [e.analog_channels for e in entries] == [(0, 5, 7), (5, 7)]
     assert session.rows_skipped == 0
     assert options.analog_channels is channels
+
+
+def test_an_edit_after_parse_stream_does_not_change_that_session() -> None:
+    # Audit round 9: the list was read at the first sample, not at
+    # parse_stream(), so editing it in between relabelled the session.
+    channels = [0, 5, 7]
+    options = dataclasses.replace(_options(), analog_channels=channels)
+    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301], mask=0b110))
+    session = SdCardFileParser().parse_stream(io.BytesIO(data), "log.bin", options)
+    channels[:] = [1, 2, 3, 9]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        entries = list(session.samples)
+    assert [e.analog_channels for e in entries] == [(0, 5, 7), (5, 7)]
+    assert session.rows_skipped == 0
+    assert not caught

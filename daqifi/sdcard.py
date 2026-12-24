@@ -2371,7 +2371,9 @@ class SdCardFileParser:
             file_created_date,
             tick_period,
             config,
-            options.analog_channels,
+            # Read now, as every other option is: an edit to the caller's
+            # list after this call does not change this session (#308).
+            None if options.analog_channels is None else tuple(options.analog_channels),
             session,
         )
         return session
