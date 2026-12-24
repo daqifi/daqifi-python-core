@@ -1124,6 +1124,16 @@ class NyquistDevice:
         Returns:
             List of file paths
 
+        Raises:
+            SdCardNotPresentException: no card is fitted.
+            SdCardOperationException: the device refused the listing, with
+                its ``**ERROR`` line. Firmware v3.10.0 refuses with ``-200``
+                in standby (power up first with ``SYSTem:POWer:STATe 1``),
+                with SD storage off (:meth:`sd_enable`), or while the card
+                is busy (#301).
+            SdCardListIncompleteException: the device marked the listing
+                incomplete or failed.
+
         Example:
             files = device.sd_list_files()
             for f in files:
@@ -1142,17 +1152,13 @@ class NyquistDevice:
         response = self._comm.send_command(cmd.data)
         lines = response.strip().split('\n')
 
-        # The firmware ends a listing with "__END_OF_LIST__ <status>"; a
-        # listing it marked INCOMPLETE or FAILED isn't the whole card (#188).
-        from .exceptions import SdCardListIncompleteException
-        from .sdcard import _list_end_status, sd_card_listing_status
+        # The checks DaqifiStreamingDevice's listing runs: a refusal (no
+        # card, or an **ERROR line with no file in the reply, as in standby,
+        # #301) raises rather than reading as file names, and a listing the
+        # firmware marked INCOMPLETE or FAILED isn't the whole card (#188).
+        from .sdcard import _is_non_result_line, _list_end_status, check_sd_card_listing
 
-        status = sd_card_listing_status(lines)
-        if status in ("incomplete", "failed"):
-            raise SdCardListIncompleteException(
-                [ln.strip() for ln in lines],
-                f"the device marked the listing {status}",
-            )
+        check_sd_card_listing([ln.strip() for ln in lines])
 
         # Parse file list from response (format: path,size per line)
         files = []
@@ -1192,7 +1198,7 @@ class NyquistDevice:
         sizes = {}
         for line in lines:
             line = line.strip()
-            if _list_end_status(line) is not None:
+            if _list_end_status(line) is not None or _is_non_result_line(line):
                 continue
             # Skip empty lines and prompts
             if line and not line.startswith('DAQIFI') and not line.startswith('#'):

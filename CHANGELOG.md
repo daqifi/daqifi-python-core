@@ -6,6 +6,20 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+<!-- #301 goes in the release after 0.3.0: when 0.3.0's section is cut from
+     [Unreleased], leave this entry here. -->
+### Fixed (after 0.3.0)
+- **`NyquistDevice.sd_list_files()` raises for the device's refusal instead
+  of returning it as file names** (#301). Firmware v3.10.0 refuses an SD
+  listing at once in standby, with SD storage off, or while the card is
+  busy, with an `**ERROR: -200` line and no end-of-listing marker; with no
+  card it sends `Error !! No SD Card Detected` too. The listing returned
+  those lines as files. It now runs the checks `DaqifiStreamingDevice`'s
+  listing runs: no card raises `SdCardNotPresentException`, and a refusal
+  with no file in the reply raises `SdCardOperationException` carrying the
+  device's error. In standby, power up first (`SYSTem:POWer:STATe 1`). An
+  error line beside listed files is no longer listed as a file.
+
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders
   (#287). On `DaqifiStreamingDevice`, `download_sd_card_file` and
