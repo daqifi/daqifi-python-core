@@ -26,7 +26,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
   stream over USB. This catches #300's known cause only: other START refusals
   over WiFi are not detected yet, because reading a reply after a START that
   succeeded would share the link with the stream. USB, older or unknown
-  firmware, and a session that already streams are not checked; an unanswered
+  firmware, and a second START on a connection that already sent one are not
+  checked; a START from an earlier connection does not count. An unanswered
   query lets the START go ahead as before.
 
 ### Behaviour changes

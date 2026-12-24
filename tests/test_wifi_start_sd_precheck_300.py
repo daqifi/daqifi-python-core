@@ -37,10 +37,15 @@ class _FakeDevice:
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _serve(self):
-        try:
-            conn, _ = self._server.accept()
-        except OSError:
-            return
+        # One connection at a time, again after each closes (a reconnect).
+        while True:
+            try:
+                conn, _ = self._server.accept()
+            except OSError:
+                return
+            self._serve_one(conn)
+
+    def _serve_one(self, conn):
         buf = b""
         with conn:
             while True:
@@ -172,3 +177,22 @@ def test_not_checked_over_usb(device_on, monkeypatch) -> None:
     _settle(fake, START)
     assert not fake.sent(SD_QUERY)
     assert fake.sent(START)
+
+
+def test_a_flag_left_from_an_earlier_connection_does_not_skip_it(device_on) -> None:
+    # Audit round 1: is_streaming outlives a reconnect. A START on the old
+    # connection must not skip the check on the new one, where the board may
+    # have stopped and SD storage may be on.
+    fake = _FakeDevice(sd=b"0")
+    device = device_on(fake)
+    device.start_streaming()
+    _settle(fake, START)
+    device.disconnect()
+    device.connect()
+    device._metadata.firmware_version = "3.10.0"
+    fake.sd = b"1"
+    starts = len(fake.sent(START))
+    with pytest.raises(ConfigurationError, match="SD storage is on"):
+        device.start_streaming()
+    time.sleep(0.2)
+    assert len(fake.sent(START)) == starts

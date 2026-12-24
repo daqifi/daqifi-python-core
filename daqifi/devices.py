@@ -2975,6 +2975,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
             send_exchange_wait_s=send_exchange_wait_s,
         )
         self._is_streaming = False
+        # The _connect_generation the last START went out on (#300).
+        self._streaming_generation: Optional[int] = None
         self._is_logging_to_sd = False
         self._streaming_frequency = 100
         # Tracks the most recently fetched SD-card file listing as
@@ -3044,6 +3046,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # correct again.
         self.send(scpi_commands.start_streaming(self._streaming_frequency))
         self._is_streaming = True
+        # The connection this START went out on: the flag outlives a
+        # reconnect, and a stale one must not skip the #300 check.
+        self._streaming_generation = self._connect_generation
         self._set_state(DeviceState.Streaming)
 
     def _refuse_wifi_start_with_sd_enabled(self) -> None:
@@ -3056,10 +3061,15 @@ class DaqifiStreamingDevice(DaqifiDevice):
         state is read on the idle connection, before the START, because a
         reply read after a START that succeeded would share the link with
         the stream. Skipped over USB, on older or unknown firmware, and
-        while this session already streams. An unreadable answer lets the
-        START go ahead as before.
+        while a START already went out on this same connection. A flag left
+        from an earlier connection does not skip it: the board may have
+        stopped or rebooted since. An unreadable answer lets the START go
+        ahead as before.
         """
-        if not self.is_connected or self.is_usb_connection or self._is_streaming:
+        if not self.is_connected or self.is_usb_connection:
+            return
+        if (self._is_streaming
+                and self._streaming_generation == self._connect_generation):
             return
         version = FirmwareVersion.parse(self.metadata.firmware_version)
         if version is None or version < _WIFI_START_REFUSED_WITH_SD_SINCE:
