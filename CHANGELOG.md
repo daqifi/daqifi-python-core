@@ -22,7 +22,10 @@ aims to follow [Semantic Versioning](https://semver.org/).
   then repeat the call. This follows daqifi-core after a download it
   abandoned. Other queries on the same object are not refused and can still
   read the old file's bytes as their reply until it has all arrived (still
-  #268). `SdCardBusyException` takes an optional `message`.
+  #268): measured with an in-order fake board, a plain `*IDN?` after a
+  timed-out download returned the old file's rows. **Reconnect after a
+  timed-out download** before using the object for anything else.
+  `SdCardBusyException` takes an optional `message`.
 
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders
