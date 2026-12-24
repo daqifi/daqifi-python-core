@@ -9,32 +9,39 @@ aims to follow [Semantic Versioning](https://semver.org/).
 <!-- #302 goes in the release after 0.3.0: when 0.3.0's section is cut from
      Unreleased, this entry stays here. -->
 ### Changed (after 0.3.0)
-- **SD listings leave out a firmware manifest while its recording is
-  listed** (#302). Firmware v3.10.0 writes `<recording>.mfst` next to each
-  SD recording, and the listing returned it as one more log file, which
-  `SdCardFileParserFactory` cannot parse (`ValueError`). Now
-  `DaqifiStreamingDevice.get_sd_card_files()`, `sd_card_files` and
-  `NyquistDevice.sd_list_files()` leave it out while its recording, or a
-  part of it (`exp-1.csv`, or a part in a `P001/` folder), is listed. A
-  manifest whose recording is gone is still listed, because the firmware
-  refuses a new recording of that name while it is there. A left-out
-  manifest can still be downloaded by its listed path, and
-  `sd_get_file_size()` knows its size. `NyquistDevice.sd_delete_file()`
-  deletes it by its path; `DaqifiStreamingDevice.delete_sd_card_file()`
-  deletes it by its file name (`exp.csv.mfst`), like any file in the log
-  directory. The pairing is by name, as in daqifi-core
-  (daqifi/daqifi-core#1325), with case ignored. A part number follows the
-  firmware's own rule (1 to 10063, no leading zero, ahead of the name's last
-  dot), which is narrower than daqifi-core's, so a name such as
-  `run-20261101.csv` is not taken for a part and cannot hide an orphan
-  manifest.
-  Deleting a recording does not yet delete its manifest (still #302). Until
-  it does, the leftover manifest is listed after the delete, and
-  `overwrite=True` reuses the name. **A loop that deletes every listed file
-  no longer deletes the manifests**, because they are not listed while
-  their recordings are: after it, the firmware refuses a new recording under
-  those names unless `overwrite=True` is passed. List again and delete what
-  is left, or pass `overwrite=True`.
+- **`DaqifiStreamingDevice` leaves a firmware manifest out of its SD
+  listing while its recording is listed, and deletes it with the
+  recording** (#302). Firmware v3.10.0 writes `<recording>.mfst` next to
+  each SD recording, and the listing returned it as one more log file, which
+  `SdCardFileParserFactory` cannot parse (`ValueError`).
+  - `get_sd_card_files()` and `sd_card_files` leave it out while its
+    recording, or a part of it (`exp-1.csv`, or a part in a `P001/` folder),
+    is listed. A manifest whose recording is gone is still listed, because
+    the firmware refuses a new recording of that name while it is there. A
+    left-out manifest can still be downloaded by its listed path, and
+    deleted by its file name (`exp.csv.mfst`). The pairing is by name, as in
+    daqifi-core (daqifi/daqifi-core#1325), with case ignored. A part number
+    follows the firmware's own rule (1 to 10063, no leading zero, ahead of
+    the name's last dot), which is narrower than daqifi-core's, so a name
+    such as `run-20261101.csv` is not taken for a part and cannot hide an
+    orphan manifest.
+  - `delete_sd_card_file()` deletes the manifest of the recording whose last
+    file it deleted, so a loop that deletes every listed file leaves none
+    behind. As in daqifi-core, only after proof: the listing read after the
+    delete is one the firmware marks complete (v3.8.0 and later) and no
+    longer has the file, and the manifest, at most 1 MiB and read back, is
+    all records, names the deleted file, and names no file still listed.
+    Otherwise it stays, and is listed. Best effort: no failure there fails
+    the delete.
+  - Reading the manifest is a download. On this class a download that hits
+    the 30 s idle timeout, with the rest of the file arriving after it, can
+    leave those bytes to be read as the reply of a query sent at that
+    moment. That was already so for any download (#315); a delete can now
+    reach it too, when the device stops mid-manifest for 30 s and then
+    resumes.
+
+  `NyquistDevice.sd_list_files()` is unchanged: it has no such delete, so
+  it still lists every manifest (still #302).
 
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders

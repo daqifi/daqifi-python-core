@@ -1549,7 +1549,8 @@ class SdCardOperations(Protocol):
 
         A firmware manifest (``<recording>.mfst``) is left out while its
         recording, or a part of it, is listed, and can still be downloaded by
-        its path (#302). Deleting a recording does not delete its manifest.
+        its path (#302). On :class:`~daqifi.devices.DaqifiStreamingDevice`,
+        deleting a recording's last file deletes its manifest too.
 
         Raises:
             RuntimeError: if the device is not connected.

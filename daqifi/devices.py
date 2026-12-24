@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import io
 import logging
 import os
 import queue
@@ -44,6 +45,7 @@ from ._internal.comm import (
 )
 from ._internal.scpi import ChannelDirection, ConnectionStatus, DeviceState, StreamInterface
 from ._internal import scpi_commands
+from ._internal import sd_manifest
 from ._internal.sd_manifest import without_paired_manifests
 from .channels import ChannelsPopulatedEventArgs
 from .communication import (
@@ -3125,11 +3127,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         recording is gone is listed, since it stops a new recording of that
         name. A left-out manifest can still be downloaded by its listed path,
         and deleted by its file name (``exp.csv.mfst``) like any file in the
-        log directory (#302).
-        Deleting a recording does not delete its manifest, so a loop that
-        deletes every listed file leaves the paired manifests behind, and the
-        firmware then refuses a new recording under those names unless
-        ``overwrite=True`` is passed.
+        log directory (#302). :meth:`delete_sd_card_file` deletes a
+        recording's manifest with its last file, so a loop that deletes every
+        listed file leaves none behind.
         """
         return tuple(without_paired_manifests(self._sd_card_files, attrgetter("path")))
 
@@ -3499,6 +3499,21 @@ class DaqifiStreamingDevice(DaqifiDevice):
         refusal means the file may be gone or not:
         :class:`SdCardDeleteOutcomeUnknownException`, with the cause chained.
         A failure before it is sent raises as itself: nothing was deleted.
+
+        Deleting the last file of a recording also deletes its manifest
+        (``<recording>.mfst``, firmware v3.10.0 and later), which would make
+        the firmware refuse a new recording of that name (#302). As in
+        daqifi-core, only after proof: the listing read after the delete is
+        complete and no longer has the file, and the manifest, read back,
+        describes the deleted file and no file still listed. This is best
+        effort: the file is gone, and no failure here raises. If a manifest
+        is not deleted, it is listed.
+
+        Reading the manifest is a download, so it has a download's limit on
+        this class: if it hits the 30 s idle timeout and the rest then
+        arrives, a query sent at that moment can read the manifest's bytes
+        as its reply. That was already so after a timed-out download (#315);
+        it can now follow a delete too.
         """
         if not self.is_connected:
             raise DeviceNotConnectedError()
@@ -3582,6 +3597,50 @@ class DaqifiStreamingDevice(DaqifiDevice):
         if self._is_logging_to_sd:
             self._forget_sd_card_sizes()
 
+        # Proof the file is gone: a listing the device marked complete (from
+        # v3.8.0 the reader refuses one it did not), without the file in it.
+        deleted = file_name.lower()
+        if self._sd_listing_marker_expected() and not any(
+            sd_manifest.leaf(f.path).lower() == deleted for f in files
+        ):
+            self._delete_spent_manifests(file_name, files)
+
+    def _delete_spent_manifests(
+        self, deleted_name: str, files: Sequence[SdCardFileInfo]
+    ) -> None:
+        """Delete the manifest of the recording ``deleted_name`` was the last
+        file of, for :meth:`delete_sd_card_file` (#302, daqifi-core's
+        ``DeleteSpentManifestsAsync``). ``files`` is the listing read after
+        the delete.
+
+        A user's own file can have a manifest's name, so one is deleted only
+        after it was read and found to describe the deleted file and none
+        that is still listed. Best effort: the recording is gone, and no
+        failure here may read as if it were not.
+        """
+        listed_paths = [f.path for f in files]
+        try:
+            for candidate in sd_manifest.possible_paths(deleted_name):
+                manifest = sd_manifest.find_only(candidate, files, attrgetter("path"))
+                if manifest is None or not (
+                    0 < (manifest.path_size or 0) <= sd_manifest.MAX_SIZE_IN_BYTES
+                ):
+                    continue
+                contents = io.BytesIO()
+                self.download_sd_card_file(
+                    candidate, contents, expected_size=manifest.path_size
+                )
+                if sd_manifest.is_spent(
+                    contents.getvalue(), manifest.path, deleted_name, listed_paths
+                ):
+                    self.delete_sd_card_file(candidate)
+        except Exception as e:
+            _log.warning(
+                "SD card: a manifest of %r was not deleted (%s); it stays listed.",
+                deleted_name,
+                e,
+            )
+
     @_exclusive_sd_operation
     def format_sd_card(self) -> None:
         """Erase the entire SD card, and return once the device has finished
@@ -3644,11 +3703,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         recording is gone is listed, since it stops a new recording of that
         name. A left-out manifest can still be downloaded by its listed path,
         and deleted by its file name (``exp.csv.mfst``) like any file in the
-        log directory (#302).
-        Deleting a recording does not delete its manifest, so a loop that
-        deletes every listed file leaves the paired manifests behind, and the
-        firmware then refuses a new recording under those names unless
-        ``overwrite=True`` is passed.
+        log directory (#302). :meth:`delete_sd_card_file` deletes a
+        recording's manifest with its last file, so a loop that deletes every
+        listed file leaves none behind.
         """
         if not self.is_connected:
             raise DeviceNotConnectedError()
