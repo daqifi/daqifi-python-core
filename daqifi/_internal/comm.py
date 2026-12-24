@@ -2428,11 +2428,15 @@ class SerialInterface:
     def query_identity(self) -> Optional[str]:
         """``*IDN?`` read as a reply window (see _read_state): the whole
         identity line, or None. For a port a stream may still reach, where
-        a plain query could take a sample for the identity."""
+        a plain query could take a sample for the identity.
+
+        Through _state, so what the read may have queued (a refusal, one
+        matched late after its attempt timed out) is popped before the
+        caller's next setter reads SYSTem:ERRor? (r10 #4, merge audit
+        #5)."""
         if not self.is_open():
             raise RuntimeError("Serial port not open")
-        value, _ = self._read_state(self._IDN_QUERY, 0, kind=REPLY_IDN)
-        return value
+        return self._state(self._IDN_QUERY, 0, kind=REPLY_IDN)
 
     def _receive_error(self, failed: "_ReceiveFailed"):
         """The ConnectionError for a receive failure during the probe: the
