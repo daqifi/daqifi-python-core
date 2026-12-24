@@ -46,7 +46,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
     kept, a frame with nothing else yields no entry, the clock still
     advances, `SdCardLogSession.rows_skipped` counts it and the parse warns
     once. The warning also gives the counts, since an `analog_channels`
-    list longer than the log's frames makes every frame look short.
+    list longer than the log's frames makes every frame look short. An
+    empty `analog_channels` names nothing, as in daqifi-core, and the parse
+    warns once that it was empty.
     Without `analog_channels` and without a mask, a frame cannot be told
     short and is read by position, as before. Firmware before 3.10.0
     writes neither the mask nor the header's channel list, so for its logs

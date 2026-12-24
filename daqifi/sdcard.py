@@ -2133,13 +2133,21 @@ def _produce_samples(
         base_time = anchor_time
     previous_timestamp: Optional[int] = None
     elapsed_seconds = 0.0
-    # An empty list names nothing, as None does (daqifi-core:
-    # channelNumbers is { Count: > 0 }); kept as (), every masked frame would
-    # fail mask_fits(mask, n, 0) and be dropped. Converted first and tested
-    # after: the caller's own object may have no truth value (a numpy array)
-    # or be truthy while empty (an iterator).
+    # Read once per parse into a local tuple, and test the tuple, not the
+    # caller's object (a numpy array has no truth value). An empty list
+    # names nothing, as None does (daqifi-core: channelNumbers is
+    # { Count: > 0 }); kept as (), every masked frame would fail
+    # mask_fits(mask, n, 0) and be dropped. Said once, since an empty list
+    # where the caller meant channels (a reused iterator, say) would
+    # otherwise go unnoticed.
     channels = tuple(channels) if channels is not None else None
-    if not channels:
+    if channels is not None and not channels:
+        warnings.warn(
+            "SdCardParseOptions.analog_channels is empty, so it names no "
+            "channels; protobuf samples are read as if it were not set.",
+            UserWarning,
+            stacklevel=2,
+        )
         channels = None
     warned_unscaled = False
     warned_channel_count = False
@@ -2357,20 +2365,13 @@ class SdCardFileParser:
         )
         # The generator counts the samples it leaves out on the session
         # (rows_skipped, #308), so it is made once the session exists.
-        channels = options.analog_channels
-        if channels is not None and iter(channels) is channels:
-            # A one-shot iterator (a list, tuple or array is read afresh by
-            # each parse): read it once and keep what it held, so the next
-            # parse with these options sees the same channels, not an empty
-            # one (#308).
-            channels = options.analog_channels = tuple(channels)
         session.samples = _produce_samples(
             all_messages,
             stream_start_index,
             file_created_date,
             tick_period,
             config,
-            channels,
+            options.analog_channels,
             session,
         )
         return session

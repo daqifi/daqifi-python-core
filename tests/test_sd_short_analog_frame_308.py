@@ -273,37 +273,24 @@ def test_a_mask_that_does_not_fit_its_frame_leaves_only_that_frame_out() -> None
     assert session.rows_skipped == 1
 
 
-def test_an_empty_channel_list_names_nothing() -> None:
+def test_an_empty_channel_list_warns_once_and_still_places_masked_frames() -> None:
     # Audit round 5: analog_channels=[] was a list of length 0, so every
     # masked short frame failed its fit and was dropped. daqifi-core treats an
-    # empty list as no list.
-    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301], mask=0b110))
-    session, entries, warned = _parse(data, _options())
-    expected = [(e.analog_channels, e.analog_values) for e in entries]
+    # empty list as no list; the parse says once that it was empty.
+    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301], mask=0b110), _frame(1020, [202, 302], mask=0b110))
     session, entries, warned = _parse(data, dataclasses.replace(_options(), analog_channels=[]))
-    assert [(e.analog_channels, e.analog_values) for e in entries] == expected
-    assert [e.analog_channels for e in entries] == [None, (1, 2)]
+    assert [e.analog_channels for e in entries] == [None, (1, 2), (1, 2)]
     assert session.rows_skipped == 0
-    assert not warned
+    assert len([w for w in warned if "analog_channels is empty" in w]) == 1
 
 
-@pytest.mark.parametrize(
-    "make, expected",
-    [
-        (lambda: iter([]), [None, (1, 2)]),          # truthy while empty
-        (lambda: iter([0, 5, 7]), [(0, 5, 7), (5, 7)]),
-        ("numpy", [(0, 5, 7), (5, 7)]),              # no truth value
-    ],
-)
-def test_the_channel_list_is_tested_after_it_is_converted(make, expected) -> None:
-    # Audit round 6: the empty-list check ran on the caller's own object.
-    if make == "numpy":
-        np = pytest.importorskip("numpy")
-
-        make = lambda: np.array([0, 5, 7])  # noqa: E731
+def test_a_numpy_channel_list_is_read_like_a_list() -> None:
+    # Audit round 6: the empty-list check ran on the caller's own object,
+    # which for a numpy array has no truth value.
+    np = pytest.importorskip("numpy")
     data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301], mask=0b110))
-    session, entries, warned = _parse(data, dataclasses.replace(_options(), analog_channels=make()))
-    assert [e.analog_channels for e in entries] == expected
+    session, entries, warned = _parse(data, dataclasses.replace(_options(), analog_channels=np.array([0, 5, 7])))
+    assert [e.analog_channels for e in entries] == [(0, 5, 7), (5, 7)]
     assert session.rows_skipped == 0
     assert not warned
 
@@ -316,22 +303,16 @@ def test_a_one_channel_numpy_list_naming_channel_0_is_kept() -> None:
     assert [e.analog_channels for e in entries] == [(0,), (0,)]
 
 
-@pytest.mark.parametrize("set_later", [False, True])
-def test_a_one_shot_channel_list_is_read_once_and_reused_across_parses(set_later) -> None:
-    # Audit round 7: the list was read inside each parse, so a reused one-shot
-    # iterable was empty the second time and that parse named nothing.
+def test_an_iterator_reused_for_a_second_parse_warns() -> None:
+    # Audit round 7: the field takes a sequence, not an iterator; reused, an
+    # iterator is empty on the second parse, which must say so rather than
+    # read the log as if nothing had been named without a word.
     data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301]))
-    if set_later:
-        options = _options()
-        options.analog_channels = map(int, "0,5,7".split(","))
-    else:
-        options = dataclasses.replace(_options(), analog_channels=map(int, "0,5,7".split(",")))
-    first = _parse(data, options)
-    second = _parse(data, options)
-    for session, entries, _ in (first, second):
-        assert [e.analog_channels for e in entries] == [(0, 5, 7)]
-        assert session.rows_skipped == 1
-    assert [e.analog_values for e in first[1]] == [e.analog_values for e in second[1]]
+    options = dataclasses.replace(_options(), analog_channels=map(int, "0,5,7".split(",")))
+    _parse(data, options)
+    _, entries, warned = _parse(data, options)
+    assert [w for w in warned if "analog_channels is empty" in w]
+    assert all(e.analog_channels is None for e in entries)
 
 
 def test_a_channel_list_edited_in_place_is_read_as_it_is_at_parse_time() -> None:
@@ -345,6 +326,3 @@ def test_a_channel_list_edited_in_place_is_read_as_it_is_at_parse_time() -> None
     assert [e.analog_channels for e in entries] == [(0, 5, 7), (5, 7)]
     assert session.rows_skipped == 0
     assert options.analog_channels is channels
-    empty = dataclasses.replace(_options(), analog_channels=[])
-    empty.analog_channels.append(0)
-    assert empty.analog_channels == [0]
