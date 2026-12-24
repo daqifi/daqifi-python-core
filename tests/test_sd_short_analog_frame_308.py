@@ -145,15 +145,46 @@ def test_unmasked_short_frame_with_nothing_else_in_it_yields_no_entry_and_the_cl
     assert session.rows_skipped == 1
 
 
-def test_unmasked_frames_when_nothing_names_the_channels_are_read_by_position() -> None:
-    # How many values a full frame holds is not known here, so no frame can be
-    # called short.
-    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [101, 201]))
+def test_unmasked_short_frame_is_told_by_the_log_width_when_nothing_names_the_channels() -> None:
+    # Audit round 2: with no channel list, the widest frame of the log is a
+    # full frame's size, so a narrower unmasked frame is short. Read by
+    # position (the old reading), AI5's code took position 0's calibration.
+    # A deliberate difference from daqifi-core, which reads it by position.
+    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301]), _frame(1020, [102, 202, 302]))
     session, entries, warned = _parse(data, _options())
-    assert [len(e.analog_values) for e in entries] == [3, 2]
+    assert [len(e.analog_values) for e in entries] == [3, 3]
+    assert all(e.analog_channels is None for e in entries)
+    assert session.rows_skipped == 1
+    assert [w for w in warned if "rows_skipped" in w]
+
+
+def test_a_log_whose_frames_all_have_one_width_is_read_by_position() -> None:
+    data = _log(_frame(1000, [100, 200]), _frame(1010, [101, 201]))
+    session, entries, warned = _parse(data, _options())
+    assert [len(e.analog_values) for e in entries] == [2, 2]
     assert all(e.analog_channels is None for e in entries)
     assert session.rows_skipped == 0
     assert not [w for w in warned if "#308" in w]
+
+
+def test_a_channel_list_longer_than_every_frame_is_not_applied_and_nothing_is_dropped() -> None:
+    # Audit round 2: no sample reaches the caller's count, so the list is
+    # wrong for this log; every frame being short would be the alternative,
+    # and it dropped all analog data behind a warning blaming the firmware.
+    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [101, 201, 301]))
+    session, entries, warned = _parse(data, _options(0, 1, 2, 3))
+    assert [len(e.analog_values) for e in entries] == [3, 3]
+    assert all(e.analog_channels is None for e in entries)
+    assert session.rows_skipped == 0
+    assert [w for w in warned if "not applied to this log" in w]
+    assert not [w for w in warned if "rows_skipped" in w]
+
+
+def test_with_a_too_long_list_a_short_frame_is_still_told_by_the_log_width() -> None:
+    data = _log(_frame(1000, [100, 200, 300]), _frame(1010, [201, 301]))
+    session, entries, _ = _parse(data, _options(0, 1, 2, 3))
+    assert [len(e.analog_values) for e in entries] == [3]
+    assert session.rows_skipped == 1
 
 
 @pytest.mark.parametrize(

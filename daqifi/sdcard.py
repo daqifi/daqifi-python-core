@@ -1670,7 +1670,11 @@ class SdCardLogEntry:
     # The channel number of each of analog_values, in the same order. The
     # firmware logs only enabled channels, so position i is not channel i.
     # None where the file doesn't say and the caller didn't either (a
-    # protobuf log without SdCardParseOptions.analog_channels).
+    # protobuf log without SdCardParseOptions.analog_channels). One
+    # exception, in such a log: a short frame that says which channels it
+    # holds (analog_in_data_mask, #308) gives their enabled-channel
+    # POSITIONS, the index each value would have in a full frame, not
+    # channel numbers. Its other samples are None, read by position.
     analog_channels: Optional[Tuple[int, ...]] = None
 
     def __post_init__(self) -> None:
@@ -2062,7 +2066,10 @@ def _read_all_messages(
 
 
 def _resolve_entry_channels(
-    value_count: int, mask: int, named: Optional[Tuple[int, ...]]
+    value_count: int,
+    mask: int,
+    named: Optional[Tuple[int, ...]],
+    width: int,
 ) -> Tuple[bool, Optional[Tuple[int, ...]]]:
     """Which channel each of a protobuf sample's analog values belongs to
     (#308) -> (known, channels).
@@ -2072,26 +2079,44 @@ def _resolve_entry_channels(
     channels and get those channels' calibration. ``channels`` None: nothing
     names them and the frame is not short, so they stay positional.
 
-    - No mask: a frame with fewer values than ``named`` is short and is not
+    ``width`` is a full frame's value count: ``len(named)`` when the caller
+    named the channels, else the widest analog frame in the log (the
+    firmware logs every enabled channel on a full frame).
+
+    - No mask: a frame with fewer values than ``width`` is short and is not
       known (firmware before 3.10.0 says nothing about which channel is
-      missing). With nothing named, a full frame's size is not known, so the
-      frame is read by position. More values than named is the caller's
-      list being wrong; the caller warns about it as before.
+      missing). More values than named is the caller's list being wrong;
+      the caller warns about it as before.
     - A mask that fits: each value goes to the channel at its position,
       ``named[position]``, or the position itself when nothing names them,
       as a full frame's position would.
     - A mask that does not fit its frame is not trusted.
-    Matches daqifi-core's ``SdCardFileParser.TryResolveChannels``."""
+    Follows daqifi-core's ``SdCardFileParser.TryResolveChannels``, except
+    that with nothing named daqifi-core reads an unmasked short frame by
+    position."""
     if value_count == 0:
         return True, ()
     if not mask:
-        if named is not None and value_count < len(named):
+        if value_count < width:
             return False, None
         return True, named if named is not None and value_count == len(named) else None
     if not mask_fits(mask, value_count, len(named) if named is not None else None):
         return False, None
     positions = mask_positions(mask)
     return True, tuple(named[p] if named is not None else p for p in positions)
+
+
+def _widest_analog_frame(messages: Sequence[Any], start_index: int) -> int:
+    """The most analog values any protobuf sample in the log holds: a full
+    frame's count, unless every frame of the log is short."""
+    return max(
+        (
+            len(getattr(m, "analog_in_data_float", ()) or ())
+            or len(getattr(m, "analog_in_data", ()) or ())
+            for m in messages[start_index:]
+        ),
+        default=0,
+    )
 
 
 _SHORT_FRAME_SKIPPED_WARNING = (
@@ -2129,6 +2154,20 @@ def _produce_samples(
     warned_unscaled = False
     warned_channel_count = False
     warned_skipped = False
+    widest = _widest_analog_frame(messages, start_index)
+    if channels is not None and 0 < widest < len(channels):
+        # No sample in the log holds as many values as the caller named, so
+        # the list is wrong for this log (too long), not every frame short.
+        # It is not applied; samples are read as if nothing named them.
+        warnings.warn(
+            f"SdCardParseOptions.analog_channels names {len(channels)} "
+            f"channels but no protobuf sample in this log has more than "
+            f"{widest} values; analog_channels is not applied to this log.",
+            UserWarning,
+            stacklevel=2,
+        )
+        channels = None
+    width = len(channels) if channels is not None else widest
 
     i = start_index
     while i < len(messages):
@@ -2191,7 +2230,7 @@ def _produce_samples(
         count = len(analog_float) or len(analog_raw)
         # The clock above has already moved, so a sample left out here does
         # not shift the next one's timestamp.
-        known, sample_channels = _resolve_entry_channels(count, mask, channels)
+        known, sample_channels = _resolve_entry_channels(count, mask, channels, width)
         if not known:
             if session is not None:
                 session.rows_skipped += 1

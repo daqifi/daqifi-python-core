@@ -1612,6 +1612,13 @@ class AsyncStreamManager:
             on_recording_change=on_recording_change,
         )
 
+    @property
+    def short_frames_dropped(self) -> int:
+        """The wrapped stream's :attr:`StreamManager.short_frames_dropped`:
+        protobuf frames dropped this session because their channels cannot
+        be told (#308)."""
+        return self._stream.short_frames_dropped
+
     async def start(self):
         """Start streaming (async)"""
         import asyncio

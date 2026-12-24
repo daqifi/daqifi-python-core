@@ -183,3 +183,18 @@ def test_a_stream_delivers_masked_frames_and_counts_the_rest_per_session() -> No
     stream.start()
     stream.stop()
     assert stream.short_frames_dropped == 0
+
+
+def test_the_async_stream_reports_the_same_count() -> None:
+    # Audit round 2: create_stream(async_mode=True) returns an
+    # AsyncStreamManager, which had no short_frames_dropped.
+    from daqifi.streaming import AsyncStreamManager
+
+    comm = SerialInterface("TEST-NOT-A-PORT", timeout=0.3)
+    stream = AsyncStreamManager(comm, channels=[0, 5, 7])
+    inner = stream._stream
+    inner._device_channels = [0, 5, 7]
+    inner._tick_rate_hz = 1000
+    assert stream.short_frames_dropped == 0
+    inner._samples_from_pb_message(_msg([201, 301]))
+    assert stream.short_frames_dropped == 1

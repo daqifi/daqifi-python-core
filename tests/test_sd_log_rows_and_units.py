@@ -218,11 +218,19 @@ def test_a_sample_with_fewer_values_than_the_named_channels_is_left_out() -> Non
     # Was read by position with analog_channels None; a short frame's values
     # then land on the next channels (#308). With no mask, which channel is
     # missing cannot be told, so the values are left out and counted.
+    # A full frame is in the log too: in a log where no sample reaches the
+    # named count, the list itself is taken to be wrong (see
+    # test_sd_short_analog_frame_308.py).
     options = SdCardParseOptions(analog_channels=[1, 2, 3])
-    data = _wire(_status(), DaqifiOutMessage(msg_time_stamp=1, analog_in_data_float=[1.0, 2.0]))
+    data = _wire(
+        _status(),
+        DaqifiOutMessage(msg_time_stamp=1, analog_in_data_float=[1.0, 2.0, 3.0]),
+        DaqifiOutMessage(msg_time_stamp=2, analog_in_data_float=[1.0, 2.0]),
+    )
     session = _bin(data, options)
     with pytest.warns(UserWarning, match="rows_skipped"):
-        assert list(session.samples) == []
+        samples = list(session.samples)
+    assert [s.analog_channels for s in samples] == [(1, 2, 3)]
     assert session.rows_skipped == 1
 
 
