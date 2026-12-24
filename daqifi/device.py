@@ -1132,7 +1132,10 @@ class NyquistDevice:
                 with SD storage off (:meth:`sd_enable`), or while the card
                 is busy (#301).
             SdCardListIncompleteException: the device marked the listing
-                incomplete or failed.
+                incomplete or failed, as for a directory that does not exist.
+
+        A refused listing also drops the sizes of the earlier listing, so
+        :meth:`sd_get_file_size` answers 0 until the next listing.
 
         Example:
             files = device.sd_list_files()
@@ -1152,13 +1155,35 @@ class NyquistDevice:
         response = self._comm.send_command(cmd.data)
         lines = response.strip().split('\n')
 
-        # The checks DaqifiStreamingDevice's listing runs: a refusal (no
-        # card, or an **ERROR line with no file in the reply, as in standby,
-        # #301) raises rather than reading as file names, and a listing the
-        # firmware marked INCOMPLETE or FAILED isn't the whole card (#188).
-        from .sdcard import _is_non_result_line, _list_end_status, check_sd_card_listing
+        # A listing the firmware marked INCOMPLETE or FAILED isn't the whole
+        # card (#188). That check runs first, so a missing directory (a
+        # FAILED listing) still raises SdCardListIncompleteException.
+        from .exceptions import SdCardListIncompleteException
+        from .sdcard import (
+            _is_non_result_line,
+            _list_end_status,
+            sd_card_listing_status,
+            throw_if_sd_card_list_error,
+        )
 
-        check_sd_card_listing([ln.strip() for ln in lines])
+        stripped = [ln.strip() for ln in lines]
+        status = sd_card_listing_status(stripped)
+        if status in ("incomplete", "failed"):
+            raise SdCardListIncompleteException(
+                stripped, f"the device marked the listing {status}"
+            )
+        # A refusal (no card, or an **ERROR line with no file in the reply,
+        # as in standby, #301) raises rather than reading as file names, as
+        # DaqifiStreamingDevice's listing does. The device has just said it
+        # cannot list the card, so the sizes of an earlier listing are
+        # dropped first, as a listing with no files would drop them.
+        try:
+            throw_if_sd_card_list_error(stripped)
+        except Exception:
+            with self._file_sizes_lock:
+                if self._file_sizes_generation == generation_at_entry:
+                    self._file_sizes = {}
+            raise
 
         # Parse file list from response (format: path,size per line)
         files = []

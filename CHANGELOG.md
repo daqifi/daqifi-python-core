@@ -17,8 +17,11 @@ aims to follow [Semantic Versioning](https://semver.org/).
   those lines as files. It now runs the checks `DaqifiStreamingDevice`'s
   listing runs: no card raises `SdCardNotPresentException`, and a refusal
   with no file in the reply raises `SdCardOperationException` carrying the
-  device's error. In standby, power up first (`SYSTem:POWer:STATe 1`). An
-  error line beside listed files is no longer listed as a file.
+  device's error. In standby, power up first (`SYSTem:POWer:STATe 1`). A
+  listing the device marks failed, such as a directory that does not exist,
+  still raises `SdCardListIncompleteException`. A refused listing drops the
+  earlier listing's sizes, so `sd_get_file_size()` answers 0. An error line
+  beside listed files is no longer listed as a file.
 
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders

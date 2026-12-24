@@ -71,6 +71,7 @@ def sd_card_present(device_info: DeviceInfo) -> bool:
     believe SD coverage was running when it wasn't.
     """
     from daqifi.device import NyquistDevice
+    from daqifi.exceptions import SdCardNotPresentException
 
     port = device_info.port
     if not port:
@@ -84,12 +85,13 @@ def sd_card_present(device_info: DeviceInfo) -> bool:
         # next SD command can hit error -200.
         dev._comm.send_command("SYSTem:COMMunicate:LAN:ENAbled 0", delay=0.5)
         dev._comm.send_command("SYSTem:STORage:SD:ENAble 1", delay=0.5)
-        files = dev.sd_list_files()
-        # Firmware sentinel for empty slot: returns a single
-        # "Error !! No SD Card Detected" pseudo-file plus the
-        # standard "**ERROR: -200" error-queue marker.
-        joined = " ".join(files).lower()
-        return "no sd card" not in joined
+        # An empty slot ("Error !! No SD Card Detected" plus "**ERROR:
+        # -200") raises SdCardNotPresentException (python-core #301).
+        try:
+            dev.sd_list_files()
+        except SdCardNotPresentException:
+            return False
+        return True
     finally:
         # Hand the SPI bus back to LAN so subsequent fixtures don't
         # inherit SD-on / LAN-off. Best-effort — disconnect is what

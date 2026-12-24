@@ -20,14 +20,15 @@ NO_CARD = b"\r\nError !! No SD Card Detected\r\n" + REFUSED
 
 
 class _Board:
-    """Answers every command with ``reply``, through the real send_command."""
+    """Answers each command with the next of ``replies`` (the last one
+    repeats), through the real send_command."""
 
-    def __init__(self, reply):
-        self.reply, self.buf = reply, b""
+    def __init__(self, *replies):
+        self.replies, self.buf = list(replies), b""
         self.is_open, self.timeout, self.out_waiting = True, 0.1, 0
 
     def write(self, data):
-        self.buf += self.reply
+        self.buf += self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
         return len(data)
 
     @property
@@ -45,9 +46,9 @@ class _Board:
         self.buf = b""
 
 
-def _list(reply):
+def _list(*replies):
     device = NyquistDevice("COM41")
-    device._comm._serial = _Board(reply)
+    device._comm._serial = _Board(*replies)
     device._comm.is_open = lambda: True
     return device, device.sd_list_files
 
@@ -89,3 +90,24 @@ def test_a_listing_marked_incomplete_still_raises() -> None:
     _, list_files = _list(b"DAQiFi/exp.csv 15001\r\n__END_OF_LIST__ INCOMPLETE\r\n")
     with pytest.raises(SdCardListIncompleteException):
         list_files()
+
+
+def test_a_missing_directory_still_raises_list_incomplete() -> None:
+    """The firmware writes the FAILED marker with "Failed to open
+    directory"; callers catching SdCardListIncompleteException (#188) still
+    catch it."""
+    _, list_files = _list(
+        b"[Error:4]Failed to open directory [DAQiFi]\r\n\r\n__END_OF_LIST__ FAILED\r\n"
+    )
+    with pytest.raises(SdCardListIncompleteException):
+        list_files()
+
+
+@pytest.mark.parametrize("refusal", [NO_CARD, REFUSED], ids=["no card", "refused"])
+def test_a_refusal_drops_the_earlier_listings_sizes(refusal) -> None:
+    device, list_files = _list(b"DAQiFi/log.bin 3\r\n__END_OF_LIST__ OK\r\n", refusal)
+    assert list_files() == ["DAQiFi/log.bin"]
+    assert device.sd_get_file_size("DAQiFi/log.bin") == 3
+    with pytest.raises(SdCardOperationException):
+        list_files()
+    assert device.sd_get_file_size("DAQiFi/log.bin") == 0
