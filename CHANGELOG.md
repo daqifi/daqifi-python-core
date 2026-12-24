@@ -86,6 +86,19 @@ aims to follow [Semantic Versioning](https://semver.org/).
   serial it is held to.
   `DaqifiStreamingDevice` sends `SYSTem:STReam:STOP` before the echo setter
   instead of after it. Discovery probes are unchanged.
+  Known limitations (accepted), each only under its precondition:
+  - A query of the state's shape (`*IDN?;:...`) that the caller sends
+    itself, through `verify` or `send_query`, and that is answered late
+    can be taken as the state: a recording then reads as idle, or an
+    ignored STOP as confirmed.
+  - An I/O error (EIO) while a stop's confirmation is read, then that
+    reply arriving late and a session restarted elsewhere, can make a
+    retried `stop_session()` confirm a stop that did not happen.
+  - A state reply more than about 18 s late can be read as the identity
+    (`firmware_version` then ends in `;<condition>`).
+  - `SYSTem:ERRor?` replies more than about 1.1 s late, during the pop at
+    the end of `connect()`, can make the next setter the board refused
+    read as a success.
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
   refuses the start, instead of returning as if logging had begun. It clears
   the error queue first with `*CLS` (which also clears the event status

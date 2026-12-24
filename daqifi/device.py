@@ -348,6 +348,25 @@ class NyquistDevice:
                   is read before the STOP, so the confirm's own reply
                   gives the serial it is held to.
 
+                Known limitations (accepted), each only under its
+                precondition:
+
+                - A query of the state's shape (``*IDN?;:...``) that the
+                  caller sends itself, through `verify` or
+                  ``send_query``, and that is answered late can be taken
+                  as the state: a recording then reads as idle, or an
+                  ignored STOP as confirmed.
+                - An I/O error (EIO) while a stop's confirmation is read,
+                  then that reply arriving late and a session restarted
+                  elsewhere, can make a retried :meth:`stop_session`
+                  confirm a stop that did not happen.
+                - A state reply more than about 18 s late can be read as
+                  the identity (``firmware_version`` then ends in
+                  ``;<condition>``).
+                - ``SYSTem:ERRor?`` replies more than about 1.1 s late,
+                  during the pop at the end of connect(), can make the
+                  next setter the board refused read as a success.
+
         Returns:
             Connected NyquistDevice instance
 
@@ -647,7 +666,9 @@ class NyquistDevice:
         is not confirmed, :attr:`session_active` is None (unknown); when
         the port keeps pouring, True. Cached SD file sizes are forgotten on
         every exit, a raise included: once the STOP may have gone out, a
-        recording may have changed the card.
+        recording may have changed the card. A retry after an I/O error
+        while the confirmation was read has a known limitation (see
+        :meth:`connect`).
 
         Do not use it to stop a stream this object started with
         :meth:`create_stream`: call that manager's ``stop()``, which also
