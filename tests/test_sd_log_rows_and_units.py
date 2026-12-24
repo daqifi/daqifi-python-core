@@ -206,12 +206,24 @@ def test_protobuf_samples_without_given_channels_name_none() -> None:
     assert sample.analog_channels is None
 
 
-def test_a_channel_list_of_the_wrong_length_warns_and_is_not_applied() -> None:
-    options = SdCardParseOptions(analog_channels=[1, 2, 3])
+def test_a_channel_list_shorter_than_the_sample_warns_and_is_not_applied() -> None:
+    options = SdCardParseOptions(analog_channels=[1])
     data = _wire(_status(), DaqifiOutMessage(msg_time_stamp=1, analog_in_data_float=[1.0, 2.0]))
     with pytest.warns(UserWarning, match="analog_channels"):
         (sample,) = _bin(data, options).samples
     assert sample.analog_channels is None
+
+
+def test_a_sample_with_fewer_values_than_the_named_channels_is_left_out() -> None:
+    # Was read by position with analog_channels None; a short frame's values
+    # then land on the next channels (#308). With no mask, which channel is
+    # missing cannot be told, so the values are left out and counted.
+    options = SdCardParseOptions(analog_channels=[1, 2, 3])
+    data = _wire(_status(), DaqifiOutMessage(msg_time_stamp=1, analog_in_data_float=[1.0, 2.0]))
+    session = _bin(data, options)
+    with pytest.warns(UserWarning, match="rows_skipped"):
+        assert list(session.samples) == []
+    assert session.rows_skipped == 1
 
 
 def test_json_samples_name_their_channels() -> None:
