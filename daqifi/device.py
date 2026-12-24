@@ -1110,6 +1110,7 @@ class NyquistDevice:
         Example:
             device.sd_enable(True)
         """
+        self._refuse_while_sd_get_unfinished("set SD")  # #268
         # Can change what is on the card, so a listed size is no longer a
         # safe answer from sd_get_file_size() (see _forget_sd_file_sizes).
         self._forget_sd_file_sizes()
@@ -1132,6 +1133,7 @@ class NyquistDevice:
             for f in files:
                 print(f)
         """
+        self._refuse_while_sd_get_unfinished("list")  # #268
         if directory:
             cmd = scpi_commands.get_sd_file_list_for_directory(directory)
         else:
@@ -1424,6 +1426,22 @@ class NyquistDevice:
 
         return self._receive_sd_file(filename, cmd, timeout, idle_reset=False)
 
+    def _refuse_while_sd_get_unfinished(self, call: str) -> None:
+        """Raise ``SdCardBusyException``, before anything is sent, while an
+        ``SD:GET`` is owed its end (#268): the rest of that file would be read
+        as this call's reply. ``call`` names what the caller then repeats."""
+        from .exceptions import SdCardBusyException
+        if self._sd_get_unfinished:
+            raise SdCardBusyException(
+                (),
+                message=(
+                    "An earlier SD card download on this connection did not "
+                    "finish, so the rest of that file may still be arriving "
+                    "and would be read as the reply. Reconnect the device "
+                    f"(connect() again), then {call} again."
+                ),
+            )
+
     def _send_sd_get(self, cmd: str) -> None:
         """Write an ``SD:GET``, unless an earlier one is still owed its end.
 
@@ -1436,17 +1454,7 @@ class NyquistDevice:
         before the write, because a write that fails part-way may still have
         sent the command.
         """
-        from .exceptions import SdCardBusyException
-        if self._sd_get_unfinished:
-            raise SdCardBusyException(
-                (),
-                message=(
-                    "An earlier SD card download on this connection did not "
-                    "finish, so the rest of that file may still be arriving "
-                    "and would be read as this one. Reconnect the device "
-                    "before downloading again."
-                ),
-            )
+        self._refuse_while_sd_get_unfinished("download")
         self._sd_get_unfinished = True
         self._comm._serial.write((cmd + "\r").encode("ascii"))
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
@@ -1674,6 +1682,7 @@ class NyquistDevice:
         Example:
             device.sd_delete_file("old_data.csv")
         """
+        self._refuse_while_sd_get_unfinished("delete")  # #268
         # Can change what is on the card, so a listed size is no longer a
         # safe answer from sd_get_file_size() (see _forget_sd_file_sizes).
         self._forget_sd_file_sizes()
@@ -1691,6 +1700,7 @@ class NyquistDevice:
         Example:
             device.sd_format()  # Careful!
         """
+        self._refuse_while_sd_get_unfinished("format")  # #268
         # Can change what is on the card, so a listed size is no longer a
         # safe answer from sd_get_file_size() (see _forget_sd_file_sizes).
         self._forget_sd_file_sizes()
@@ -1720,6 +1730,7 @@ class NyquistDevice:
             device.sd_set_logging("data.csv")
             # Now streaming will log to SD card
         """
+        self._refuse_while_sd_get_unfinished("set the log")  # #268
         # Names the file a following recording appends to, and the legacy
         # API has no separate "start logging" step that would invalidate
         # later. Forgetting costs a listing; keeping costs a rejected
@@ -1744,6 +1755,7 @@ class NyquistDevice:
             results = device.sd_benchmark(1024)
             print(f"Speed: {results['speed_mbps']:.2f} MB/s")
         """
+        self._refuse_while_sd_get_unfinished("run the benchmark")  # #268
         # Can change what is on the card, so a listed size is no longer a
         # safe answer from sd_get_file_size() (see _forget_sd_file_sizes).
         self._forget_sd_file_sizes()

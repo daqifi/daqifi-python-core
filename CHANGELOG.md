@@ -14,10 +14,15 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `sd_get_file_binary()` ended without the file's end-of-file marker (a
   timeout, a read error, an interrupt), the rest of that file kept arriving,
   and the next download on the same object read it as its own file, with no
-  error. Now such a download leaves the object refusing further downloads
-  with `SdCardBusyException`, sending nothing, until the device is connected
-  again, as daqifi-core does after a download it abandoned.
-  `SdCardBusyException` takes an optional `message`.
+  error, as did `sd_list_files()`, which returned the old file's rows as the
+  listing. Now such a download leaves the object refusing its SD calls
+  (`sd_get_file`, `sd_get_file_binary`, `sd_list_files`, `sd_delete_file`,
+  `sd_enable`, `sd_format`, `sd_set_logging`, `sd_benchmark`) with
+  `SdCardBusyException`, sending nothing: reconnect (`connect()` again),
+  then repeat the call. This follows daqifi-core after a download it
+  abandoned. Other queries on the same object are not refused and can still
+  read the old file's bytes as their reply until it has all arrived (still
+  #268). `SdCardBusyException` takes an optional `message`.
 
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders

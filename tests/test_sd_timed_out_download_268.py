@@ -109,3 +109,27 @@ def test_a_get_whose_send_did_not_complete_also_refuses_the_next() -> None:
     board.out_waiting = 0
     with pytest.raises(SdCardBusyException):
         device.sd_get_file("a.bin", timeout=1.0)
+
+
+SD_CALLS = [
+    ("sd_enable", ()),
+    ("sd_list_files", ()),
+    ("sd_delete_file", ("old.bin",)),
+    ("sd_format", ()),
+    ("sd_set_logging", ("log.bin",)),
+    ("sd_benchmark", ()),
+]
+
+
+@pytest.mark.parametrize("call, args", SD_CALLS, ids=[c for c, _ in SD_CALLS])
+def test_the_other_sd_calls_are_refused_too_and_send_nothing(call, args) -> None:
+    # Measured on main: after a timed-out download, sd_list_files() returned
+    # the old file's rows as the listing.
+    board = _InOrderBoard({"old.bin": OLD}, slow={"old.bin"})
+    device = _device(board)
+    with pytest.raises(TimeoutError):
+        device.sd_get_file_binary("old.bin", timeout=0.2)
+    sent = len(board.written)
+    with pytest.raises(SdCardBusyException, match=r"Reconnect the device \(connect\(\) again\)"):
+        getattr(device, call)(*args)
+    assert len(board.written) == sent
