@@ -29,10 +29,13 @@ aims to follow [Semantic Versioning](https://semver.org/).
   leaves its `-200` queued. Errors of earlier commands
   popped with it, such as the `-256` a download of a missing file queues,
   are added to the exception's message and logged as a warning.
-  A listed `<path> <size>` row is never read as a device error, whatever
-  its name contains, in either class: on `main` a file whose name contains
+  `NyquistDevice`'s listing and the shared no-card and missing-directory
+  checks never read a listed `<path> <size>` row as a device error,
+  whatever its name contains. On `main` a file whose name contains
   `no sd card detected` or `failed to open directory` made
-  `DaqifiStreamingDevice`'s listing raise, and now it is listed.
+  `DaqifiStreamingDevice`'s listing raise; it no longer does. That
+  listing's parser still drops a row starting with `ERROR`, such as one
+  in a working directory named `errors` (#319).
 
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders
