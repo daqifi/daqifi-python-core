@@ -152,7 +152,10 @@ def test_an_earlier_unread_error_is_kept_not_swallowed(caplog) -> None:
             list_files()
     assert '-256,"File name not found' in str(e.value)  # drain_errors strips the end quote
     assert e.value.last_scpi_error == '**ERROR: -200, "Execution error"'
-    assert "-256" in caplog.text
+    assert caplog.messages == [
+        "sd_list_files: errors of earlier commands popped from the device's "
+        'error queue: -256,"File name not found'
+    ]
     assert device._comm._serial.queue == []
 
 

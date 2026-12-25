@@ -24,7 +24,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `SdCardListIncompleteException`. A refused listing drops the earlier
   listing's sizes, so `sd_get_file_size()` answers 0, and pops the device's
   error queue, so the next setter (`power_up()`, `sd_enable()`) does not
-  report the listing's `-200` as its own failure. Errors of earlier commands
+  report the listing's `-200` as its own failure. Only the listing does
+  this: a refused `sd_benchmark()` (#317) or download (#284, #285) still
+  leaves its `-200` queued. Errors of earlier commands
   popped with it, such as the `-256` a download of a missing file queues,
   are added to the exception's message and logged as a warning.
 

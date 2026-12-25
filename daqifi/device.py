@@ -1235,9 +1235,11 @@ class NyquistDevice:
             if earlier:
                 # Errors of earlier commands, not yet read: popping them must
                 # not lose them, so they go on the exception and the log.
-                note = "; also popped from the device's error queue: " + ", ".join(earlier)
+                popped_text = ", ".join(earlier)
+                note = "; also popped from the device's error queue: " + popped_text
                 refusal.args = ((refusal.args[0] if refusal.args else str(refusal)) + note,) + refusal.args[1:]
-                _log.warning("sd_list_files: errors of earlier commands%s", note[5:])
+                _log.warning("sd_list_files: errors of earlier commands popped "
+                             "from the device's error queue: %s", popped_text)
             raise
 
         # Parse file list from response (format: path,size per line)
