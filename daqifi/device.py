@@ -1126,16 +1126,18 @@ class NyquistDevice:
 
         Raises:
             SdCardNotPresentException: no card is fitted.
-            SdCardOperationException: the device refused the listing, with
-                its ``**ERROR`` line. Firmware v3.10.0 refuses with ``-200``
-                in standby (power up first with ``SYSTem:POWer:STATe 1``),
-                with SD storage off (:meth:`sd_enable`), or while the card
-                is busy (#301).
+            SdCardOperationException: the reply holds a device error line
+                (``**ERROR``, ``Error !!``), even beside listed files.
+                Firmware v3.10.0 refuses with ``-200`` in standby (power up
+                first with ``SYSTem:POWer:STATe 1``), with SD storage off
+                (:meth:`sd_enable`), or while the card is busy (#301).
             SdCardListIncompleteException: the device marked the listing
                 incomplete or failed, as for a directory that does not exist.
 
         A refused listing also drops the sizes of the earlier listing, so
-        :meth:`sd_get_file_size` answers 0 until the next listing.
+        :meth:`sd_get_file_size` answers 0 until the next listing, and pops
+        the device's error queue, so the next setter's error check does not
+        read the listing's error as its own.
 
         Example:
             files = device.sd_list_files()
@@ -1158,9 +1160,10 @@ class NyquistDevice:
         # A listing the firmware marked INCOMPLETE or FAILED isn't the whole
         # card (#188). That check runs first, so a missing directory (a
         # FAILED listing) still raises SdCardListIncompleteException.
-        from .exceptions import SdCardListIncompleteException
+        from .exceptions import SdCardListIncompleteException, SdCardOperationException
         from .sdcard import (
             _is_non_result_line,
+            _is_scpi_error_line,
             _list_end_status,
             sd_card_listing_status,
             throw_if_sd_card_list_error,
@@ -1172,17 +1175,33 @@ class NyquistDevice:
             raise SdCardListIncompleteException(
                 stripped, f"the device marked the listing {status}"
             )
-        # A refusal (no card, or an **ERROR line with no file in the reply,
-        # as in standby, #301) raises rather than reading as file names, as
-        # DaqifiStreamingDevice's listing does. The device has just said it
-        # cannot list the card, so the sizes of an earlier listing are
-        # dropped first, as a listing with no files would drop them.
+        # A device error in the reply (no card; an **ERROR line, as in
+        # standby, #301) raises rather than reading as file names. Any error
+        # line raises, also beside file rows or an end marker: a listing the
+        # device aborted is files then its error, and is not the whole card.
+        # The device has just said it cannot list the card, so the sizes of
+        # an earlier listing are dropped, and the error it queued with that
+        # line is popped, so the next setter's SYSTem:ERRor? does not read
+        # it as its own.
+        errors = [ln for ln in stripped if ln and _is_non_result_line(ln)]
         try:
             throw_if_sd_card_list_error(stripped)
+            if errors:
+                last_scpi_error = next(
+                    (ln for ln in reversed(errors) if _is_scpi_error_line(ln)), None)
+                raise SdCardOperationException(
+                    f"The SD card list operation failed: {errors[-1]}",
+                    stripped,
+                    last_scpi_error,
+                )
         except Exception:
             with self._file_sizes_lock:
                 if self._file_sizes_generation == generation_at_entry:
                     self._file_sizes = {}
+            try:
+                self._comm.drain_errors(max_iterations=18, empty_budget=3)
+            except Exception:
+                pass  # best effort: the listing's own error is what is raised
             raise
 
         # Parse file list from response (format: path,size per line)
@@ -1223,7 +1242,7 @@ class NyquistDevice:
         sizes = {}
         for line in lines:
             line = line.strip()
-            if _list_end_status(line) is not None or _is_non_result_line(line):
+            if _list_end_status(line) is not None:
                 continue
             # Skip empty lines and prompts
             if line and not line.startswith('DAQIFI') and not line.startswith('#'):

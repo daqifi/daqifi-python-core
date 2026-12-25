@@ -21,14 +21,23 @@ NO_CARD = b"\r\nError !! No SD Card Detected\r\n" + REFUSED
 
 class _Board:
     """Answers each command with the next of ``replies`` (the last one
-    repeats), through the real send_command."""
+    repeats), through the real send_command. As in libscpi, an ``**ERROR``
+    line in a reply also queues that error, and ``SYSTem:ERRor?`` pops it."""
 
     def __init__(self, *replies):
-        self.replies, self.buf = list(replies), b""
+        self.replies, self.buf, self.queue, self.written = list(replies), b"", [], []
         self.is_open, self.timeout, self.out_waiting = True, 0.1, 0
 
     def write(self, data):
-        self.buf += self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        for command in bytes(data).decode("ascii").splitlines():
+            self.written.append(command)
+            if command.startswith("SYSTem:ERRor?"):
+                self.buf += (self.queue.pop(0) if self.queue else b'0,"No error"') + b"\r\n"
+                continue
+            reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+            self.queue += [ln.split(b"**ERROR: ", 1)[1] for ln in reply.splitlines()
+                           if ln.startswith(b"**ERROR: ")]
+            self.buf += reply
         return len(data)
 
     @property
@@ -68,12 +77,19 @@ def test_no_card_raises_not_present() -> None:
         list_files()
 
 
-def test_an_error_line_beside_files_is_not_a_file() -> None:
-    device, list_files = _list(
-        b"DAQiFi/exp.csv 15001\r\n" + REFUSED + b"__END_OF_LIST__ OK\r\n"
-    )
-    assert list_files() == ["DAQiFi/exp.csv"]
-    assert device.sd_get_file_size("DAQiFi/exp.csv") == 15001
+@pytest.mark.parametrize("reply", [
+    b"DAQiFi/a.bin 3\r\nDAQiFi/b.bin 4\r\n" + REFUSED,
+    b"DAQiFi/a.bin 3\r\n" + REFUSED + b"__END_OF_LIST__ OK\r\n",
+    REFUSED + b"__END_OF_LIST__ OK\r\n",
+    b"DAQiFi/a.bin 3\r\nError !! No SD Card Detected\r\n__END_OF_LIST__ OK\r\n",
+], ids=["aborted after files", "beside files and a marker", "beside a marker", "status text"])
+def test_an_error_line_anywhere_raises(reply) -> None:
+    """A listing the device aborted is files then its error, with no marker;
+    it is not the whole card, so it does not read as a clean listing."""
+    device, list_files = _list(reply)
+    with pytest.raises(SdCardOperationException):
+        list_files()
+    assert device.sd_get_file_size("DAQiFi/a.bin") == 0
 
 
 def test_a_file_whose_name_starts_with_error_is_kept() -> None:
@@ -111,3 +127,14 @@ def test_a_refusal_drops_the_earlier_listings_sizes(refusal) -> None:
     with pytest.raises(SdCardOperationException):
         list_files()
     assert device.sd_get_file_size("DAQiFi/log.bin") == 0
+
+
+@pytest.mark.parametrize("refusal", [NO_CARD, REFUSED], ids=["no card", "refused"])
+def test_a_refusal_pops_its_queued_error(refusal) -> None:
+    """The next setter's SYSTem:ERRor? must not read the listing's -200 as
+    its own: after a refusal, sd_enable(True) succeeds."""
+    device, list_files = _list(refusal, b"")
+    with pytest.raises(SdCardOperationException):
+        list_files()
+    assert device._comm._serial.queue == []
+    device.sd_enable(True)
