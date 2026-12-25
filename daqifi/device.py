@@ -4,6 +4,8 @@ Main device controller for DAQiFi Nyquist devices.
 Provides high-level API for device interaction.
 """
 
+import logging
+import re
 import threading
 from typing import Callable, Dict, Any, Optional, Union, List
 from ._internal.comm import (DataSample, SerialInterface, PowerState, DeviceMetadata,
@@ -121,6 +123,29 @@ def _frame_has_metadata_fields(data: Any) -> bool:
         elif value:
             return True
     return False
+
+
+_log = logging.getLogger(__name__)
+
+#: The error code at the start of a SYSTem:ERRor? entry, or after "**ERROR:".
+_ERROR_CODE = re.compile(r"([+-]?\d+)\s*,")
+
+
+def _errors_queued_before(popped: List[str], own: Optional[str]) -> List[str]:
+    """The entries of a drained error queue that are not the listing's own
+    refusal. The queue is first in, first out, so the listing's error is the
+    newest entry with its code; the rest were queued by earlier commands."""
+    def code(entry: Optional[str]) -> Optional[str]:
+        match = _ERROR_CODE.search(entry or "")
+        return match.group(1).lstrip("+") if match else None
+
+    earlier = [e for e in popped if "DRAIN_INCONCLUSIVE" not in e]
+    own_code = code(own)
+    for i in range(len(earlier) - 1, -1, -1):
+        if own_code is not None and code(earlier[i]) == own_code:
+            del earlier[i]
+            break
+    return earlier
 
 
 class NyquistDevice:
@@ -1124,6 +1149,24 @@ class NyquistDevice:
         Returns:
             List of file paths
 
+        Raises:
+            SdCardNotPresentException: no card is fitted.
+            SdCardOperationException: the reply holds a device error line
+                (``**ERROR``, ``Error !!``), even beside listed files. An
+                error the device sends after the reply has been read, as
+                when its 10 s listing timeout fires, is not seen (#318).
+                Firmware v3.10.0 refuses with ``-200`` in standby (power up
+                first with ``SYSTem:POWer:STATe 1``), with SD storage off
+                (:meth:`sd_enable`), or while the card is busy (#301).
+            SdCardListIncompleteException: the device marked the listing
+                incomplete or failed, as for a directory that does not exist.
+
+        A refused listing also drops the sizes of the earlier listing, so
+        :meth:`sd_get_file_size` answers 0 until the next listing, and pops
+        the device's error queue, so the next setter's error check does not
+        read the listing's error as its own. Errors of earlier commands popped
+        with it are added to the exception's message and logged as a warning.
+
         Example:
             files = device.sd_list_files()
             for f in files:
@@ -1142,17 +1185,62 @@ class NyquistDevice:
         response = self._comm.send_command(cmd.data)
         lines = response.strip().split('\n')
 
-        # The firmware ends a listing with "__END_OF_LIST__ <status>"; a
-        # listing it marked INCOMPLETE or FAILED isn't the whole card (#188).
-        from .exceptions import SdCardListIncompleteException
-        from .sdcard import _list_end_status, sd_card_listing_status
+        # A listing the firmware marked INCOMPLETE or FAILED isn't the whole
+        # card (#188). That check runs first, so a missing directory (a
+        # FAILED listing) still raises SdCardListIncompleteException.
+        from .exceptions import SdCardListIncompleteException, SdCardOperationException
+        from .sdcard import (
+            _is_non_result_line,
+            _is_scpi_error_line,
+            _list_end_status,
+            sd_card_listing_status,
+            throw_if_sd_card_list_error,
+        )
 
-        status = sd_card_listing_status(lines)
+        stripped = [ln.strip() for ln in lines]
+        status = sd_card_listing_status(stripped)
         if status in ("incomplete", "failed"):
             raise SdCardListIncompleteException(
-                [ln.strip() for ln in lines],
-                f"the device marked the listing {status}",
+                stripped, f"the device marked the listing {status}"
             )
+        # A device error in the reply (no card; an **ERROR line, as in
+        # standby, #301) raises rather than reading as file names. Any error
+        # line in this reply raises, also beside file rows or an end marker.
+        # An error that arrives after the read window (the 10 s listing
+        # timeout's -200) is not in this reply and is not seen here (#318).
+        # The device has just said it cannot list the card, so the sizes of
+        # an earlier listing are dropped, and the error it queued with that
+        # line is popped, so the next setter's SYSTem:ERRor? does not read
+        # it as its own.
+        errors = [ln for ln in stripped if ln and _is_non_result_line(ln)]
+        try:
+            throw_if_sd_card_list_error(stripped)
+            if errors:
+                last_scpi_error = next(
+                    (ln for ln in reversed(errors) if _is_scpi_error_line(ln)), None)
+                raise SdCardOperationException(
+                    f"The SD card list operation failed: {errors[-1]}",
+                    stripped,
+                    last_scpi_error,
+                )
+        except Exception as refusal:
+            with self._file_sizes_lock:
+                if self._file_sizes_generation == generation_at_entry:
+                    self._file_sizes = {}
+            try:
+                popped = self._comm.drain_errors(max_iterations=18, empty_budget=3)
+            except Exception:
+                popped = []  # best effort: the listing's own error is still raised
+            earlier = _errors_queued_before(popped, getattr(refusal, "last_scpi_error", None))
+            if earlier:
+                # Errors of earlier commands, not yet read: popping them must
+                # not lose them, so they go on the exception and the log.
+                popped_text = ", ".join(earlier)
+                note = "; also popped from the device's error queue: " + popped_text
+                refusal.args = ((refusal.args[0] if refusal.args else str(refusal)) + note,) + refusal.args[1:]
+                _log.warning("sd_list_files: errors of earlier commands popped "
+                             "from the device's error queue: %s", popped_text)
+            raise
 
         # Parse file list from response (format: path,size per line)
         files = []

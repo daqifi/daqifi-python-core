@@ -519,6 +519,19 @@ def _is_scpi_error_line(line: str) -> bool:
     return upper.startswith("**ERROR") or upper.startswith("ERROR:")
 
 
+def _is_file_row(line: str) -> bool:
+    """A ``<path> <size>`` row, as the firmware lists a file: a last
+    whitespace-separated token of decimal digits after a path. Such a row is
+    never read as a device error, whatever its name contains (#301), except
+    an SCPI error line (``**ERROR``/``ERROR:``), which is never a file row
+    even when it ends in a number."""
+    text = line.strip()
+    if not text or _is_scpi_error_line(text):
+        return False
+    parts = text.rsplit(None, 1)
+    return len(parts) == 2 and parts[1].isascii() and parts[1].isdigit()
+
+
 def _is_non_result_line(line: str) -> bool:
     """Permissive: any line that looks like a device error or status
     message, including firmware text such as ``Error !! ...``.
@@ -537,6 +550,8 @@ def _is_non_result_line(line: str) -> bool:
     land upstream — Qodo /improve pass 4 importance 9 caught the
     false-positive on PR #102.
     """
+    if _is_file_row(line):
+        return False
     trimmed = line.lstrip()
     upper = trimmed.upper()
     return (
@@ -630,10 +645,10 @@ def throw_if_sd_card_reported_error(lines: Sequence[str]) -> None:
             last_scpi_error = line.strip()
             break
     for line in lines_list:
-        if "no sd card detected" in line.lower():
+        if "no sd card detected" in line.lower() and not _is_file_row(line):
             raise SdCardNotPresentException(lines_list, last_scpi_error)
     for line in lines_list:
-        if "failed to open directory" in line.lower():
+        if "failed to open directory" in line.lower() and not _is_file_row(line):
             match = _DIRECTORY_NOT_FOUND_RE.search(line)
             if match and match.group(1) in _DIRECTORY_NOT_FOUND_CODES:
                 raise SdCardDirectoryNotFoundException(
@@ -752,11 +767,11 @@ def throw_if_sd_card_list_error(lines):
     # so a simple "is there any content line?" check would otherwise
     # miss them and pass garbage to the parser.
     for line in lines_list:
-        if "no sd card detected" in line.lower():
+        if "no sd card detected" in line.lower() and not _is_file_row(line):
             raise SdCardNotPresentException(lines_list, last_scpi_error)
 
     for line in lines_list:
-        if "failed to open directory" in line.lower():
+        if "failed to open directory" in line.lower() and not _is_file_row(line):
             match = _DIRECTORY_NOT_FOUND_RE.search(line)
             if match and match.group(1) in _DIRECTORY_NOT_FOUND_CODES:
                 raise SdCardDirectoryNotFoundException(

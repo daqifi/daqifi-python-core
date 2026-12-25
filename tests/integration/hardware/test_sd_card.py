@@ -63,7 +63,8 @@ def sd_card_present(device_info: DeviceInfo) -> bool:
     -200 even when a card IS in the slot.
 
     Returns True when the firmware's response is anything OTHER
-    than the "No SD Card Detected" sentinel; False ONLY when that
+    than the "No SD Card Detected" sentinel (including another
+    refusal, such as -200 in standby); False ONLY when that
     sentinel is observed. Probe-infrastructure errors (port
     missing, connect failure, SCPI write failure) propagate as
     test ERRORs rather than masquerading as silent skips — silent
@@ -71,6 +72,7 @@ def sd_card_present(device_info: DeviceInfo) -> bool:
     believe SD coverage was running when it wasn't.
     """
     from daqifi.device import NyquistDevice
+    from daqifi.exceptions import SdCardNotPresentException, SdCardOperationException
 
     port = device_info.port
     if not port:
@@ -84,12 +86,18 @@ def sd_card_present(device_info: DeviceInfo) -> bool:
         # next SD command can hit error -200.
         dev._comm.send_command("SYSTem:COMMunicate:LAN:ENAbled 0", delay=0.5)
         dev._comm.send_command("SYSTem:STORage:SD:ENAble 1", delay=0.5)
-        files = dev.sd_list_files()
-        # Firmware sentinel for empty slot: returns a single
-        # "Error !! No SD Card Detected" pseudo-file plus the
-        # standard "**ERROR: -200" error-queue marker.
-        joined = " ".join(files).lower()
-        return "no sd card" not in joined
+        # An empty slot ("Error !! No SD Card Detected" plus "**ERROR:
+        # -200") raises SdCardNotPresentException (python-core #301). Any
+        # other refusal (-200 in standby, or while the SD card is busy) says
+        # nothing about the slot, so it counts as present, as before: the
+        # tests' own device powers the board up.
+        try:
+            dev.sd_list_files()
+        except SdCardNotPresentException:
+            return False
+        except SdCardOperationException:
+            return True
+        return True
     finally:
         # Hand the SPI bus back to LAN so subsequent fixtures don't
         # inherit SD-on / LAN-off. Best-effort — disconnect is what

@@ -6,6 +6,37 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+<!-- #301 goes in the release after 0.3.0: when 0.3.0's section is cut from
+     [Unreleased], leave this entry here. -->
+### Fixed (after 0.3.0)
+- **`NyquistDevice.sd_list_files()` raises for the device's refusal instead
+  of returning it as file names** (#301). Firmware v3.10.0 refuses an SD
+  listing at once in standby, with SD storage off, or while the card is
+  busy, with an `**ERROR: -200` line and no end-of-listing marker; with no
+  card it sends `Error !! No SD Card Detected` too. The listing returned
+  those lines as files. Now no card raises `SdCardNotPresentException`, and
+  any other device error line in the reply raises `SdCardOperationException`
+  carrying it, also beside listed files. An error that arrives after the
+  reply has been read, as when the device's 10 s listing timeout fires, is
+  not seen (#318). In standby, power up first
+  (`SYSTem:POWer:STATe 1`). A listing the device marks failed, such as a
+  directory that does not exist, still raises
+  `SdCardListIncompleteException`. A refused listing drops the earlier
+  listing's sizes, so `sd_get_file_size()` answers 0, and pops the device's
+  error queue, so the next setter (`power_up()`, `sd_enable()`) does not
+  report the listing's `-200` as its own failure. Only the listing does
+  this: a refused `sd_benchmark()` (#317) or download (#284, #285) still
+  leaves its `-200` queued. Errors of earlier commands
+  popped with it, such as the `-256` a download of a missing file queues,
+  are added to the exception's message and logged as a warning.
+  `NyquistDevice`'s listing and the shared no-card and missing-directory
+  checks never read a listed `<path> <size>` row as a device error,
+  whatever its name contains. On `main` a file whose name contains
+  `no sd card detected` or `failed to open directory` made
+  `DaqifiStreamingDevice`'s listing raise; it no longer does. That
+  listing's parser still drops a row starting with `ERROR`, such as one
+  in a working directory named `errors` (#319).
+
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders
   (#287). On `DaqifiStreamingDevice`, `download_sd_card_file` and
