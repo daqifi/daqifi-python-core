@@ -138,3 +138,28 @@ def test_a_refusal_pops_its_queued_error(refusal) -> None:
         list_files()
     assert device._comm._serial.queue == []
     device.sd_enable(True)
+
+
+def test_an_earlier_unread_error_is_kept_not_swallowed(caplog) -> None:
+    """Popping the queue after a refusal must not lose an error an earlier
+    command queued and the caller has not read (firmware v3.9.0+ queues a
+    missing-file GET's -256 without writing it): it goes on the exception
+    and the log."""
+    device, list_files = _list(REFUSED, b"")
+    device._comm._serial.queue = [b'-256,"File name not found"']
+    with caplog.at_level("WARNING", logger="daqifi.device"):
+        with pytest.raises(SdCardOperationException) as e:
+            list_files()
+    assert '-256,"File name not found' in str(e.value)  # drain_errors strips the end quote
+    assert e.value.last_scpi_error == '**ERROR: -200, "Execution error"'
+    assert "-256" in caplog.text
+    assert device._comm._serial.queue == []
+
+
+def test_the_listings_own_error_is_not_reported_as_earlier(caplog) -> None:
+    _, list_files = _list(REFUSED, b"")
+    with caplog.at_level("WARNING", logger="daqifi.device"):
+        with pytest.raises(SdCardOperationException) as e:
+            list_files()
+    assert "also popped" not in str(e.value)
+    assert caplog.text == ""

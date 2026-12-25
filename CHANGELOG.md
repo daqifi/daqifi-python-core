@@ -16,14 +16,17 @@ aims to follow [Semantic Versioning](https://semver.org/).
   card it sends `Error !! No SD Card Detected` too. The listing returned
   those lines as files. Now no card raises `SdCardNotPresentException`, and
   any other device error line in the reply raises `SdCardOperationException`
-  carrying it, also beside listed files (a listing the device aborted is its
-  files, then its error). In standby, power up first
+  carrying it, also beside listed files. An error that arrives after the
+  reply has been read, as when the device's 10 s listing timeout fires, is
+  not seen (#318). In standby, power up first
   (`SYSTem:POWer:STATe 1`). A listing the device marks failed, such as a
   directory that does not exist, still raises
   `SdCardListIncompleteException`. A refused listing drops the earlier
   listing's sizes, so `sd_get_file_size()` answers 0, and pops the device's
   error queue, so the next setter (`power_up()`, `sd_enable()`) does not
-  report the listing's `-200` as its own failure.
+  report the listing's `-200` as its own failure. Errors of earlier commands
+  popped with it, such as the `-256` a download of a missing file queues,
+  are added to the exception's message and logged as a warning.
 
 ### Added
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders

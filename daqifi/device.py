@@ -4,6 +4,8 @@ Main device controller for DAQiFi Nyquist devices.
 Provides high-level API for device interaction.
 """
 
+import logging
+import re
 import threading
 from typing import Callable, Dict, Any, Optional, Union, List
 from ._internal.comm import (DataSample, SerialInterface, PowerState, DeviceMetadata,
@@ -121,6 +123,29 @@ def _frame_has_metadata_fields(data: Any) -> bool:
         elif value:
             return True
     return False
+
+
+_log = logging.getLogger(__name__)
+
+#: The error code at the start of a SYSTem:ERRor? entry, or after "**ERROR:".
+_ERROR_CODE = re.compile(r"([+-]?\d+)\s*,")
+
+
+def _errors_queued_before(popped: List[str], own: Optional[str]) -> List[str]:
+    """The entries of a drained error queue that are not the listing's own
+    refusal. The queue is first in, first out, so the listing's error is the
+    newest entry with its code; the rest were queued by earlier commands."""
+    def code(entry: Optional[str]) -> Optional[str]:
+        match = _ERROR_CODE.search(entry or "")
+        return match.group(1).lstrip("+") if match else None
+
+    earlier = [e for e in popped if "DRAIN_INCONCLUSIVE" not in e]
+    own_code = code(own)
+    for i in range(len(earlier) - 1, -1, -1):
+        if own_code is not None and code(earlier[i]) == own_code:
+            del earlier[i]
+            break
+    return earlier
 
 
 class NyquistDevice:
@@ -1127,7 +1152,9 @@ class NyquistDevice:
         Raises:
             SdCardNotPresentException: no card is fitted.
             SdCardOperationException: the reply holds a device error line
-                (``**ERROR``, ``Error !!``), even beside listed files.
+                (``**ERROR``, ``Error !!``), even beside listed files. An
+                error the device sends after the reply has been read, as
+                when its 10 s listing timeout fires, is not seen (#318).
                 Firmware v3.10.0 refuses with ``-200`` in standby (power up
                 first with ``SYSTem:POWer:STATe 1``), with SD storage off
                 (:meth:`sd_enable`), or while the card is busy (#301).
@@ -1137,7 +1164,8 @@ class NyquistDevice:
         A refused listing also drops the sizes of the earlier listing, so
         :meth:`sd_get_file_size` answers 0 until the next listing, and pops
         the device's error queue, so the next setter's error check does not
-        read the listing's error as its own.
+        read the listing's error as its own. Errors of earlier commands popped
+        with it are added to the exception's message and logged as a warning.
 
         Example:
             files = device.sd_list_files()
@@ -1177,8 +1205,9 @@ class NyquistDevice:
             )
         # A device error in the reply (no card; an **ERROR line, as in
         # standby, #301) raises rather than reading as file names. Any error
-        # line raises, also beside file rows or an end marker: a listing the
-        # device aborted is files then its error, and is not the whole card.
+        # line in this reply raises, also beside file rows or an end marker.
+        # An error that arrives after the read window (the 10 s listing
+        # timeout's -200) is not in this reply and is not seen here (#318).
         # The device has just said it cannot list the card, so the sizes of
         # an earlier listing are dropped, and the error it queued with that
         # line is popped, so the next setter's SYSTem:ERRor? does not read
@@ -1194,14 +1223,21 @@ class NyquistDevice:
                     stripped,
                     last_scpi_error,
                 )
-        except Exception:
+        except Exception as refusal:
             with self._file_sizes_lock:
                 if self._file_sizes_generation == generation_at_entry:
                     self._file_sizes = {}
             try:
-                self._comm.drain_errors(max_iterations=18, empty_budget=3)
+                popped = self._comm.drain_errors(max_iterations=18, empty_budget=3)
             except Exception:
-                pass  # best effort: the listing's own error is what is raised
+                popped = []  # best effort: the listing's own error is still raised
+            earlier = _errors_queued_before(popped, getattr(refusal, "last_scpi_error", None))
+            if earlier:
+                # Errors of earlier commands, not yet read: popping them must
+                # not lose them, so they go on the exception and the log.
+                note = "; also popped from the device's error queue: " + ", ".join(earlier)
+                refusal.args = ((refusal.args[0] if refusal.args else str(refusal)) + note,) + refusal.args[1:]
+                _log.warning("sd_list_files: errors of earlier commands%s", note[5:])
             raise
 
         # Parse file list from response (format: path,size per line)
