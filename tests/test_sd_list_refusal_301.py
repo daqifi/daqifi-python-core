@@ -166,3 +166,95 @@ def test_the_listings_own_error_is_not_reported_as_earlier(caplog) -> None:
             list_files()
     assert "also popped" not in str(e.value)
     assert caplog.text == ""
+
+
+# --- A "<path> <size>" row is a file, whatever its name contains (#301 r5) --
+
+import importlib.util
+import os
+
+from daqifi.sdcard import (
+    _is_file_row,
+    check_sd_card_listing,
+    throw_if_sd_card_reported_error,
+)
+
+_spec287 = importlib.util.spec_from_file_location(
+    "_sd_by_path_287_for_301",
+    os.path.join(os.path.dirname(__file__), "test_sd_download_by_path_287.py"),
+)
+_t287 = importlib.util.module_from_spec(_spec287)
+_spec287.loader.exec_module(_t287)
+
+PHRASE_NAMES = [
+    "DAQiFi/no sd card detected.txt",
+    "DAQiFi/Failed to open directory notes.txt",
+    "DAQiFi/Error !! notes.txt",
+]
+
+
+@pytest.mark.parametrize("name", PHRASE_NAMES + ["Error !! notes.txt"])
+def test_a_name_holding_a_device_phrase_is_listed_nyquist(name) -> None:
+    _, list_files = _list(f"{name} 12\r\nDAQiFi/a.bin 3\r\n__END_OF_LIST__ OK\r\n".encode())
+    assert list_files() == [name, "DAQiFi/a.bin"]
+
+
+@pytest.mark.parametrize("name", PHRASE_NAMES)
+def test_a_name_holding_a_device_phrase_is_listed_streaming(name) -> None:
+    device, _ = _t287._device(files={name: b"x" * 12, "DAQiFi/b.csv": b"yyy"})
+    try:
+        assert [f.path for f in device.get_sd_card_files()] == [name, "DAQiFi/b.csv"]
+    finally:
+        device.disconnect()
+
+
+@pytest.mark.parametrize("reply", [
+    b"\r\n[Error:4]Failed to open directory [DAQiFi]\r\n",
+    b"\r\n[Error:4]Failed to open directory [DAQiFi/run 5]\r\n",
+    b"\r\nError !! Please Enabled SD Card\r\n" + REFUSED,
+    b"\r\nError !! No SD Card Detected\r\n",
+], ids=["directory", "directory ending in a number", "SD off", "no card, no queue line"])
+def test_a_bare_device_line_still_raises(reply) -> None:
+    _, list_files = _list(reply)
+    with pytest.raises(SdCardOperationException):
+        list_files()
+
+
+@pytest.mark.parametrize("line", [
+    "**ERROR: -200, 5",
+    "ERROR: -200, 5",
+    '**ERROR: -200, "Execution error" 5',
+    "[Error:4]Failed to open directory [DAQiFi]",
+    "[Error:4]Failed to open directory [DAQiFi/run 5]",
+    "Error !! No SD Card Detected",
+])
+def test_a_device_line_is_not_a_file_row(line) -> None:
+    assert not _is_file_row(line)
+
+
+@pytest.mark.parametrize("line", [
+    "DAQiFi/no sd card detected.txt 12",
+    "DAQiFi/Failed to open directory notes.txt 12",
+    "Error !! notes.txt 5",
+    "DAQiFi/a.bin 3",
+])
+def test_a_listed_file_is_a_file_row(line) -> None:
+    assert _is_file_row(line)
+
+
+def test_an_scpi_error_ending_in_a_number_still_fails_the_listing() -> None:
+    _, list_files = _list(b"DAQiFi/a.bin 3\r\n**ERROR: -200, 5\r\n__END_OF_LIST__ OK\r\n")
+    with pytest.raises(SdCardOperationException):
+        list_files()
+
+
+@pytest.mark.parametrize("lines", [
+    ["Error !! No SD Card Detected", '**ERROR: -200, "Execution error"'],
+    ["[Error:4]Failed to open directory [DAQiFi]", "__END_OF_LIST__ FAILED"],
+], ids=["no card", "directory"])
+def test_the_shared_checks_still_raise_for_bare_lines(lines) -> None:
+    """DaqifiStreamingDevice's listing runs these two checks."""
+    with pytest.raises(SdCardOperationException):
+        throw_if_sd_card_reported_error(lines)
+    with pytest.raises(SdCardOperationException):
+        check_sd_card_listing(lines)
