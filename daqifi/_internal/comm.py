@@ -6,6 +6,7 @@ Not intended for direct use - use the public API instead.
 """
 
 import errno
+import logging
 import math
 import re
 import serial
@@ -20,6 +21,8 @@ import builtins
 
 from .scpi import (ConnectionStatus, contains_scpi_error,
                    find_system_error_reply)
+
+_log = logging.getLogger(__name__)
 
 
 T = TypeVar("T")
@@ -1737,10 +1740,14 @@ class SerialInterface:
         self._may_have_errors = False
         # Within one probe: an anomaly was seen.
         self._anomaly_seen = False
-        # This open's verify callback left bytes that open() then discarded
-        # unread (or their count could not be read): they may have carried
-        # a refusal whose error is still queued (r10 #5).
-        self._verify_left_bytes = False
+        # This open ran a verify callback. Whatever it wrote may have been
+        # refused, and the refusal's error stays queued whether or not the
+        # callback read the refusal's reply (r10 #5; final gate r2).
+        self._verify_ran = False
+        # Every non-empty error a probe of this connection popped, oldest
+        # first: what the pop clears is kept here and logged, never
+        # dropped unseen. Reset by each open().
+        self.probe_errors_popped: List[str] = []
         # The serial in this open's first session-state reply; every later
         # one must carry it (#299 r10).
         self._board_serial: Optional[str] = None
@@ -1858,7 +1865,8 @@ class SerialInterface:
             write_timeout = self.timeout
         self.last_open_error = None
         self.session_bytes_at_open = 0
-        self._verify_left_bytes = False
+        self._verify_ran = False
+        self.probe_errors_popped: List[str] = []
         self.session_stopped_at_open = False
         self.session_condition_at_open = None
         self.session_active_at_open = False
@@ -1940,19 +1948,16 @@ class SerialInterface:
                     # #299 review M1: whatever the callable's own query left
                     # unread (the rest of a reply, an echo, a prompt) must
                     # not be heard as a stream by the probe below.
+                    # r10 #5 / final gate r2: the callable's own query may
+                    # have been refused, and its error stays queued even when
+                    # the callable read the refusal in full, so the probe
+                    # pops the queue (_settle_running_session) after ANY
+                    # verify -- not only when bytes were left unread.
+                    self._verify_ran = True
                     try:
-                        # r10 #5: what is discarded unread may hold a
-                        # refusal of the callable's own query, so the probe
-                        # pops the queue (_settle_running_session). A count
-                        # that cannot be read counts as bytes.
-                        try:
-                            left = self._serial.in_waiting
-                        except (serial.SerialException, OSError):
-                            left = None
-                        self._verify_left_bytes = left != 0
                         self._serial.reset_input_buffer()
                     except (serial.SerialException, OSError):
-                        self._verify_left_bytes = True
+                        pass
             # Disable echo + prompt for the rest of the session.
             # A failed WRITE doesn't abort the connection — the existing
             # response-stripping fallbacks compensate; we just won't
@@ -2390,6 +2395,12 @@ class SerialInterface:
             if reply.startswith("0,"):
                 self._may_have_errors = False
                 return
+            # Kept and logged, never dropped unseen: the queue may hold an
+            # older error that no probe of this connection caused (an
+            # earlier session's, or another transport's).
+            self.probe_errors_popped.append(reply)
+            _log.warning("connection probe popped a queued board error: %s",
+                         reply)
 
     def _state(self, query: str, hi: int, **kw):
         """_read_state, then pop what may have been queued: a refusal, a
@@ -2513,7 +2524,7 @@ class SerialInterface:
         self._board_serial = None
         verdict, count = self._listen()
         self.session_bytes_at_open = count
-        self._may_have_errors = count > 0 or self._verify_left_bytes
+        self._may_have_errors = count > 0 or self._verify_ran
         session_bits = self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING
         stop = self.stop_running is True
         if verdict == "pouring":

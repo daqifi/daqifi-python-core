@@ -15,6 +15,13 @@ aims to follow [Semantic Versioning](https://semver.org/).
   reported firmware v3.8.0 or later on this connection; any other name with a
   folder raises `ValueError`, as before, and the message says what is missing.
 
+- `NyquistDevice.probe_errors_cleared`: the board errors this connection's
+  own probes popped from the error queue, oldest first, as
+  `SYSTem:ERRor?` replies (each also logged at WARNING). `connect()` clears
+  the queue after a probe or a `verify` callback that may have queued an
+  error; an older error it clears with it is reported here, never dropped
+  unseen.
+
 ### Fixed
 - **`start_streaming()` over WiFi no longer reports streaming when SD storage
   is on** (#300). Firmware v3.10.0 refuses a stream START over WiFi while SD
@@ -80,9 +87,12 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `stop_session()`. Any error a probe query, a refusal (`**ERROR`,
   `-113,"..."` or unquoted `-113,...`, matched or late), a refused first
   `*IDN?` (matched late, or its reply lost entirely, also when the session
-  defers the setup), bytes heard unasked or a `verify` callback's reply
-  that `connect()` discarded unread may have queued is popped before
-  `connect()` returns. A `stop_session()` that cannot confirm its stop, or
+  defers the setup), bytes heard unasked or a `verify` callback's own
+  query (whether or not the callback read the reply) may have queued is
+  popped before `connect()` returns. An older error the pop clears with it (one no
+  probe caused) is never dropped unseen: every error a probe pops is kept,
+  oldest first, in the new `NyquistDevice.probe_errors_cleared` and logged
+  at WARNING. A `stop_session()` that cannot confirm its stop, or
   fails or is interrupted while sending it, leaves `session_active`
   `None`; it forgets the cached SD file sizes on every exit, a raise
   included. The identity is always a whole

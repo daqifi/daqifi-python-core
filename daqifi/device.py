@@ -659,6 +659,17 @@ class NyquistDevice:
         then reported no session (#299)."""
         return self._comm.session_stopped_at_open is True
 
+    @property
+    def probe_errors_cleared(self) -> list:
+        """The board errors this connection's own probes popped from the
+        error queue, oldest first, as ``SYSTem:ERRor?`` replies (each is
+        also logged at WARNING). connect() clears the queue after a probe
+        or a ``verify`` callback that may have queued an error, so the next
+        setter reads only its own; an older error that no probe caused (an
+        earlier session's, another transport's) is cleared with it and
+        reported here rather than dropped unseen."""
+        return list(self._comm.probe_errors_popped)
+
     def stop_session(self) -> None:
         """Stop the board's stream or SD recording, whoever started it
         (#299), then finish the setup :meth:`connect` skipped: the echo

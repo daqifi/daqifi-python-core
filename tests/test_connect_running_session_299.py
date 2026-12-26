@@ -2946,6 +2946,49 @@ def test_fu_b_a_verify_error_reply_discarded_at_open_is_popped(monkeypatch):
     dev.power_up()                        # must not raise CommandError
 
 
+def _verify_reads_its_refusal(query):
+    """A feature-detect verify callback that writes ``query``, reads its
+    reply in full (the refusal on firmware that does not know it), and
+    falls back to *IDN? -- what connect()'s docstring asks of a callback."""
+    def verify(port):
+        port.write(query)
+        reply = port.readline()
+        if b"ERROR" in reply or not reply.strip():
+            port.write(IDN)
+            reply = port.readline()
+        return b"DAQiFi" in reply
+    return verify
+
+
+def test_fu_b2_a_verify_that_reads_its_own_refusal_is_popped(monkeypatch):
+    """Final gate r2: the callback reads its own refused reply in full, so
+    open() finds nothing unread. The -113 is queued all the same and must
+    be popped before connect() returns, or the next setter fails."""
+    board = _CondButNoInterface()
+    dev, _ = _connect(monkeypatch, board,
+                      verify=_verify_reads_its_refusal(IFACE))
+    assert dev.session_active is False
+    assert board.errq == []
+    dev.power_up()                        # must not raise CommandError
+
+
+def test_fu_b3_an_older_error_cleared_after_a_good_verify_is_reported(
+        monkeypatch, caplog):
+    """Coordinator, final gate r2: a verify that succeeds, with an older,
+    unrelated error already queued. The pop after the verify clears it, so
+    it must be reported (probe_errors_cleared and a WARNING), never dropped
+    unseen."""
+    board = _CondButNoInterface()
+    board.errq.append(-200)               # queued before this connection
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board,
+                          verify=_verify_reads_its_refusal(IDN))
+    assert board.errq == []
+    assert [e.split(",")[0] for e in dev.probe_errors_cleared] == ["-200"]
+    assert any("-200" in r.getMessage() for r in caplog.records)
+    dev.power_up()                        # must not raise CommandError
+
+
 class _LostFirstRefusal(_Board):
     """The first plain *IDN? is refused (-113 queued), but the refusal's
     bytes are lost on the way; the retry is answered."""
