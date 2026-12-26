@@ -2144,7 +2144,9 @@ class SerialInterface:
         self._rxbuf = b""
         if self._matched is not None:
             self._outstanding, self._matched = self._matched, None
-        if self._outstanding == REPLY_ERRQ and not self._owed_lost:
+        if (self._outstanding == REPLY_ERRQ and not self._owed_lost
+                and not self._owed_pop_warned):
+            self._owed_pop_warned = True
             _log.warning("A SYSTem:ERRor? reply this connection's probe is "
                          "owed can no longer be told apart (an unexpected "
                          "line was read); a board error it popped may be "
@@ -2441,7 +2443,9 @@ class SerialInterface:
                     self._may_have_errors = False
                     return
         finally:
-            if (self._outstanding == REPLY_ERRQ and not self._owed_lost
+            # Any exit with a pop's reply unaccounted, including one written
+            # past an untellable reply (final gate r9 #1).
+            if (self._outstanding == REPLY_ERRQ
                     and not self._owed_pop_warned):
                 self._owed_pop_warned = True
                 _log.warning(
@@ -2694,6 +2698,10 @@ class SerialInterface:
         """
         if self._serial is None or not self._serial.is_open:
             return
+        # A probe reply still owed is read (and a pop's recorded) before
+        # this discards input, or it is eaten unaccounted and every later
+        # command waits it out (final gate r9 #0).
+        self._settle_owed_before_plain_write()
         # Use \r\n to match ScpiMessage.get_bytes() — the canonical
         # wire format. send_command() uses bare \r for legacy
         # compatibility but new writes should use the canonical form

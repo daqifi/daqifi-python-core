@@ -45,13 +45,28 @@ aims to follow [Semantic Versioning](https://semver.org/).
   more, once per queue-clearing pass (not after an unexpected line, when
   the reply could not be told apart anyway), and recorded when it lands;
   a late reply that reads the queue empty ends the pass. One still owed
-  is left owed, as before, with one WARNING (per owed pop, not per pass)
-  that a popped error may be lost unrecorded. The wait costs time only when a reply is late.
-  Measured on a test double, with a reply up to 6.4 s late: up to about
-  3.6 s more than before when the old code popped too (a leftover prompt),
-  where an on-time reply costs nothing; and up to about 9.6 s more after a
-  `verify` callback, where the old code did not pop at all, and an on-time
-  reply costs about 0.2 s.
+  is waited for again, up to 6 s, before the echo setter discards input,
+  and recorded if it lands. One that never comes is left owed, as before,
+  with one WARNING (per owed pop, not per pass) that a popped error may
+  be lost unrecorded, and every later command then waits about 6 s for
+  it first, as before (#320). The waits cost time only when a reply is
+  late. Measured on a test double:
+  - One reply up to 6.4 s late: up to about 3.6 s more than before when
+    the old code popped too (a leftover prompt), where an on-time reply
+    costs nothing; up to about 9.6 s more after a `verify` callback, where
+    the old code did not pop at all, and an on-time reply costs about
+    0.2 s.
+  - Two or three replies each 2.0 s late: `connect()` up to 9.5 s after a
+    leftover prompt (before: 6.9 s) and 8.2 s after `verify` (before:
+    1.7 s); later commands are not slowed. With one reply 1.05 s late the
+    old code left every later command waiting about 14 s; it no longer
+    does.
+  - A reply that never comes: `connect()` about 27 s after `verify`, and
+    every later command about 14 s (before: about 2 s, with no pop, and
+    the next setter's error check read the refusal); with a recording
+    running, about 21 s and 14 s (before: about 15 s and 14 s).
+  The longest `connect()` measured is about 27 s, when a probe pop's reply
+  never arrives after a `verify` callback.
 
 ### Fixed
 - **A short protobuf frame no longer puts SD log readings on the wrong

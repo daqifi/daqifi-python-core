@@ -3216,6 +3216,50 @@ def test_fu_e11_a_second_owed_pop_is_warned_again(monkeypatch, caplog):
                                          for r in caplog.records]
 
 
+@pytest.mark.parametrize("trigger", ["leftover", "verify"])
+def test_fu_e12_a_second_late_pop_is_not_eaten_by_the_echo_setter(
+        monkeypatch, caplog, trigger):
+    """#311 final gate r9 #0: the drain waits for a late reply once, so a
+    second late pop is still owed when open() disables echo. The echo
+    setter discarded it unaccounted: the reply stayed owed for the whole
+    connection and every later command waited about 6 s first (connect
+    18.4 s, each power_up 14.2 s). It now settles the owed reply first."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [1.05, 1.05]})
+    board.errq.append(-200)
+    kw = {}
+    if trigger == "leftover":
+        board.late_once = b"DAQIFI> "
+    else:
+        kw["verify"] = _verify_reads_its_refusal(IDN)
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board, **kw)
+    assert dev._comm._outstanding is None
+    assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
+    for _ in range(2):
+        t0 = time.monotonic()
+        dev.power_up()                    # must not raise CommandError
+        assert time.monotonic() - t0 < 3.0
+
+
+def test_fu_e13_a_pop_past_an_untellable_reply_is_warned(monkeypatch, caplog):
+    """#311 final gate r9 #1: a stray line ahead of the state reply makes
+    that reply untellable (_owed_lost). The pop that follows is written
+    past it; its reply comes 1.5 s late, so the board has removed the
+    older -200 and it is not recorded. That loss was silent: every warning
+    was gated on the reply not being lost already."""
+    board = _Board(sd_logging=True)
+    dev, _ = _connect(monkeypatch, board)
+    board.errq.append(-200)
+    board.once_after[COND.strip()] = b"stray 1\r\n"
+    board.timed[b"SYSTem:ERRor?"] = [1.5]
+    with caplog.at_level("WARNING"):
+        with pytest.raises(CommandError):
+            dev.stop_session()
+    assert board.errq == []
+    said = [r for r in caplog.records if "may be lost" in r.getMessage()]
+    assert len(said) == 1, [r.getMessage() for r in caplog.records]
+
+
 @pytest.mark.parametrize("make", [_RefusedFirstIdn, _LostFirstRefusal])
 def test_fu_e9_a_late_reply_in_the_final_queue_clear_is_warned(
         monkeypatch, caplog, make):
@@ -3272,6 +3316,23 @@ def test_fu_e6_a_pop_lost_to_a_stray_line_ahead_of_it_is_warned(
     assert iface.probe_errors_popped == []
     said = [r for r in caplog.records
             if "can no longer be told apart" in r.getMessage()]
+    assert len(said) == 1, [r.getMessage() for r in caplog.records]
+
+
+def test_fu_e6b_the_drain_warns_once_for_a_pop_lost_to_a_stray_line(
+        monkeypatch, caplog):
+    """The same loss inside the drain: _anomaly warns, and the drain's own
+    exit check must not warn a second time for the same pop (r9 #1)."""
+    iface = SerialInterface("FAKEPORT")
+    iface._serial = _ScriptedPort(
+        {b"SYSTem:ERRor?": b'stray 1\r\n-200,"Execution error"\r\n'})
+    monkeypatch.setattr(iface, "_drain_bounded", lambda t: None)
+    iface._proven = True
+    iface._may_have_errors = True
+    with caplog.at_level("WARNING"):
+        iface._drain_probe_errors()
+    assert iface.probe_errors_popped == []
+    said = [r for r in caplog.records if "may be lost" in r.getMessage()]
     assert len(said) == 1, [r.getMessage() for r in caplog.records]
 
 

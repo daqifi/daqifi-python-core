@@ -363,6 +363,10 @@ class NyquistDevice:
                 - A state reply more than about 18 s late can be read as
                   the identity (``firmware_version`` then ends in
                   ``;<condition>``).
+                - connect() can take about 27 s (the longest measured, on
+                  a test double), when a probe pop's reply never arrives
+                  after a `verify` callback; every later command then
+                  waits about 6 s for it first (#320).
                 - ``SYSTem:ERRor?`` replies more than about 1.1 s late,
                   during the pop at the end of connect(), can make the
                   next setter the board refused read as a success.
