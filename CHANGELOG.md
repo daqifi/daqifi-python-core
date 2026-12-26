@@ -32,18 +32,23 @@ aims to follow [Semantic Versioning](https://semver.org/).
   the queue after a probe or a `verify` callback that may have queued an
   error; an older error it clears with it is reported here, never dropped
   unseen. That covers every pop `connect()` makes (the probe's own, a
-  late-matched probe reply, and its final queue-clear); a pop whose reply
-  arrives only after `connect()` has returned is not recorded. Each pop is
+  late-matched probe reply, and its final queue-clear), with two
+  exceptions, each logged at WARNING as a board error that may be lost: a
+  pop whose reply comes later than `connect()`'s wait for it, and a pop
+  whose reply arrives with an unexpected line ahead of it, so it cannot be
+  told apart. Each pop is
   recorded where its reply is recognised, so a stray byte after it, or a
   failure later in the same queue-clear, does not lose it, and the
   queue-clear's replies are recorded in the same shape as the probe's. A
-  probe pop whose reply misses its 1 s window is waited for, up to 6 s,
-  before anything that would discard it unread (the echo setter's buffer
-  reset, a command's read, `query_binary()`, an SD download, a stream
-  start), and is
-  recorded when it lands. One that has still not come by then is given up:
-  a WARNING says a board error it popped may be lost unrecorded, and later
-  commands no longer wait for it (see the known limitations below).
+  probe pop whose reply misses its 1 s window is waited for, up to 6 s
+  more, before `connect()` goes on, and recorded when it lands. One later
+  than that is left owed, as before, with a WARNING that a popped error
+  may be lost unrecorded. The wait costs time only when a reply is late.
+  Measured on a test double, with a reply up to 6.4 s late: up to about
+  3.6 s more than before when the old code popped too (a leftover prompt),
+  where an on-time reply costs nothing; and up to about 9.6 s more after a
+  `verify` callback, where the old code did not pop at all, and an on-time
+  reply costs about 0.2 s.
 
 ### Fixed
 - **A short protobuf frame no longer puts SD log readings on the wrong
@@ -153,8 +158,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
   popped before `connect()` returns. An older error the pop clears with it (one no
   probe caused) is never dropped unseen: every error `connect()`'s own
   queue-clearing pops is kept, oldest first, in the new
-  `NyquistDevice.probe_errors_cleared` and logged at WARNING (except a pop
-  whose reply arrives only after `connect()` has returned). A `stop_session()` that cannot confirm its stop, or
+  `NyquistDevice.probe_errors_cleared` and logged at WARNING (except the
+  two cases named above, each warned as possibly lost). A `stop_session()` that cannot confirm its stop, or
   fails or is interrupted while sending it, leaves `session_active`
   `None`; it forgets the cached SD file sizes on every exit, a raise
   included. The identity is always a whole
@@ -185,21 +190,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
     (`firmware_version` then ends in `;<condition>`).
   - `SYSTem:ERRor?` replies more than about 1.1 s late, during the pop at
     the end of `connect()`, can make the next setter the board refused
-    read as a success.
-  - A `SYSTem:ERRor?` reply from the probe's queue-clearing that is more
-    than 6 s late is given up, with a WARNING that a popped error may be
-    lost. If it then arrives while a later read that judges nothing is
-    running, that read takes the error text in with its own bytes, silently:
-    an SD download (`sd_get_file()` / `sd_get_file_binary()`) still ends at
-    its end marker and returns normally, so only a length check against the
-    listed size shows the extra bytes; a command's reply (`send_command()` /
-    `send_query()`), `query_binary()` or a stream start takes it the same
-    way. main has the same hazard (#320): there the reply stays owed and
-    every later command waits 6 s for it first, and an SD download does not
-    wait for it at all, so any late reply that arrives during a download is
-    in the file. This release removes that repeated wait and keeps a reply
-    up to 6 s late out of every read; in return, one later than that can be
-    misread by more of the reads after it.
+    read as a success. Since this release the pop waits for its reply, so
+    this needs a reply more than about 7 s late.
   - A `verify` refusal that arrives after `connect()` has returned
     (measured: 3.0 s after `verify` returned, on an idle board) is not
     popped, and the next setter's error check reads it. `connect()`

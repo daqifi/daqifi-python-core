@@ -6,7 +6,7 @@ Provides high-level API for device interaction.
 
 import threading
 from typing import Callable, Dict, Any, Optional, Union, List
-from ._internal.comm import (_settle_owed, DataSample, SerialInterface, PowerState, DeviceMetadata,
+from ._internal.comm import (DataSample, SerialInterface, PowerState, DeviceMetadata,
                              find_identity_line, reply_has_error,
                              SESSION_STATE_QUERY,
                              SEND_DRAIN_TIMEOUT_S, drain_output_bounded)
@@ -365,7 +365,9 @@ class NyquistDevice:
                   ``;<condition>``).
                 - ``SYSTem:ERRor?`` replies more than about 1.1 s late,
                   during the pop at the end of connect(), can make the
-                  next setter the board refused read as a success.
+                  next setter the board refused read as a success. The
+                  pop waits for its reply, so this needs a reply more than
+                  about 7 s late.
                 - A `verify` refusal that arrives after connect() has
                   returned (measured: 3.0 s after `verify` returned, on
                   an idle board) is not popped, and the next setter's
@@ -673,9 +675,12 @@ class NyquistDevice:
         earlier session's, another transport's) is cleared with it and
         reported here rather than dropped unseen. That covers every pop
         connect() makes: the probe's own, a late-matched probe reply, and
-        connect()'s final queue-clear. One case is not covered: a pop
-        whose reply arrives only after connect() has returned (the
-        already-accepted late ``SYSTem:ERRor?`` reply) is not recorded."""
+        connect()'s final queue-clear. Two cases are not covered, and each
+        is logged at WARNING as a board error that may be lost: a pop whose
+        reply comes later than connect()'s wait for it (the
+        already-accepted late ``SYSTem:ERRor?`` reply), and a pop whose
+        reply arrives with an unexpected line ahead of it, so it cannot be
+        told apart from that line."""
         return list(self._comm.probe_errors_popped)
 
     def stop_session(self) -> None:
@@ -1407,9 +1412,6 @@ class NyquistDevice:
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
         cmd_bytes = (cmd + "\r").encode('ascii')
-        # #311 final gate r6 #1: this read judges nothing, so a probe reply
-        # still owed is settled first, never spliced into the file.
-        _settle_owed(self._comm)
         self._comm._serial.write(cmd_bytes)
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
         drain_output_bounded(
@@ -1478,9 +1480,6 @@ class NyquistDevice:
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
         cmd_bytes = (cmd + "\r").encode('ascii')
-        # #311 final gate r6 #1: this read judges nothing, so a probe reply
-        # still owed is settled first, never spliced into the file.
-        _settle_owed(self._comm)
         self._comm._serial.write(cmd_bytes)
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
         drain_output_bounded(

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
-from ._internal.comm import (_settle_owed, SEND_DRAIN_TIMEOUT_S, SerialInterface,
+from ._internal.comm import (SEND_DRAIN_TIMEOUT_S, SerialInterface,
                              drain_output_bounded)
 from ._internal.analog_mask import mask_fits, mask_positions
 from ._internal import scpi
@@ -663,9 +663,6 @@ class StreamManager:
         are dropped; the rest seeds the decode buffers. Returns the first
         text line, for the START-rejection check.
         """
-        # #311 final gate r5: this read judges nothing, so a probe reply the
-        # connection is still owed is settled first.
-        _settle_owed(self._comm)
         port = self._comm._serial
         port.write((start_cmd + "\r").encode("ascii"))
         # #263: bounded, no flush(). A stall raises SerialTimeoutException,
