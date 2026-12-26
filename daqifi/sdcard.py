@@ -60,6 +60,7 @@ from typing import (
     runtime_checkable,
 )
 
+from daqifi._internal.analog_mask import mask_fits, mask_positions
 from daqifi.communication import ProtobufMessageParser
 from daqifi.enums import SdCardLogFormat
 
@@ -1669,7 +1670,11 @@ class SdCardLogEntry:
     # The channel number of each of analog_values, in the same order. The
     # firmware logs only enabled channels, so position i is not channel i.
     # None where the file doesn't say and the caller didn't either (a
-    # protobuf log without SdCardParseOptions.analog_channels).
+    # protobuf log without SdCardParseOptions.analog_channels). One
+    # exception, in such a log: a short frame that says which channels it
+    # holds (analog_in_data_mask, #308) gives their enabled-channel
+    # POSITIONS, the index each value would have in a full frame, not
+    # channel numbers. Its other samples are None, read by position.
     analog_channels: Optional[Tuple[int, ...]] = None
 
     def __post_init__(self) -> None:
@@ -1710,6 +1715,11 @@ class SdCardLogSession:
         self.file_created_date = file_created_date
         self.device_config = device_config
         self.samples = samples
+        # Protobuf samples whose analog values were left out because their
+        # channels cannot be told (#308): a short frame with no usable
+        # analog_in_data_mask. Counted as ``samples`` is iterated, so read it
+        # after the iteration. Their digital value, if any, is still yielded.
+        self.rows_skipped = 0
 
 
 def _has_stream_payload(message: Any) -> bool:
@@ -2055,6 +2065,51 @@ def _read_all_messages(
     return messages
 
 
+def _resolve_entry_channels(
+    value_count: int, mask: int, named: Optional[Tuple[int, ...]]
+) -> Tuple[bool, Optional[Tuple[int, ...]]]:
+    """Which channel each of a protobuf sample's analog values belongs to
+    (#308) -> (known, channels).
+
+    ``known`` False: the values' channels cannot be told, so they must be
+    left out. Read by position, a short frame's values land on the next
+    channels and get those channels' calibration. ``channels`` None: nothing
+    names them and the frame is not known to be short, so they stay
+    positional.
+
+    - No mask: a frame with fewer values than ``named`` is short and is not
+      known (firmware before 3.10.0 says nothing about which channel is
+      missing). With nothing named, a full frame's size is not known, so the
+      frame is read by position. Firmware before 3.10.0 writes neither a
+      mask nor the header's channel list (field 22, #290), so for its logs
+      only the caller's list can catch a short frame. More values than
+      named is the caller's list being
+      wrong; the caller warns about it as before.
+    - A mask that fits: each value goes to the channel at its position,
+      ``named[position]``, or the position itself when nothing names them,
+      as a full frame's position would.
+    - A mask that does not fit its frame is not trusted.
+    Matches daqifi-core's ``SdCardFileParser.TryResolveChannels``."""
+    if value_count == 0:
+        return True, ()
+    if not mask:
+        if named is not None and value_count < len(named):
+            return False, None
+        return True, named if named is not None and value_count == len(named) else None
+    if not mask_fits(mask, value_count, len(named) if named is not None else None):
+        return False, None
+    positions = mask_positions(mask)
+    return True, tuple(named[p] if named is not None else p for p in positions)
+
+
+_SHORT_FRAME_SKIPPED_WARNING = (
+    "A protobuf sample's analog values were left out because their channels "
+    "cannot be told: a short frame (an enabled channel had no valid sample "
+    "that tick) with no usable analog_in_data_mask. Its digital value, if "
+    "any, is kept; SdCardLogSession.rows_skipped counts these samples (#308)."
+)
+
+
 def _produce_samples(
     messages: List[Any],
     start_index: int,
@@ -2062,6 +2117,7 @@ def _produce_samples(
     tick_period: float,
     config: Optional[SdCardDeviceConfiguration],
     channels: Optional[Sequence[int]] = None,
+    session: Optional["SdCardLogSession"] = None,
 ) -> Iterator[SdCardLogEntry]:
     # Tz-naive UTC for parity with the C# port's DateTime.UtcNow.
     # ``utcnow()`` is deprecated; build the same tz-naive value via
@@ -2077,9 +2133,25 @@ def _produce_samples(
         base_time = anchor_time
     previous_timestamp: Optional[int] = None
     elapsed_seconds = 0.0
+    # Read once per parse into a local tuple, and test the tuple, not the
+    # caller's object (a numpy array has no truth value). An empty list
+    # names nothing, as None does (daqifi-core: channelNumbers is
+    # { Count: > 0 }); kept as (), every masked frame would fail
+    # mask_fits(mask, n, 0) and be dropped. Said once, since an empty list
+    # where the caller meant channels (a reused iterator, say) would
+    # otherwise go unnoticed.
     channels = tuple(channels) if channels is not None else None
+    if channels is not None and not channels:
+        warnings.warn(
+            "SdCardParseOptions.analog_channels is empty, so it names no "
+            "channels; protobuf samples are read as if it were not set.",
+            UserWarning,
+            stacklevel=2,
+        )
+        channels = None
     warned_unscaled = False
     warned_channel_count = False
+    warned_skipped = False
 
     i = start_index
     while i < len(messages):
@@ -2095,6 +2167,9 @@ def _produce_samples(
         analog_raw = list(msg.analog_in_data)
         digital = bytes(msg.digital_data)
         analog_ts = list(msg.analog_in_data_ts)
+        # Which enabled channels a short analog frame holds (#308); travels
+        # with the analog values when they are merged from the next frame.
+        mask = int(getattr(msg, "analog_in_data_mask", 0) or 0)
 
         while i + 1 < len(messages) and messages[i + 1].msg_time_stamp == msg.msg_time_stamp:
             nxt = messages[i + 1]
@@ -2110,6 +2185,8 @@ def _produce_samples(
             ):
                 break
             i += 1
+            if nxt_analog:
+                mask = int(getattr(nxt, "analog_in_data_mask", 0) or 0)
             if not analog_float and len(nxt.analog_in_data_float) > 0:
                 analog_float = list(nxt.analog_in_data_float)
             elif not analog_raw and len(nxt.analog_in_data) > 0:
@@ -2135,8 +2212,34 @@ def _produce_samples(
             timestamp = base_time + timedelta(seconds=elapsed_seconds)
 
         count = len(analog_float) or len(analog_raw)
-        sample_channels = channels
-        if channels is not None and count and len(channels) != count:
+        # The clock above has already moved, so a sample left out here does
+        # not shift the next one's timestamp.
+        known, sample_channels = _resolve_entry_channels(count, mask, channels)
+        if not known:
+            if session is not None:
+                session.rows_skipped += 1
+            if not warned_skipped:
+                warned_skipped = True
+                message = _SHORT_FRAME_SKIPPED_WARNING
+                if not mask and channels is not None:
+                    # Every frame of a log looks short when the caller's list
+                    # is too long for it; say so rather than only blame the
+                    # firmware.
+                    message += (
+                        f" This sample has {count} analog value(s) and "
+                        f"SdCardParseOptions.analog_channels names "
+                        f"{len(channels)}: if every sample is left out, the "
+                        "list names more channels than the log holds."
+                    )
+                warnings.warn(message, UserWarning, stacklevel=2)
+            if not digital:
+                i += 1
+                continue
+            analog_float, analog_raw, analog_ts = [], [], []
+            sample_channels = ()
+        elif not mask and channels is not None and count and len(channels) != count:
+            # More values than the caller named (fewer is a short frame,
+            # handled above): the caller's list is wrong for this log.
             if not warned_channel_count:
                 warned_channel_count = True
                 warnings.warn(
@@ -2254,21 +2357,26 @@ class SdCardFileParser:
 
         tick_period = 1.0 / timestamp_frequency if timestamp_frequency > 0 else 0.0
 
-        samples = _produce_samples(
+        session = SdCardLogSession(
+            file_name=file_name,
+            file_created_date=file_created_date,
+            device_config=config,
+            samples=iter(()),
+        )
+        # The generator counts the samples it leaves out on the session
+        # (rows_skipped, #308), so it is made once the session exists.
+        session.samples = _produce_samples(
             all_messages,
             stream_start_index,
             file_created_date,
             tick_period,
             config,
-            options.analog_channels,
+            # Read now, as every other option is: an edit to the caller's
+            # list after this call does not change this session (#308).
+            None if options.analog_channels is None else tuple(options.analog_channels),
+            session,
         )
-
-        return SdCardLogSession(
-            file_name=file_name,
-            file_created_date=file_created_date,
-            device_config=config,
-            samples=samples,
-        )
+        return session
 
     def parse_file(
         self,

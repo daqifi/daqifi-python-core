@@ -17,6 +17,7 @@ from enum import Enum
 
 from ._internal.comm import (SEND_DRAIN_TIMEOUT_S, SerialInterface,
                              drain_output_bounded)
+from ._internal.analog_mask import mask_fits, mask_positions
 from ._internal import scpi
 from .communication import ProtobufMessageParser
 from .exceptions import CommandError, ConfigurationError
@@ -436,6 +437,9 @@ class StreamManager:
         # Channels enabled on the device when streaming started (ascending),
         # or None before the first start(). See _samples_from_pb_message.
         self._device_channels: Optional[List[int]] = None
+        # Protobuf frames whose analog values were dropped because their
+        # channels cannot be told (#308); see short_frames_dropped.
+        self._short_frames_dropped = 0
         self._pb_parser: Optional[ProtobufMessageParser] = None
         self._pending_pb_samples: Deque[Sample] = deque()
         # Set by a parser when it takes a complete record off its buffer;
@@ -467,6 +471,29 @@ class StreamManager:
     def sample_rate(self) -> int:
         """Get configured sample rate"""
         return self._sample_rate
+
+    @property
+    def short_frames_dropped(self) -> int:
+        """Protobuf stream frames dropped this session because their channels
+        cannot be told (#308): a frame with fewer values than the device has
+        enabled channels and no usable ``analog_in_data_mask`` (firmware
+        before 3.10.0 sends no mask), or a mask that does not fit its frame.
+        A short frame WITH a mask that fits is not dropped: its values go to
+        their own channels. Reset by :meth:`start`; the first drop of a
+        session is also logged as a warning."""
+        return self._short_frames_dropped
+
+    def _drop_short_frame(self, value_count: int, channel_count: int, mask: int) -> None:
+        self._short_frames_dropped += 1
+        if self._short_frames_dropped == 1:
+            _LOGGER.warning(
+                "Dropped a protobuf stream frame whose %d analog value(s) "
+                "cannot be placed on the %d enabled channel(s) (mask %#x): "
+                "an enabled channel had no valid sample that tick and the "
+                "frame does not say which. Further drops this session are "
+                "counted in StreamManager.short_frames_dropped (#308).",
+                value_count, channel_count, mask,
+            )
 
     @property
     def buffer(self) -> SampleBuffer:
@@ -521,6 +548,7 @@ class StreamManager:
         self._value_reader = self._new_value_reader()  # warn once per session
         self._read_buffer = ""  # Clear read buffer (JSON/CSV)
         self._last_raw_tick = None  # a new session unwraps from its own start
+        self._short_frames_dropped = 0  # counted per session
         # Clear protobuf decode state for the same reason — leftover
         # bytes from a previous stop()'d session would otherwise be
         # decoded as the start of the new stream, and queued samples
@@ -1365,6 +1393,11 @@ class StreamManager:
           each block of ``len(channels)`` values becomes its own
           ``Sample``, with per-sample timestamps from
           ``analog_in_data_ts`` when available.
+        - A short frame (an enabled channel had no valid sample that
+          tick) with an ``analog_in_data_mask`` that fits gives one
+          ``Sample`` holding only the channels the mask names (#308).
+          One it cannot place is dropped and counted in
+          :attr:`short_frames_dropped`.
         """
         values = list(getattr(message, "analog_in_data_float", None) or [])
         if not values:
@@ -1382,12 +1415,6 @@ class StreamManager:
         wanted = set(self._channels) if self._channels else set(source)
 
         num_channels = len(source)
-        if len(values) % num_channels != 0:
-            # Partial / misaligned frame — refuse to guess at the
-            # per-channel split. The CSV/JSON paths silently drop
-            # malformed lines too.
-            return []
-
         per_sample_ts = list(getattr(message, "analog_in_data_ts", None) or [])
         msg_ts = getattr(message, "msg_time_stamp", 0)
 
@@ -1395,6 +1422,33 @@ class StreamManager:
             if self._tick_rate_hz and self._tick_rate_hz > 0:
                 return self._unwrap_tick(raw_ts) / float(self._tick_rate_hz)
             return time.time()
+
+        # A short frame (an enabled channel had no valid sample that tick)
+        # says which enabled channels it holds, from firmware 3.10.0 (#308):
+        # bit j is the j-th enabled channel, source[j]. The absent channels
+        # are left out of the Sample (sample[ch] reads NaN), never filled.
+        mask = int(getattr(message, "analog_in_data_mask", 0) or 0)
+        if mask:
+            if not mask_fits(mask, len(values), num_channels):
+                self._drop_short_frame(len(values), num_channels, mask)
+                return []
+            channels = {
+                source[position]: float(value)
+                for position, value in zip(mask_positions(mask), values)
+                if source[position] in wanted
+            }
+            raw_ts = msg_ts + (per_sample_ts[0] if per_sample_ts else 0)
+            if not channels:
+                return []
+            return [Sample(timestamp=_convert_ts(raw_ts), channels=channels)]
+
+        if len(values) % num_channels != 0:
+            # A short frame with no mask: which channel is missing cannot be
+            # told, so its values are not guessed at (read by position, they
+            # would land on the wrong channels). Counted, and the first one
+            # is logged, so the drop is never silent (#308).
+            self._drop_short_frame(len(values), num_channels, 0)
+            return []
 
         samples: List[Sample] = []
         batch_count = len(values) // num_channels
@@ -1557,6 +1611,13 @@ class AsyncStreamManager:
             # to the wrapped manager, so the hook fires exactly once.
             on_recording_change=on_recording_change,
         )
+
+    @property
+    def short_frames_dropped(self) -> int:
+        """The wrapped stream's :attr:`StreamManager.short_frames_dropped`:
+        protobuf frames dropped this session because their channels cannot
+        be told (#308)."""
+        return self._stream.short_frames_dropped
 
     async def start(self):
         """Start streaming (async)"""

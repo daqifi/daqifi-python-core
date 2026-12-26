@@ -14,6 +14,17 @@ aims to follow [Semantic Versioning](https://semver.org/).
   path from the last listing on this connection, and the device must have
   reported firmware v3.8.0 or later on this connection; any other name with a
   folder raises `ValueError`, as before, and the message says what is missing.
+- Protobuf fields 76 and 77 from the firmware's `DaqifiOutMessage.proto`:
+  `analog_in_data_mask` (which enabled channels a short stream frame holds)
+  and `digital_port_logged` (the SD header's digital-port flag; reading it in
+  the SD log reader is #290). A `DaqifiStreamingDevice` message handler can
+  now read the mask (#308).
+- `StreamManager.short_frames_dropped` (and on `AsyncStreamManager`): the
+  protobuf frames this session dropped because their channels cannot be
+  told; reset by `start()` (#308).
+- `SdCardLogSession.rows_skipped`: the protobuf samples whose analog values
+  the SD log reader left out because their channels cannot be told, counted
+  as `samples` is iterated (#308).
 
 - `NyquistDevice.probe_errors_cleared`: the board errors this connection's
   own probes popped from the error queue, oldest first, as
@@ -23,6 +34,44 @@ aims to follow [Semantic Versioning](https://semver.org/).
   unseen.
 
 ### Fixed
+- **A short protobuf frame no longer puts SD log readings on the wrong
+  channel when its channels can be told, and is no longer dropped silently
+  from a live stream** (#308). (When they cannot be told, see below: a log
+  from firmware before 3.10.0 needs `analog_channels`.)
+  Firmware leaves an enabled channel out of a frame when it has no valid
+  sample that tick, and from v3.10.0 says which enabled channels the frame
+  holds (`analog_in_data_mask`, field 76: bit j is the j-th enabled channel,
+  not channel j).
+  - The protobuf SD log reader read a short frame's values by position, so
+    each value after the missing channel landed on the next channel, with
+    that channel's calibration, and nothing said so. With a mask that fits,
+    each value now goes to its own channel
+    (`SdCardParseOptions.analog_channels[position]`, or the position when
+    nothing names the channels, as a full frame's). A short frame it cannot
+    place (no mask and fewer values than `analog_channels`, or a mask that
+    does not fit) has its analog values left out: its digital value is
+    kept, a frame with nothing else yields no entry, the clock still
+    advances, `SdCardLogSession.rows_skipped` counts it and the parse warns
+    once. The warning also gives the counts, since an `analog_channels`
+    list longer than the log's frames makes every frame look short. An
+    empty `analog_channels` names nothing, as in daqifi-core, and the parse
+    warns once that it was empty.
+    Without `analog_channels` and without a mask, a frame cannot be told
+    short and is read by position, as before. Firmware before 3.10.0
+    writes neither the mask nor the header's channel list, so for its logs
+    pass `analog_channels` to catch short frames: it is the only source of
+    the channel count. For a masked short frame in a log
+    whose channels nothing names, `SdCardLogEntry.analog_channels` gives
+    the values' enabled-channel positions, not channel numbers.
+  - `StreamManager` (behind `NyquistDevice` streaming) dropped every short
+    frame with no counter and no log. A frame with a mask that fits now
+    gives a `Sample` with only the channels it holds (`sample[ch]` reads
+    NaN for the absent one, never 0 or the last value). A frame it still
+    cannot place is dropped, counted in `short_frames_dropped` and logged
+    once per session.
+  This matches daqifi-core (daqifi/daqifi-core#1272), except that
+  daqifi-core reads an unmasked short live frame by position after the
+  start of a stream, and python-core drops and counts it.
 - **`start_streaming()` over WiFi no longer reports streaming when SD storage
   is on** (#300). Firmware v3.10.0 refuses a stream START over WiFi while SD
   storage is on: it answers -221 and only queues it, so the call returned,
