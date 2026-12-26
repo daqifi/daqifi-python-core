@@ -365,9 +365,7 @@ class NyquistDevice:
                   ``;<condition>``).
                 - ``SYSTem:ERRor?`` replies more than about 1.1 s late,
                   during the pop at the end of connect(), can make the
-                  next setter the board refused read as a success. The
-                  pop waits for its reply, so this needs a reply more than
-                  about 7 s late.
+                  next setter the board refused read as a success.
                 - A `verify` refusal that arrives after connect() has
                   returned (measured: 3.0 s after `verify` returned, on
                   an idle board) is not popped, and the next setter's
@@ -675,12 +673,13 @@ class NyquistDevice:
         earlier session's, another transport's) is cleared with it and
         reported here rather than dropped unseen. That covers every pop
         connect() makes: the probe's own, a late-matched probe reply, and
-        connect()'s final queue-clear. Two cases are not covered, and each
-        is logged at WARNING as a board error that may be lost: a pop whose
-        reply comes later than connect()'s wait for it (the
-        already-accepted late ``SYSTem:ERRor?`` reply), and a pop whose
-        reply arrives with an unexpected line ahead of it, so it cannot be
-        told apart from that line."""
+        connect()'s final queue-clear. Three cases are not covered, and
+        each is logged at WARNING as a board error that may be lost: a
+        probe pop whose reply comes later than connect()'s wait for it; a
+        pop whose reply arrives with an unexpected line ahead of it, so it
+        cannot be told apart from that line; and a pop in the final
+        queue-clear whose reply is more than about 1 s late (that pop does
+        not wait; the already-accepted late ``SYSTem:ERRor?`` reply)."""
         return list(self._comm.probe_errors_popped)
 
     def stop_session(self) -> None:

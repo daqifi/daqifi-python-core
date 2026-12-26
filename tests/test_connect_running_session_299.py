@@ -3118,10 +3118,120 @@ def test_fu_e5_a_pop_reply_later_than_the_budget_is_left_owed_with_a_warning(
         dev, _ = _connect(monkeypatch, board,
                           verify=_verify_reads_its_refusal(IDN))
     said = [r for r in caplog.records
-            if "did not arrive within" in r.getMessage()]
+            if "probe is owed did not arrive" in r.getMessage()]
     assert len(said) == 1, [r.getMessage() for r in caplog.records]
     assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
     assert board.errq == []
+
+
+def _errq_writes(board):
+    return sum(1 for w in board.written if w.strip() == b"SYSTem:ERRor?")
+
+
+class _OneStrayLineThenMute(_Board):
+    """Answers nothing; prints one foreign line 2 s after open (a board of
+    another kind reset by DTR, or one that wedges after a banner)."""
+
+    def __init__(self):
+        super().__init__()
+        self._timed.append([time.monotonic() + 2.0, b"hello world\r\n"])
+
+    def _handle(self, line):
+        self._line = line
+
+
+def test_fu_e7_a_mute_board_after_a_stray_line_is_not_popped_18_times(
+        monkeypatch):
+    """#311 final gate r8 #0: the stray line latches the owed reply as
+    lost, so _ready no longer waits for it. A retry on every timed-out pop
+    then wrote SYSTem:ERRor? 18 times per drain: connect() failed after
+    192 s and 54 writes, against 9 s and 2 on main. One pop per drain call
+    here (three calls, one of them query_identity()'s)."""
+    board = _OneStrayLineThenMute()
+    t0 = time.monotonic()
+    with pytest.raises(DAQiFiConnectionError):
+        _connect(monkeypatch, board)
+    took = time.monotonic() - t0
+    assert _errq_writes(board) <= 3, _errq_writes(board)
+    # Measured on this fake: 12.6 s (main 9.0 s).
+    assert took < 16.0, took
+
+
+def test_fu_e8_late_empty_replies_end_the_drain(monkeypatch):
+    """#311 final gate r8 #0, second trigger: every SYSTem:ERRor? reply
+    1.05 s late, the queue empty, a recording running. A late reply that
+    reads the queue empty must end the drain, and a drain waits at most
+    once: before, a verify connect took 64.5 s and 20 pops."""
+    board = _Board(sd_logging=True, timed={b"SYSTem:ERRor?": [1.05] * 40})
+    t0 = time.monotonic()
+    dev, _ = _connect(monkeypatch, board,
+                      verify=_verify_reads_its_refusal(IDN))
+    took = time.monotonic() - t0
+    assert dev.is_connected
+    assert _errq_writes(board) <= 4, _errq_writes(board)
+    # Measured on this fake: 10.0 s (main 3.9 s, where main does not pop
+    # after verify at all).
+    assert took < 14.0, took
+
+
+def _owed_warnings(caplog):
+    return sum("probe is owed did not arrive" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_fu_e10_one_owed_pop_is_warned_once_across_later_calls(
+        monkeypatch, caplog):
+    """#311 final gate r8 #0: a pop reply that never comes stays owed
+    through connect() and two stop_session() calls. It is one possibly
+    lost board error, so it is said once, not once per drain call."""
+    board = _Board(sd_logging=True, timed={b"SYSTem:ERRor?": [999.0] * 40})
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board)
+        assert _owed_warnings(caplog) == 1
+        for _ in range(2):
+            with pytest.raises(CommandError):
+                dev.stop_session()
+    assert _owed_warnings(caplog) == 1, [r.getMessage()
+                                         for r in caplog.records]
+
+
+def test_fu_e11_a_second_owed_pop_is_warned_again(monkeypatch, caplog):
+    """The once-only rule is per owed pop, not per connection: the first
+    reply comes 9 s late (warned, then recorded by a later wait); a later
+    pop that is never answered is a second possible loss and is said too."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [9.0] + [999.0] * 40})
+    board.errq.append(-200)
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board,
+                          verify=_verify_reads_its_refusal(IDN))
+        assert _owed_warnings(caplog) == 1
+        assert dev._comm._outstanding is None       # the 9 s reply landed
+        board.sd_logging = True
+        for _ in range(2):
+            try:
+                dev.stop_session()
+            except CommandError:
+                pass
+    assert _owed_warnings(caplog) == 2, [r.getMessage()
+                                         for r in caplog.records]
+
+
+@pytest.mark.parametrize("make", [_RefusedFirstIdn, _LostFirstRefusal])
+def test_fu_e9_a_late_reply_in_the_final_queue_clear_is_warned(
+        monkeypatch, caplog, make):
+    """#311 final gate r8 #1: connect()'s final queue-clear
+    (drain_errors(record=True)) does not wait for a late reply, so a pop
+    whose reply comes 1.5 s late is not recorded (the accepted 1.1 s
+    limitation). It must not be lost silently."""
+    board = make(timed={b"SYSTem:ERRor?": [1.5]})
+    board.errq.append(-200)
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board)
+    assert board.errq == []
+    said = [r for r in caplog.records
+            if "queue-clear sent SYSTem:ERRor? and read no reply"
+            in r.getMessage()]
+    assert len(said) == 1, [r.getMessage() for r in caplog.records]
 
 
 class _ScriptedPort:

@@ -32,18 +32,21 @@ aims to follow [Semantic Versioning](https://semver.org/).
   the queue after a probe or a `verify` callback that may have queued an
   error; an older error it clears with it is reported here, never dropped
   unseen. That covers every pop `connect()` makes (the probe's own, a
-  late-matched probe reply, and its final queue-clear), with two
+  late-matched probe reply, and its final queue-clear), with three
   exceptions, each logged at WARNING as a board error that may be lost: a
-  pop whose reply comes later than `connect()`'s wait for it, and a pop
+  probe pop whose reply comes later than `connect()`'s wait for it; a pop
   whose reply arrives with an unexpected line ahead of it, so it cannot be
-  told apart. Each pop is
+  told apart; and a pop in the final queue-clear whose reply is more than
+  about 1 s late (that pop does not wait). Each pop is
   recorded where its reply is recognised, so a stray byte after it, or a
   failure later in the same queue-clear, does not lose it, and the
   queue-clear's replies are recorded in the same shape as the probe's. A
   probe pop whose reply misses its 1 s window is waited for, up to 6 s
-  more, before `connect()` goes on, and recorded when it lands. One later
-  than that is left owed, as before, with a WARNING that a popped error
-  may be lost unrecorded. The wait costs time only when a reply is late.
+  more, once per queue-clearing pass (not after an unexpected line, when
+  the reply could not be told apart anyway), and recorded when it lands;
+  a late reply that reads the queue empty ends the pass. One still owed
+  is left owed, as before, with one WARNING (per owed pop, not per pass)
+  that a popped error may be lost unrecorded. The wait costs time only when a reply is late.
   Measured on a test double, with a reply up to 6.4 s late: up to about
   3.6 s more than before when the old code popped too (a leftover prompt),
   where an on-time reply costs nothing; and up to about 9.6 s more after a
@@ -159,7 +162,7 @@ aims to follow [Semantic Versioning](https://semver.org/).
   probe caused) is never dropped unseen: every error `connect()`'s own
   queue-clearing pops is kept, oldest first, in the new
   `NyquistDevice.probe_errors_cleared` and logged at WARNING (except the
-  two cases named above, each warned as possibly lost). A `stop_session()` that cannot confirm its stop, or
+  three cases named above, each warned as possibly lost). A `stop_session()` that cannot confirm its stop, or
   fails or is interrupted while sending it, leaves `session_active`
   `None`; it forgets the cached SD file sizes on every exit, a raise
   included. The identity is always a whole
@@ -190,8 +193,7 @@ aims to follow [Semantic Versioning](https://semver.org/).
     (`firmware_version` then ends in `;<condition>`).
   - `SYSTem:ERRor?` replies more than about 1.1 s late, during the pop at
     the end of `connect()`, can make the next setter the board refused
-    read as a success. Since this release the pop waits for its reply, so
-    this needs a reply more than about 7 s late.
+    read as a success.
   - A `verify` refusal that arrives after `connect()` has returned
     (measured: 3.0 s after `verify` returned, on an idle board) is not
     popped, and the next setter's error check reads it. `connect()`

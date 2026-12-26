@@ -1748,6 +1748,9 @@ class SerialInterface:
         # first: what the pop clears is kept here and logged, never
         # dropped unseen. Reset by each open().
         self.probe_errors_popped: List[str] = []
+        # Whether the probe pop now owed has been said at WARNING (once
+        # per owed pop, not per drain call; final gate r8 #0).
+        self._owed_pop_warned = False
         # The serial in this open's first session-state reply; every later
         # one must carry it (#299 r10).
         self._board_serial: Optional[str] = None
@@ -1867,6 +1870,7 @@ class SerialInterface:
         self.session_bytes_at_open = 0
         self._verify_ran = False
         self.probe_errors_popped: List[str] = []
+        self._owed_pop_warned = False
         self.session_stopped_at_open = False
         self.session_condition_at_open = None
         self.session_active_at_open = False
@@ -2178,6 +2182,8 @@ class SerialInterface:
                 late = find_system_error_reply([piece])
                 if late is not None:
                     self.record_popped_errors([late])
+                    if late.startswith("0,"):
+                        self._may_have_errors = False   # it read empty
         if any(b not in _TEXT_BYTES for b in self._rxbuf):
             self._anomaly()
 
@@ -2345,6 +2351,8 @@ class SerialInterface:
                 self._anomaly()
                 return "anomaly", None
         self._outstanding = kind
+        if kind == REPLY_ERRQ:
+            self._owed_pop_warned = False      # a new pop is owed
         self._proven = False
         self._may_have_errors = True
         self._rxbuf = bytes(buf)[-_UNASKED_KEEP:]
@@ -2406,29 +2414,40 @@ class SerialInterface:
         A pop whose reply misses its window is waited for here, not
         abandoned (final gate r4 #0): the next round's _ready reads the late
         reply (recorded by _judge) before it writes again, for up to
-        SESSION_READ_BUDGET_S. Only a reply later than that is left owed, as
-        on main, with one WARNING. Each popped entry is recorded by
-        _query_window or _judge, where its reply is recognised."""
-        for _ in range(self.SESSION_ERROR_POPS):
-            if not self._ready(self.SESSION_READ_BUDGET_S, lost_ok=True):
-                if self._outstanding == REPLY_ERRQ and not self._owed_lost:
-                    _log.warning(
-                        "A SYSTem:ERRor? reply this connection's probe is "
-                        "owed did not arrive within %.1f s; a board error "
-                        "it popped may be lost unrecorded.",
-                        self.SESSION_READ_BUDGET_S)
-                return
-            status, line = self._query_window(self._ERROR_QUERY, REPLY_ERRQ,
-                                              1.0)
-            if status == "timeout":
-                continue
-            reply = (find_system_error_reply([line]) if status == "clean"
-                     else None)
-            if reply is None:
-                return
-            if reply.startswith("0,"):
-                self._may_have_errors = False
-                return
+        SESSION_READ_BUDGET_S. Once per call, and not when an anomaly has
+        made the reply untellable (_owed_lost, so _ready would not wait):
+        each retry writes another pop (final gate r8 #0). A late reply that
+        reads the queue empty ends the call (_judge). A pop still owed when
+        the call ends is left owed, as on main, and said once at WARNING
+        (once per owed pop, however many calls it stays owed through). Each popped entry is recorded by _query_window or
+        _judge, where its reply is recognised."""
+        waited = False
+        try:
+            for _ in range(self.SESSION_ERROR_POPS):
+                if not self._ready(self.SESSION_READ_BUDGET_S, lost_ok=True):
+                    return
+                if waited and not self._may_have_errors:
+                    return                     # the late reply read empty
+                status, line = self._query_window(self._ERROR_QUERY,
+                                                  REPLY_ERRQ, 1.0)
+                if status == "timeout" and not waited and not self._owed_lost:
+                    waited = True
+                    continue
+                reply = (find_system_error_reply([line]) if status == "clean"
+                         else None)
+                if reply is None:
+                    return
+                if reply.startswith("0,"):
+                    self._may_have_errors = False
+                    return
+        finally:
+            if (self._outstanding == REPLY_ERRQ and not self._owed_lost
+                    and not self._owed_pop_warned):
+                self._owed_pop_warned = True
+                _log.warning(
+                    "A SYSTem:ERRor? reply this connection's probe is owed "
+                    "did not arrive; a board error it popped may be lost "
+                    "unrecorded.")
 
     def _state(self, query: str, hi: int, **kw):
         """_read_state, then pop what may have been queued: a refusal, a
@@ -3179,10 +3198,19 @@ class SerialInterface:
         popped: list[str] = []
         consecutive_empty = 0
         saw_no_error = False
+        warned = False
         for _ in range(max_iterations):
             error = self.send_query("SYSTem:ERRor?", 0.05)
             stripped = error.strip() if error else ""
             if not stripped:
+                if record and not warned:
+                    # This pop does not wait for a late reply (final gate
+                    # r8 #1): the entry may already be off the board.
+                    warned = True
+                    _log.warning(
+                        "connect()'s queue-clear sent SYSTem:ERRor? and read "
+                        "no reply; a board error it popped may be lost "
+                        "unrecorded.")
                 consecutive_empty += 1
                 if consecutive_empty >= empty_budget:
                     break
