@@ -189,13 +189,17 @@ aims to follow [Semantic Versioning](https://semver.org/).
   - A `SYSTem:ERRor?` reply from the probe's queue-clearing that is more
     than 6 s late is given up, with a WARNING that a popped error may be
     lost. If it then arrives while a later read that judges nothing is
-    running (`send_command()` / `send_query()`, `query_binary()`,
-    `sd_get_file()` / `sd_get_file_binary()`, or a stream start), that call
-    returns the error text with or instead of its own reply or file bytes.
-    main has the same hazard (#320), but there the reply stays owed and
-    every later command waits 6 s for it first; this release removes that
-    repeated wait, and in return a reply that late can be misread by more of
-    the reads after it.
+    running, that read takes the error text in with its own bytes, silently:
+    an SD download (`sd_get_file()` / `sd_get_file_binary()`) still ends at
+    its end marker and returns normally, so only a length check against the
+    listed size shows the extra bytes; a command's reply (`send_command()` /
+    `send_query()`), `query_binary()` or a stream start takes it the same
+    way. main has the same hazard (#320): there the reply stays owed and
+    every later command waits 6 s for it first, and an SD download does not
+    wait for it at all, so any late reply that arrives during a download is
+    in the file. This release removes that repeated wait and keeps a reply
+    up to 6 s late out of every read; in return, one later than that can be
+    misread by more of the reads after it.
   - A `verify` refusal that arrives after `connect()` has returned
     (measured: 3.0 s after `verify` returned, on an idle board) is not
     popped, and the next setter's error check reads it. `connect()`
