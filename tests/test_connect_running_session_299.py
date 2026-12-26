@@ -3017,6 +3017,40 @@ def test_fu_d_a_lost_first_identity_refusal_is_popped(monkeypatch):
     dev.power_up()                        # must not raise CommandError
 
 
+@pytest.mark.parametrize("make", [
+    lambda: _LostFirstRefusal(),
+    lambda: _RefusedFirstIdn(measuring=False, interface=0),
+], ids=["lost_first_idn", "refused_first_idn"])
+def test_fu_d2_connects_own_queue_clear_reports_an_older_error(
+        monkeypatch, caplog, make):
+    """Final gate r3 #0: connect()'s own drain_errors() pop (device.py),
+    reached by a lost or refused first *IDN?, clears an older error too.
+    It must be reported in probe_errors_cleared and logged, not dropped."""
+    board = make()
+    board.errq.append(-200)               # queued before this connection
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board)
+    assert board.errq == []
+    codes = [e.split(",")[0] for e in dev.probe_errors_cleared]
+    assert "-200" in codes
+    assert any("-200" in r.getMessage() for r in caplog.records)
+    dev.power_up()                        # must not raise CommandError
+
+
+def test_fu_b5_a_late_probe_pop_is_still_reported(monkeypatch, caplog):
+    """Final gate r3 #1: the probe's SYSTem:ERRor? reply comes after its
+    1 s window. The board has already popped the older -200, so the late
+    reply is recorded when it is matched."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [1.2]})
+    board.errq.append(-200)
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board,
+                          verify=_verify_reads_its_refusal(IDN))
+    assert board.errq == []
+    assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
+    assert any("-200" in r.getMessage() for r in caplog.records)
+
+
 @pytest.mark.parametrize("fail", ["write", "read"])
 def test_fu_c_an_applied_stop_whose_confirm_fails_forgets_sd_sizes(
         monkeypatch, fail):

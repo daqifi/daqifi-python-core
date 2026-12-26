@@ -31,7 +31,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `SYSTem:ERRor?` replies (each also logged at WARNING). `connect()` clears
   the queue after a probe or a `verify` callback that may have queued an
   error; an older error it clears with it is reported here, never dropped
-  unseen.
+  unseen. That covers every pop `connect()` makes (the probe's own, a
+  late-matched probe reply, and its final queue-clear); a pop whose reply
+  arrives only after `connect()` has returned is not recorded.
 
 ### Fixed
 - **A short protobuf frame no longer puts SD log readings on the wrong
@@ -139,9 +141,10 @@ aims to follow [Semantic Versioning](https://semver.org/).
   defers the setup), bytes heard unasked or a `verify` callback's own
   query (whether or not the callback read the reply) may have queued is
   popped before `connect()` returns. An older error the pop clears with it (one no
-  probe caused) is never dropped unseen: every error a probe pops is kept,
-  oldest first, in the new `NyquistDevice.probe_errors_cleared` and logged
-  at WARNING. A `stop_session()` that cannot confirm its stop, or
+  probe caused) is never dropped unseen: every error `connect()`'s own
+  queue-clearing pops is kept, oldest first, in the new
+  `NyquistDevice.probe_errors_cleared` and logged at WARNING (except a pop
+  whose reply arrives only after `connect()` has returned). A `stop_session()` that cannot confirm its stop, or
   fails or is interrupted while sending it, leaves `session_active`
   `None`; it forgets the cached SD file sizes on every exit, a raise
   included. The identity is always a whole

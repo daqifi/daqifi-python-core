@@ -2167,6 +2167,12 @@ class SerialInterface:
                 self._anomaly()
                 continue
             self._outstanding, self._matched = None, kind
+            if kind == REPLY_ERRQ:
+                # A probe pop whose reply came late: the board has already
+                # removed the entry, so it is recorded here or never.
+                late = find_system_error_reply([piece])
+                if late is not None:
+                    self.record_popped_errors([late])
         if any(b not in _TEXT_BYTES for b in self._rxbuf):
             self._anomaly()
 
@@ -2395,12 +2401,7 @@ class SerialInterface:
             if reply.startswith("0,"):
                 self._may_have_errors = False
                 return
-            # Kept and logged, never dropped unseen: the queue may hold an
-            # older error that no probe of this connection caused (an
-            # earlier session's, or another transport's).
-            self.probe_errors_popped.append(reply)
-            _log.warning("connection probe popped a queued board error: %s",
-                         reply)
+            self.record_popped_errors([reply])
 
     def _state(self, query: str, hi: int, **kw):
         """_read_state, then pop what may have been queued: a refusal, a
@@ -2568,6 +2569,21 @@ class SerialInterface:
                                       or self._owed_lost):
             self._drain_probe_errors()
         return not pouring
+
+    def record_popped_errors(self, replies) -> None:
+        """Keep and log every non-empty ``SYSTem:ERRor?`` reply that this
+        connection's own queue-clearing popped: the queue may hold an older
+        error that no probe caused (an earlier session's, or another
+        transport's), and it must never be dropped unseen. ``0,...`` replies
+        and drain_errors()'s DRAIN_INCONCLUSIVE sentinel are not errors the
+        board held, so they are skipped."""
+        for reply in replies:
+            text = str(reply).strip()
+            if not text or text.startswith("0,") or text.startswith("99999,"):
+                continue
+            self.probe_errors_popped.append(text)
+            _log.warning("connection probe popped a queued board error: %s",
+                         text)
 
     @property
     def probe_may_have_left_errors(self) -> bool:

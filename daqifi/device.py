@@ -557,8 +557,11 @@ class NyquistDevice:
                     # and a probe query that timed out or showed an error
                     # may have queued one; pop them, so the next setter's
                     # SYSTem:ERRor? reads only its own result.
+                    # Final gate r3: what this pop clears is recorded
+                    # too (probe_errors_cleared), never dropped unseen.
                     try:
-                        self._comm.drain_errors()
+                        self._comm.record_popped_errors(
+                            self._comm.drain_errors())
                     except (CommandError, DAQiFiConnectionError,
                             RuntimeError, OSError):
                         pass
@@ -667,7 +670,11 @@ class NyquistDevice:
         or a ``verify`` callback that may have queued an error, so the next
         setter reads only its own; an older error that no probe caused (an
         earlier session's, another transport's) is cleared with it and
-        reported here rather than dropped unseen."""
+        reported here rather than dropped unseen. That covers every pop
+        connect() makes: the probe's own, a late-matched probe reply, and
+        connect()'s final queue-clear. One case is not covered: a pop
+        whose reply arrives only after connect() has returned (the
+        already-accepted late ``SYSTem:ERRor?`` reply) is not recorded."""
         return list(self._comm.probe_errors_popped)
 
     def stop_session(self) -> None:
