@@ -4718,6 +4718,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
             and not configuration.password
         ):
             raise ValueError("WPA security requires a non-empty password.")
+        self._refuse_network_change_while_usb_recording()
 
         if self._is_streaming:
             self.stop_streaming()
@@ -4821,7 +4822,26 @@ class DaqifiStreamingDevice(DaqifiDevice):
             self._apply_network_configuration_locked, "apply_network_configuration"
         )
 
+    def _refuse_network_change_while_usb_recording(self) -> None:
+        """Refuse, before anything is sent, while THIS connection's SD
+        recording runs over USB (#321): it holds LAN:ENAbled 0 for its whole
+        length, and firmware before v3.10.0 (no mid-stream gate) would
+        restart the WiFi module, or end the recording, mid-session. A
+        recording this connection did not start is not known here."""
+        if self._is_logging_to_sd and self.is_usb_connection:
+            raise RuntimeError(
+                "Cannot change the network configuration while logging to SD "
+                "card over USB; call stop_sd_card_logging() first.")
+
     def _apply_network_configuration_locked(self) -> None:
+        self._refuse_network_change_while_usb_recording()
+        # LAN:ENAbled 1 right before the apply, as update_network_configuration
+        # (through prepare_lan_interface) and daqifi-core both do (#321). Over
+        # USB an SD operation sends ENAbled 0 and restores it afterwards; an
+        # apply at ENAbled 0 switches the radio off on firmware that honours
+        # it (daqifi-nyquist-firmware#945). The setter is accepted by every
+        # firmware since v3.0.0b0; the recording case is refused above.
+        self.send(scpi_commands.enable_network_lan())
         self.send(scpi_commands.apply_network_lan())
         time.sleep(self._WIFI_MODULE_RESTART_DELAY_S)
 

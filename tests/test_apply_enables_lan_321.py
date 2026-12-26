@@ -1,0 +1,90 @@
+"""#321: apply_network_configuration() must send LAN:ENAbled 1 right before
+LAN:APPLY.
+
+Over USB, an SD operation sends ENAbled 0 and restores it only afterwards
+(and not at all when the connection has dropped), and a recording leaves
+it at 0 until stop_sd_card_logging(). On firmware that honours the enable
+flag (daqifi-nyquist-firmware#945), an APPLY at ENAbled 0 switches the
+radio off, so a user setting WiFi up would turn it off instead.
+"""
+
+import importlib.util
+import os
+
+import pytest
+
+from daqifi.enums import WifiMode, WifiSecurityType
+from daqifi.network import NetworkConfiguration
+
+_HERE = os.path.dirname(__file__)
+_spec = importlib.util.spec_from_file_location(
+    "sd_fakes_321",
+    os.path.join(_HERE, "portomatic-generated", "test_sd_card_operations_impl.py"),
+)
+_fakes = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_fakes)
+
+
+def _lines(device):
+    written = b"".join(device._transport.stream.written)
+    return [line.strip()
+            for line in written.replace(b"\r\n", b"\r").split(b"\r")
+            if line.strip()]
+
+
+def test_apply_sends_lan_enable_immediately_before_apply():
+    device = _fakes._make_device_with_serial_facade()
+    try:
+        device._WIFI_MODULE_RESTART_DELAY_S = 0.0
+        device._SD_INTERFACE_SETTLE_DELAY_S = 0.0
+        device.prepare_sd_interface()          # leaves ENAbled 0 over USB
+        device.apply_network_configuration()
+        lines = _lines(device)
+        assert b"SYSTem:COMMunicate:LAN:ENAbled 0" in lines, lines
+        applies = [i for i, line in enumerate(lines)
+                   if line == b"SYSTem:COMMunicate:LAN:APPLY"]
+        assert len(applies) == 1, lines
+        assert lines[applies[0] - 1] == b"SYSTem:COMMunicate:LAN:ENAbled 1", lines
+    finally:
+        try:
+            device.disconnect()
+        except Exception:                                         # noqa: BLE001
+            pass
+
+
+def _refused_while_recording(call):
+    """Start a recording over USB, then make the network call: it must raise
+    before sending anything and leave the recording as it was."""
+    device = _fakes._make_device_with_serial_facade()
+    try:
+        device._WIFI_MODULE_RESTART_DELAY_S = 0.0
+        device._SD_INTERFACE_SETTLE_DELAY_S = 0.0
+        assert device.is_usb_connection
+        device.start_sd_card_logging(file_name="run.bin")
+        assert device._is_logging_to_sd
+        device._transport.stream.written.clear()
+        with pytest.raises(RuntimeError, match="logging to SD card over USB"):
+            call(device)
+        assert device._transport.stream.written == []
+        assert device._is_logging_to_sd
+    finally:
+        try:
+            device.disconnect()
+        except Exception:                                         # noqa: BLE001
+            pass
+
+
+def test_apply_is_refused_while_this_connections_usb_recording_runs():
+    """On firmware before v3.10.0 (no mid-stream gate) ENAbled 1 + APPLY
+    would restart the WiFi module during the recording."""
+    _refused_while_recording(lambda d: d.apply_network_configuration())
+
+
+def test_update_is_refused_while_this_connections_usb_recording_runs():
+    """update_network_configuration sends the SD disable and ENAbled 1
+    (prepare_lan_interface): on firmware before v3.10.0 that can end the
+    recording."""
+    _refused_while_recording(lambda d: d.update_network_configuration(
+        NetworkConfiguration(ssid="AP", mode=WifiMode.EXISTING_NETWORK,
+                             security_type=WifiSecurityType.WPA_PSK_PHRASE,
+                             password="pw")))
