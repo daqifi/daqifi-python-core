@@ -3170,3 +3170,26 @@ def test_fu_e3_one_shape_for_a_reply_from_either_pop_path():
                                 '-200,"Undefined header"',
                                 '0,"No error"'])
     assert iface.probe_errors_popped == ['-200,"Undefined header"'] * 2
+
+
+@pytest.mark.parametrize("owed", [REPLY_ERRQ, None], ids=["errq_owed",
+                                                          "nothing_owed"])
+def test_fu_e4_the_echo_setter_records_a_late_probe_pop_it_reads(
+        monkeypatch, owed):
+    """Final gate r4 #0, the echo setter's half: a probe SYSTem:ERRor? reply
+    still owed when open() sends the echo setter has already removed its
+    entry from the board. If it lands among the bytes the setter drains and
+    discards, it is recorded and no longer owed. Bytes heard when no pop is
+    owed are not taken for one."""
+    iface = SerialInterface("FAKEPORT")
+    iface._serial = _ScriptedPort(
+        {b"SYSTem:ECHO -1": b'-200,"Execution error"\r\nDAQIFI> '})
+    iface._serial.reset_input_buffer = lambda: None
+    monkeypatch.setattr(iface, "_drain_bounded", lambda t: None)
+    iface._outstanding = owed
+    iface._send_disable_echo()
+    if owed is None:
+        assert iface.probe_errors_popped == []
+    else:
+        assert iface.probe_errors_popped == ['-200,"Execution error"']
+        assert iface._outstanding is None
