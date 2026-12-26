@@ -560,8 +560,9 @@ class NyquistDevice:
                     # Final gate r3: what this pop clears is recorded
                     # too (probe_errors_cleared), never dropped unseen.
                     try:
-                        self._comm.record_popped_errors(
-                            self._comm.drain_errors())
+                        # record=True: each pop is recorded as it is
+                        # made, so a failure part-way loses none (r4 #2).
+                        self._comm.drain_errors(record=True)
                     except (CommandError, DAQiFiConnectionError,
                             RuntimeError, OSError):
                         pass

@@ -3074,3 +3074,99 @@ def test_fu_c_an_applied_stop_whose_confirm_fails_forgets_sd_sizes(
     assert board.sd_logging is False      # the STOP was applied
     assert dev.session_active is None
     assert dev.sd_get_file_size("DAQiFi/log.bin") == 0
+
+
+def test_fu_e0_a_pop_reply_late_past_its_window_is_waited_for(
+        monkeypatch, caplog):
+    """Final gate r4 #0: on a verify connect the probe's SYSTem:ERRor?
+    reply comes 1.05 s after the write, just past its 1 s window. The drain
+    must wait for it, not abandon it: abandoned, it was owed when open()'s
+    echo setter ran, which swallowed it unrecorded, added ~13 s to connect()
+    and left every later command waiting out the owed reply."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [1.05]})
+    board.errq.append(-200)
+    t0 = time.monotonic()
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board,
+                          verify=_verify_reads_its_refusal(IDN))
+    took = time.monotonic() - t0
+    assert board.errq == []
+    assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
+    assert any("-200" in r.getMessage() for r in caplog.records)
+    assert dev._comm._outstanding is None
+    assert took < 8.0, took
+    t1 = time.monotonic()
+    dev.power_up()                        # must not raise CommandError
+    assert time.monotonic() - t1 < 3.0
+
+
+class _ScriptedPort:
+    """Answers a written line with fixed bytes, all at once."""
+
+    is_open = True
+
+    def __init__(self, replies):
+        self.replies, self.buf = replies, b""
+
+    def write(self, data):
+        self.buf += self.replies.get(data.strip(), b"")
+        return len(data)
+
+    @property
+    def in_waiting(self):
+        return len(self.buf)
+
+    def read(self, n):
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+
+def test_fu_e1_a_pop_is_recorded_though_a_tail_anomaly_follows(monkeypatch):
+    """Final gate r4 #1: the SYSTem:ERRor? reply arrives whole, then a
+    foreign line lands inside the tail window. The window is an anomaly and
+    its line is not returned, but the board has already popped the entry, so
+    it must be recorded where the reply was recognised."""
+    iface = SerialInterface("FAKEPORT")
+    iface._serial = _ScriptedPort(
+        {b"SYSTem:ERRor?": b'-200,"Execution error"\r\nstray 1\r\n'})
+    monkeypatch.setattr(iface, "_drain_bounded", lambda t: None)
+    iface._proven = True
+    status, _ = iface._query_window(iface._ERROR_QUERY, REPLY_ERRQ, 1.0)
+    assert status == "anomaly"
+    assert iface.probe_errors_popped == ['-200,"Execution error"']
+
+
+def test_fu_e2_drain_errors_record_keeps_pops_made_before_a_failure(
+        monkeypatch):
+    """Final gate r4 #2: connect()'s own drain_errors() pops an older error,
+    then its next write fails. What it already popped must stay on record:
+    record=True records each pop as it is made."""
+    iface = SerialInterface("FAKEPORT")
+    calls = []
+
+    def send_query(cmd, delay=0.0):
+        calls.append(cmd)
+        if len(calls) == 1:
+            return '-200,"Execution error'      # send_query strips quotes
+        raise RuntimeError("serial write failed")
+
+    monkeypatch.setattr(iface, "send_query", send_query)
+    with pytest.raises(RuntimeError):
+        iface.drain_errors(record=True)
+    assert iface.probe_errors_popped == ['-200,"Execution error"']
+    iface.probe_errors_popped.clear()
+    calls.clear()
+    with pytest.raises(RuntimeError):
+        iface.drain_errors()                    # default: records nothing
+    assert iface.probe_errors_popped == []
+
+
+def test_fu_e3_one_shape_for_a_reply_from_either_pop_path():
+    """Final gate r4 #3: send_query strips the closing quote, so
+    drain_errors() hands over '-200,"Undefined header' where the probe sees
+    the whole reply. Both are recorded in the whole reply's shape."""
+    iface = SerialInterface("FAKEPORT")
+    iface.record_popped_errors(['-200,"Undefined header',
+                                '-200,"Undefined header"',
+                                '0,"No error"'])
+    assert iface.probe_errors_popped == ['-200,"Undefined header"'] * 2

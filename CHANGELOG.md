@@ -33,7 +33,14 @@ aims to follow [Semantic Versioning](https://semver.org/).
   error; an older error it clears with it is reported here, never dropped
   unseen. That covers every pop `connect()` makes (the probe's own, a
   late-matched probe reply, and its final queue-clear); a pop whose reply
-  arrives only after `connect()` has returned is not recorded.
+  arrives only after `connect()` has returned is not recorded. Each pop is
+  recorded where its reply is recognised, so a stray byte after it, or a
+  failure later in the same queue-clear, does not lose it, and the
+  queue-clear's replies are recorded in the same shape as the probe's. A
+  probe pop whose reply misses its 1 s window is waited for (up to about
+  8.5 s more on a board that never answers it) rather than abandoned; a
+  reply that lands while the echo setter runs is recorded, not discarded,
+  so it no longer stays owed and stalls every later command.
 
 ### Fixed
 - **A short protobuf frame no longer puts SD log readings on the wrong
