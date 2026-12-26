@@ -190,8 +190,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
     lost. If it then arrives while a later `send_command()` /
     `send_query()` (or `query_binary()`) is reading, that call returns the
     error text with or instead of its own reply. main has the same hazard
-    (#320),
-    where the reply also stays owed and every later command waits 6 s.
+    (#320), but there the reply stays owed and every later command waits
+    6 s for it first; this release removes that repeated wait, and in
+    return a reply that late can be misread by more of the reads after it.
   - A `verify` refusal that arrives after `connect()` has returned
     (measured: 3.0 s after `verify` returned, on an idle board) is not
     popped, and the next setter's error check reads it. `connect()`
