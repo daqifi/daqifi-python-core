@@ -6,6 +6,7 @@ Not intended for direct use - use the public API instead.
 """
 
 import errno
+import logging
 import math
 import re
 import serial
@@ -20,6 +21,8 @@ import builtins
 
 from .scpi import (ConnectionStatus, contains_scpi_error,
                    find_system_error_reply)
+
+_log = logging.getLogger(__name__)
 
 
 T = TypeVar("T")
@@ -1737,6 +1740,17 @@ class SerialInterface:
         self._may_have_errors = False
         # Within one probe: an anomaly was seen.
         self._anomaly_seen = False
+        # This open ran a verify callback. Whatever it wrote may have been
+        # refused, and the refusal's error stays queued whether or not the
+        # callback read the refusal's reply (r10 #5; final gate r2).
+        self._verify_ran = False
+        # Every non-empty error a probe of this connection popped, oldest
+        # first: what the pop clears is kept here and logged, never
+        # dropped unseen. Reset by each open().
+        self.probe_errors_popped: List[str] = []
+        # Whether the probe pop now owed has been said at WARNING (once
+        # per owed pop, not per drain call; final gate r8 #0).
+        self._owed_pop_warned = False
         # The serial in this open's first session-state reply; every later
         # one must carry it (#299 r10).
         self._board_serial: Optional[str] = None
@@ -1854,6 +1868,9 @@ class SerialInterface:
             write_timeout = self.timeout
         self.last_open_error = None
         self.session_bytes_at_open = 0
+        self._verify_ran = False
+        self.probe_errors_popped: List[str] = []
+        self._owed_pop_warned = False
         self.session_stopped_at_open = False
         self.session_condition_at_open = None
         self.session_active_at_open = False
@@ -1935,6 +1952,12 @@ class SerialInterface:
                     # #299 review M1: whatever the callable's own query left
                     # unread (the rest of a reply, an echo, a prompt) must
                     # not be heard as a stream by the probe below.
+                    # r10 #5 / final gate r2: the callable's own query may
+                    # have been refused, and its error stays queued even when
+                    # the callable read the refusal in full, so the probe
+                    # pops the queue (_settle_running_session) after ANY
+                    # verify -- not only when bytes were left unread.
+                    self._verify_ran = True
                     try:
                         self._serial.reset_input_buffer()
                     except (serial.SerialException, OSError):
@@ -2121,6 +2144,13 @@ class SerialInterface:
         self._rxbuf = b""
         if self._matched is not None:
             self._outstanding, self._matched = self._matched, None
+        if (self._outstanding == REPLY_ERRQ and not self._owed_lost
+                and not self._owed_pop_warned):
+            self._owed_pop_warned = True
+            _log.warning("A SYSTem:ERRor? reply this connection's probe is "
+                         "owed can no longer be told apart (an unexpected "
+                         "line was read); a board error it popped may be "
+                         "lost unrecorded.")
         if self._outstanding is not None:
             self._owed_lost = True
 
@@ -2148,6 +2178,14 @@ class SerialInterface:
                 self._anomaly()
                 continue
             self._outstanding, self._matched = None, kind
+            if kind == REPLY_ERRQ:
+                # A probe pop whose reply came late: the board has already
+                # removed the entry, so it is recorded here or never.
+                late = find_system_error_reply([piece])
+                if late is not None:
+                    self.record_popped_errors([late])
+                    if late.startswith("0,"):
+                        self._may_have_errors = False   # it read empty
         if any(b not in _TEXT_BYTES for b in self._rxbuf):
             self._anomaly()
 
@@ -2277,6 +2315,14 @@ class SerialInterface:
             buf += got
             status, line, end = _classify_window(bytes(buf), query, kind)
             if status == "clean":
+                if kind == REPLY_ERRQ:
+                    # Final gate r4 #1: a pop is recorded where its reply is
+                    # recognised, before the tail is judged. The board has
+                    # already removed the entry, so a tail anomaly that
+                    # discards this line must not discard the record too.
+                    popped = find_system_error_reply([line])
+                    if popped is not None:
+                        self.record_popped_errors([popped])
                 # What follows the reply line, for SESSION_REPLY_TAIL_S, is
                 # judged too: anything but a prompt makes it an anomaly.
                 tail = bytes(buf[end:])
@@ -2307,6 +2353,8 @@ class SerialInterface:
                 self._anomaly()
                 return "anomaly", None
         self._outstanding = kind
+        if kind == REPLY_ERRQ:
+            self._owed_pop_warned = False      # a new pop is owed
         self._proven = False
         self._may_have_errors = True
         self._rxbuf = bytes(buf)[-_UNASKED_KEEP:]
@@ -2363,19 +2411,47 @@ class SerialInterface:
         """Pop SYSTem:ERRor? until the queue reads empty, so the next
         caller's SYSTem:ERRor? sees only its own errors (r3 #4). Bounded by
         SESSION_ERROR_POPS; a reply that does not parse ends it. Only an
-        empty queue clears the marks that called for it."""
-        for _ in range(self.SESSION_ERROR_POPS):
-            if not self._ready(self.SESSION_READ_BUDGET_S, lost_ok=True):
-                return
-            status, line = self._query_window(self._ERROR_QUERY, REPLY_ERRQ,
-                                              1.0)
-            reply = (find_system_error_reply([line]) if status == "clean"
-                     else None)
-            if reply is None:
-                return
-            if reply.startswith("0,"):
-                self._may_have_errors = False
-                return
+        empty queue clears the marks that called for it.
+
+        A pop whose reply misses its window is waited for here, not
+        abandoned (final gate r4 #0): the next round's _ready reads the late
+        reply (recorded by _judge) before it writes again, for up to
+        SESSION_READ_BUDGET_S. Once per call, and not when an anomaly has
+        made the reply untellable (_owed_lost, so _ready would not wait):
+        each retry writes another pop (final gate r8 #0). A late reply that
+        reads the queue empty ends the call (_judge). A pop still owed when
+        the call ends is left owed, as on main, and said once at WARNING
+        (once per owed pop, however many calls it stays owed through). Each popped entry is recorded by _query_window or
+        _judge, where its reply is recognised."""
+        waited = False
+        try:
+            for _ in range(self.SESSION_ERROR_POPS):
+                if not self._ready(self.SESSION_READ_BUDGET_S, lost_ok=True):
+                    return
+                if waited and not self._may_have_errors:
+                    return                     # the late reply read empty
+                status, line = self._query_window(self._ERROR_QUERY,
+                                                  REPLY_ERRQ, 1.0)
+                if status == "timeout" and not waited and not self._owed_lost:
+                    waited = True
+                    continue
+                reply = (find_system_error_reply([line]) if status == "clean"
+                         else None)
+                if reply is None:
+                    return
+                if reply.startswith("0,"):
+                    self._may_have_errors = False
+                    return
+        finally:
+            # Any exit with a pop's reply unaccounted, including one written
+            # past an untellable reply (final gate r9 #1).
+            if (self._outstanding == REPLY_ERRQ
+                    and not self._owed_pop_warned):
+                self._owed_pop_warned = True
+                _log.warning(
+                    "A SYSTem:ERRor? reply this connection's probe is owed "
+                    "did not arrive; a board error it popped may be lost "
+                    "unrecorded.")
 
     def _state(self, query: str, hi: int, **kw):
         """_read_state, then pop what may have been queued: a refusal, a
@@ -2428,11 +2504,15 @@ class SerialInterface:
     def query_identity(self) -> Optional[str]:
         """``*IDN?`` read as a reply window (see _read_state): the whole
         identity line, or None. For a port a stream may still reach, where
-        a plain query could take a sample for the identity."""
+        a plain query could take a sample for the identity.
+
+        Through _state, so what the read may have queued (a refusal, one
+        matched late after its attempt timed out) is popped before the
+        caller's next setter reads SYSTem:ERRor? (r10 #4, merge audit
+        #5)."""
         if not self.is_open():
             raise RuntimeError("Serial port not open")
-        value, _ = self._read_state(self._IDN_QUERY, 0, kind=REPLY_IDN)
-        return value
+        return self._state(self._IDN_QUERY, 0, kind=REPLY_IDN)
 
     def _receive_error(self, failed: "_ReceiveFailed"):
         """The ConnectionError for a receive failure during the probe: the
@@ -2495,7 +2575,7 @@ class SerialInterface:
         self._board_serial = None
         verdict, count = self._listen()
         self.session_bytes_at_open = count
-        self._may_have_errors = count > 0
+        self._may_have_errors = count > 0 or self._verify_ran
         session_bits = self.OPER_COND_MEASURING | self.OPER_COND_SD_LOGGING
         stop = self.stop_running is True
         if verdict == "pouring":
@@ -2539,6 +2619,26 @@ class SerialInterface:
                                       or self._owed_lost):
             self._drain_probe_errors()
         return not pouring
+
+    def record_popped_errors(self, replies) -> None:
+        """Keep and log every non-empty ``SYSTem:ERRor?`` reply that this
+        connection's own queue-clearing popped: the queue may hold an older
+        error that no probe caused (an earlier session's, or another
+        transport's), and it must never be dropped unseen. ``0,...`` replies
+        and drain_errors()'s DRAIN_INCONCLUSIVE sentinel are not errors the
+        board held, so they are skipped."""
+        for reply in replies:
+            text = str(reply).strip()
+            if not text or text.startswith("0,") or text.startswith("99999,"):
+                continue
+            # Final gate r4 #3: send_query strips quotes from both ends, so
+            # drain_errors() hands over '-200,"Undefined header' while the
+            # probe sees the whole reply. One shape for both paths.
+            if re.fullmatch(r'-?\d+,"[^"]*', text):
+                text += '"'
+            self.probe_errors_popped.append(text)
+            _log.warning("connection probe popped a queued board error: %s",
+                         text)
 
     @property
     def probe_may_have_left_errors(self) -> bool:
@@ -2598,6 +2698,10 @@ class SerialInterface:
         """
         if self._serial is None or not self._serial.is_open:
             return
+        # A probe reply still owed is read (and a pop's recorded) before
+        # this discards input, or it is eaten unaccounted and every later
+        # command waits it out (final gate r9 #0).
+        self._settle_owed_before_plain_write()
         # Use \r\n to match ScpiMessage.get_bytes() — the canonical
         # wire format. send_command() uses bare \r for legacy
         # compatibility but new writes should use the canonical form
@@ -3052,11 +3156,17 @@ class SerialInterface:
         return (success, error)
 
     def drain_errors(
-        self, max_iterations: int = 256, empty_budget: int = 3
+        self, max_iterations: int = 256, empty_budget: int = 3,
+        record: bool = False,
     ) -> list[str]:
         """Pop ``SYST:ERR?`` until the queue reports ``"No error"``,
         ``empty_budget`` consecutive empty/unparseable replies arrive,
         or ``max_iterations`` is hit. Returns the popped errors.
+
+        ``record=True`` (connect()'s own queue-clear) records each popped
+        error with :meth:`record_popped_errors` the moment it is popped, so
+        a failure part-way still leaves what was already removed from the
+        board on record (#311 final gate r4 #2).
 
         Closes Gap 2 of daqifi/daqifi-python-core#22: the prior
         ``clear_errors()`` discarded errors silently and capped at 10.
@@ -3096,10 +3206,19 @@ class SerialInterface:
         popped: list[str] = []
         consecutive_empty = 0
         saw_no_error = False
+        warned = False
         for _ in range(max_iterations):
             error = self.send_query("SYSTem:ERRor?", 0.05)
             stripped = error.strip() if error else ""
             if not stripped:
+                if record and not warned:
+                    # This pop does not wait for a late reply (final gate
+                    # r8 #1): the entry may already be off the board.
+                    warned = True
+                    _log.warning(
+                        "connect()'s queue-clear sent SYSTem:ERRor? and read "
+                        "no reply; a board error it popped may be lost "
+                        "unrecorded.")
                 consecutive_empty += 1
                 if consecutive_empty >= empty_budget:
                     break
@@ -3129,6 +3248,8 @@ class SerialInterface:
                 break
             consecutive_empty = 0
             popped.append(stripped)
+            if record:
+                self.record_popped_errors([stripped])
         if not saw_no_error:
             # Format the sentinel as a parseable SCPI error so callers
             # who pipe popped entries through scpi.parse_system_error

@@ -26,6 +26,48 @@ aims to follow [Semantic Versioning](https://semver.org/).
   the SD log reader left out because their channels cannot be told, counted
   as `samples` is iterated (#308).
 
+- `NyquistDevice.probe_errors_cleared`: the board errors this connection's
+  own probes popped from the error queue, oldest first, as
+  `SYSTem:ERRor?` replies (each also logged at WARNING). `connect()` clears
+  the queue after a probe or a `verify` callback that may have queued an
+  error; an older error it clears with it is reported here, never dropped
+  unseen. That covers every pop `connect()` makes (the probe's own, a
+  late-matched probe reply, and its final queue-clear), with three
+  exceptions, each logged at WARNING as a board error that may be lost: a
+  probe pop whose reply comes later than `connect()`'s wait for it; a pop
+  whose reply arrives with an unexpected line ahead of it, so it cannot be
+  told apart; and a pop in the final queue-clear whose reply is more than
+  about 1 s late (that pop does not wait). Each pop is
+  recorded where its reply is recognised, so a stray byte after it, or a
+  failure later in the same queue-clear, does not lose it, and the
+  queue-clear's replies are recorded in the same shape as the probe's. A
+  probe pop whose reply misses its 1 s window is waited for, up to 6 s
+  more, once per queue-clearing pass (not after an unexpected line, when
+  the reply could not be told apart anyway), and recorded when it lands;
+  a late reply that reads the queue empty ends the pass. One still owed
+  is waited for again, up to 6 s, before the echo setter discards input,
+  and recorded if it lands. One that never comes is left owed, as before,
+  with one WARNING (per owed pop, not per pass) that a popped error may
+  be lost unrecorded, and every later command then waits about 6 s for
+  it first, as before (#320). The waits cost time only when a reply is
+  late. Measured on a test double:
+  - One reply up to 6.4 s late: up to about 3.6 s more than before when
+    the old code popped too (a leftover prompt), where an on-time reply
+    costs nothing; up to about 9.6 s more after a `verify` callback, where
+    the old code did not pop at all, and an on-time reply costs about
+    0.2 s.
+  - Two or three replies each 2.0 s late: `connect()` up to 9.5 s after a
+    leftover prompt (before: 6.9 s) and 8.2 s after `verify` (before:
+    1.7 s); later commands are not slowed. With one reply 1.05 s late the
+    old code left every later command waiting about 14 s; it no longer
+    does.
+  - A reply that never comes: `connect()` about 27 s after `verify`, and
+    every later command about 14 s (before: about 2 s, with no pop, and
+    the next setter's error check read the refusal); with a recording
+    running, about 21 s and 14 s (before: about 15 s and 14 s).
+  The longest `connect()` measured is about 27 s, when a probe pop's reply
+  never arrives after a `verify` callback.
+
 ### Fixed
 - **A short protobuf frame no longer puts SD log readings on the wrong
   channel when its channels can be told, and is no longer dropped silently
@@ -128,10 +170,17 @@ aims to follow [Semantic Versioning](https://semver.org/).
   reply window, and the echo setter and the metadata query wait for
   `stop_session()`. Any error a probe query, a refusal (`**ERROR`,
   `-113,"..."` or unquoted `-113,...`, matched or late), a refused first
-  `*IDN?` or bytes heard unasked may have queued is popped before
-  `connect()` returns. A `stop_session()` that cannot confirm its stop, or
+  `*IDN?` (matched late, or its reply lost entirely, also when the session
+  defers the setup), bytes heard unasked or a `verify` callback's own
+  query (whether or not the callback read the reply) may have queued is
+  popped before `connect()` returns. An older error the pop clears with it (one no
+  probe caused) is never dropped unseen: every error `connect()`'s own
+  queue-clearing pops is kept, oldest first, in the new
+  `NyquistDevice.probe_errors_cleared` and logged at WARNING (except the
+  three cases named above, each warned as possibly lost). A `stop_session()` that cannot confirm its stop, or
   fails or is interrupted while sending it, leaves `session_active`
-  `None`. The identity is always a whole
+  `None`; it forgets the cached SD file sizes on every exit, a raise
+  included. The identity is always a whole
   `DAQiFi,<model>,<serial>,<version>` line whose terminator was received.
   Residuals: a reply to `verify` more than 1.2 s late can be read as the
   interface, so a stream to another transport is taken for one to this
@@ -147,6 +196,23 @@ aims to follow [Semantic Versioning](https://semver.org/).
   serial it is held to.
   `DaqifiStreamingDevice` sends `SYSTem:STReam:STOP` before the echo setter
   instead of after it. Discovery probes are unchanged.
+  Known limitations (accepted), each only under its precondition:
+  - A query of the state's shape (`*IDN?;:...`) that the caller sends
+    itself, through `verify` or `send_query`, and that is answered late
+    can be taken as the state: a recording then reads as idle, or an
+    ignored STOP as confirmed.
+  - An I/O error (EIO) while a stop's confirmation is read, then that
+    reply arriving late and a session restarted elsewhere, can make a
+    retried `stop_session()` confirm a stop that did not happen.
+  - A state reply more than about 18 s late can be read as the identity
+    (`firmware_version` then ends in `;<condition>`).
+  - `SYSTem:ERRor?` replies more than about 1.1 s late, during the pop at
+    the end of `connect()`, can make the next setter the board refused
+    read as a success.
+  - A `verify` refusal that arrives after `connect()` has returned
+    (measured: 3.0 s after `verify` returned, on an idle board) is not
+    popped, and the next setter's error check reads it. `connect()`
+    cannot pop an error whose reply has not arrived.
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
   refuses the start, instead of returning as if logging had begun. It clears
   the error queue first with `*CLS` (which also clears the event status

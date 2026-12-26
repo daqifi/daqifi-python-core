@@ -491,11 +491,18 @@ def test_close_does_not_restore_an_echo_it_never_disabled(monkeypatch):
 
 
 def _verify_leaving(rx=b"", late=b""):
+    """`rx`: bytes already received when verify returns. `late`: bytes
+    still in flight, arriving 0.1 s later by the clock: after open()'s
+    reset (microseconds later), inside its 1.2 s listen. By the clock and
+    not "at the next poll", because open() itself polls in_waiting before
+    the reset (r10 #5), and a real port's bytes do not arrive because it
+    is polled."""
     def verify(port):
         port.write(b"*IDN?\r\n")
         port.readline()               # reads the reply, not the prompt
         port._rx += rx
-        port.late_once = late
+        if late:
+            port._timed.append([time.monotonic() + 0.1, late])
         return True
     return verify
 
@@ -2901,3 +2908,482 @@ def test_r10_an_unterminated_rest_after_the_interface_is_foreign(
     assert iface.session_condition_at_open == 16
     assert iface.session_streaming_here_at_open is None
     assert iface.session_stream_pouring_at_open is True
+
+
+# ============== pc#307 follow-up: residuals r10 #4-#6, merge audit #5-#7
+#
+# Each test is the audit's own recipe and fails on the merged pc#307
+# (88f80f68).
+
+@pytest.mark.parametrize("late_s", [1.06, 1.1])
+def test_fu_a_late_identity_refusal_in_the_deferred_branch_is_popped(
+        monkeypatch, late_s):
+    """r10 #4 / merge audit #5: a quiet USB session defers the metadata and
+    reads the identity with query_identity(). Its first attempt is refused
+    (-113 queued) and the refusal comes after the read timed out; matched
+    late, the retry succeeds. The -113 must be popped before connect()
+    returns, so power_up()'s own check reads only its own result."""
+    board = _RefusedFirstIdn(measuring=True, interface=0,
+                             timed={b"*IDN?": [late_s]})
+    dev, _ = _connect(monkeypatch, board)
+    assert board.refused_once is True
+    assert dev._device_info["idn"] == IDN_LINE
+    assert dev.session_active is True
+    assert board.errq == []
+    dev.power_up()                        # must not raise CommandError
+
+
+def test_fu_b_a_verify_error_reply_discarded_at_open_is_popped(monkeypatch):
+    """r10 #5: the verify callback writes a query this firmware does not
+    know and returns without reading the refusal. open() discards the
+    unread bytes before the probe, so nothing heard marks the queue; the
+    -113 must still be popped before connect() returns."""
+    board = _CondButNoInterface()
+    dev, _ = _connect(monkeypatch, board,
+                      verify=_verify_then_query(IFACE))
+    assert dev.session_active is False
+    assert board.errq == []
+    dev.power_up()                        # must not raise CommandError
+
+
+def _verify_reads_its_refusal(query):
+    """A feature-detect verify callback that writes ``query``, reads its
+    reply in full (the refusal on firmware that does not know it), and
+    falls back to *IDN? -- what connect()'s docstring asks of a callback."""
+    def verify(port):
+        port.write(query)
+        reply = port.readline()
+        if b"ERROR" in reply or not reply.strip():
+            port.write(IDN)
+            reply = port.readline()
+        return b"DAQiFi" in reply
+    return verify
+
+
+def test_fu_b2_a_verify_that_reads_its_own_refusal_is_popped(monkeypatch):
+    """Final gate r2: the callback reads its own refused reply in full, so
+    open() finds nothing unread. The -113 is queued all the same and must
+    be popped before connect() returns, or the next setter fails."""
+    board = _CondButNoInterface()
+    dev, _ = _connect(monkeypatch, board,
+                      verify=_verify_reads_its_refusal(IFACE))
+    assert dev.session_active is False
+    assert board.errq == []
+    dev.power_up()                        # must not raise CommandError
+
+
+def test_fu_b3_an_older_error_cleared_after_a_good_verify_is_reported(
+        monkeypatch, caplog):
+    """Coordinator, final gate r2: a verify that succeeds, with an older,
+    unrelated error already queued. The pop after the verify clears it, so
+    it must be reported (probe_errors_cleared and a WARNING), never dropped
+    unseen."""
+    board = _CondButNoInterface()
+    board.errq.append(-200)               # queued before this connection
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board,
+                          verify=_verify_reads_its_refusal(IDN))
+    assert board.errq == []
+    assert [e.split(",")[0] for e in dev.probe_errors_cleared] == ["-200"]
+    assert any("-200" in r.getMessage() for r in caplog.records)
+    dev.power_up()                        # must not raise CommandError
+
+
+class _LostFirstRefusal(_Board):
+    """The first plain *IDN? is refused (-113 queued), but the refusal's
+    bytes are lost on the way; the retry is answered."""
+
+    lost_once = False
+
+    def _handle(self, line):
+        if line == b"*IDN?" and not self.lost_once:
+            self.lost_once = True
+            self._line = line
+            self.errq.append(-113)
+            return
+        super()._handle(line)
+
+
+def test_fu_d_a_lost_first_identity_refusal_is_popped(monkeypatch):
+    """Merge audit #6: on an idle board the first plain *IDN? queues -113
+    and its reply never arrives; the identity retry is answered. The queue
+    must be popped before connect() returns."""
+    board = _LostFirstRefusal()
+    dev, _ = _connect(monkeypatch, board)
+    assert board.lost_once is True
+    assert dev._device_info["idn"] == IDN_LINE
+    assert dev.session_active is False
+    assert board.errq == []
+    dev.power_up()                        # must not raise CommandError
+
+
+@pytest.mark.parametrize("make", [
+    lambda: _LostFirstRefusal(),
+    lambda: _RefusedFirstIdn(measuring=False, interface=0),
+], ids=["lost_first_idn", "refused_first_idn"])
+def test_fu_d2_connects_own_queue_clear_reports_an_older_error(
+        monkeypatch, caplog, make):
+    """Final gate r3 #0: connect()'s own drain_errors() pop (device.py),
+    reached by a lost or refused first *IDN?, clears an older error too.
+    It must be reported in probe_errors_cleared and logged, not dropped."""
+    board = make()
+    board.errq.append(-200)               # queued before this connection
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board)
+    assert board.errq == []
+    codes = [e.split(",")[0] for e in dev.probe_errors_cleared]
+    assert "-200" in codes
+    assert any("-200" in r.getMessage() for r in caplog.records)
+    dev.power_up()                        # must not raise CommandError
+
+
+def test_fu_b5_a_late_probe_pop_is_still_reported(monkeypatch, caplog):
+    """Final gate r3 #1: the probe's SYSTem:ERRor? reply comes after its
+    1 s window. The board has already popped the older -200, so the late
+    reply is recorded when it is matched."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [1.2]})
+    board.errq.append(-200)
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board,
+                          verify=_verify_reads_its_refusal(IDN))
+    assert board.errq == []
+    assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
+    assert any("-200" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("fail", ["write", "read"])
+def test_fu_c_an_applied_stop_whose_confirm_fails_forgets_sd_sizes(
+        monkeypatch, fail):
+    """r10 #6 / merge audit #7: a listing cached a size, then a recording
+    from another transport grew the file. stop_session(): STOP applies,
+    but the confirmation fails (its write raises, or its reply never
+    comes). It raises and marks the session unknown, and the cached size
+    must be forgotten too: sd_get_file_size() answers the cache-miss 0."""
+    board = _Board()
+    dev, _ = _connect(monkeypatch, board)
+    dev._file_sizes = {"DAQiFi/log.bin": 3}
+    assert dev.sd_get_file_size("DAQiFi/log.bin") == 3
+    board.sd_logging = True               # recording started elsewhere
+    if fail == "write":
+        board.error_on = COND
+    else:
+        board.answers_cond = False
+        monkeypatch.setattr(SerialInterface, "SESSION_STOP_CONFIRM_S", 0.5)
+    with pytest.raises(CommandError):
+        dev.stop_session()
+    assert board.sd_logging is False      # the STOP was applied
+    assert dev.session_active is None
+    assert dev.sd_get_file_size("DAQiFi/log.bin") == 0
+
+
+@pytest.mark.parametrize("late_s", [1.05, 2.0, 6.3],
+                         ids=["just_late", "late", "near_the_budget"])
+def test_fu_e0_a_pop_reply_late_past_its_window_is_waited_for(
+        monkeypatch, caplog, late_s):
+    """Final gate r4 #0: on a verify connect the probe's SYSTem:ERRor?
+    reply comes 1.05 s after the write, just past its 1 s window. The drain
+    must wait for it, not abandon it: abandoned, it was owed when open()'s
+    echo setter ran, which swallowed it unrecorded, added ~13 s to connect()
+    and left every later command waiting out the owed reply."""
+    # The drain waits for the owed reply through _ready, for up to
+    # SESSION_READ_BUDGET_S after its 1 s window: 6.3 s is near that end.
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [late_s]})
+    board.errq.append(-200)
+    t0 = time.monotonic()
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board,
+                          verify=_verify_reads_its_refusal(IDN))
+    took = time.monotonic() - t0
+    assert board.errq == []
+    assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
+    assert any("-200" in r.getMessage() for r in caplog.records)
+    assert dev._comm._outstanding is None
+    # Measured on this fake: about late_s + 4.3 s (the silence proof, the
+    # pop that reads the queue empty, the echo setter and the state reads).
+    assert took < late_s + 6.0, took
+    t1 = time.monotonic()
+    dev.power_up()                        # must not raise CommandError
+    assert time.monotonic() - t1 < 3.0
+
+
+def test_fu_e5_a_pop_reply_later_than_the_budget_is_left_owed_with_a_warning(
+        monkeypatch, caplog):
+    """A probe SYSTem:ERRor? reply later than the drain's wait (1 s window
+    plus SESSION_READ_BUDGET_S) is left owed, as on main (#320), and the
+    possible loss is said once, at WARNING. A later read that waits for it
+    (main's own _ready) may still record it, as here at 9 s."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [9.0]})
+    board.errq.append(-200)
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board,
+                          verify=_verify_reads_its_refusal(IDN))
+    said = [r for r in caplog.records
+            if "probe is owed did not arrive" in r.getMessage()]
+    assert len(said) == 1, [r.getMessage() for r in caplog.records]
+    assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
+    assert board.errq == []
+
+
+def _errq_writes(board):
+    return sum(1 for w in board.written if w.strip() == b"SYSTem:ERRor?")
+
+
+class _OneStrayLineThenMute(_Board):
+    """Answers nothing; prints one foreign line 2 s after open (a board of
+    another kind reset by DTR, or one that wedges after a banner)."""
+
+    def __init__(self):
+        super().__init__()
+        self._timed.append([time.monotonic() + 2.0, b"hello world\r\n"])
+
+    def _handle(self, line):
+        self._line = line
+
+
+def test_fu_e7_a_mute_board_after_a_stray_line_is_not_popped_18_times(
+        monkeypatch):
+    """#311 final gate r8 #0: the stray line latches the owed reply as
+    lost, so _ready no longer waits for it. A retry on every timed-out pop
+    then wrote SYSTem:ERRor? 18 times per drain: connect() failed after
+    192 s and 54 writes, against 9 s and 2 on main. One pop per drain call
+    here (three calls, one of them query_identity()'s)."""
+    board = _OneStrayLineThenMute()
+    t0 = time.monotonic()
+    with pytest.raises(DAQiFiConnectionError):
+        _connect(monkeypatch, board)
+    took = time.monotonic() - t0
+    assert _errq_writes(board) <= 3, _errq_writes(board)
+    # Measured on this fake: 12.6 s (main 9.0 s).
+    assert took < 16.0, took
+
+
+def test_fu_e8_late_empty_replies_end_the_drain(monkeypatch):
+    """#311 final gate r8 #0, second trigger: every SYSTem:ERRor? reply
+    1.05 s late, the queue empty, a recording running. A late reply that
+    reads the queue empty must end the drain, and a drain waits at most
+    once: before, a verify connect took 64.5 s and 20 pops."""
+    board = _Board(sd_logging=True, timed={b"SYSTem:ERRor?": [1.05] * 40})
+    t0 = time.monotonic()
+    dev, _ = _connect(monkeypatch, board,
+                      verify=_verify_reads_its_refusal(IDN))
+    took = time.monotonic() - t0
+    assert dev.is_connected
+    assert _errq_writes(board) <= 4, _errq_writes(board)
+    # Measured on this fake: 10.0 s (main 3.9 s, where main does not pop
+    # after verify at all).
+    assert took < 14.0, took
+
+
+def _owed_warnings(caplog):
+    return sum("probe is owed did not arrive" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_fu_e10_one_owed_pop_is_warned_once_across_later_calls(
+        monkeypatch, caplog):
+    """#311 final gate r8 #0: a pop reply that never comes stays owed
+    through connect() and two stop_session() calls. It is one possibly
+    lost board error, so it is said once, not once per drain call."""
+    board = _Board(sd_logging=True, timed={b"SYSTem:ERRor?": [999.0] * 40})
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board)
+        assert _owed_warnings(caplog) == 1
+        for _ in range(2):
+            with pytest.raises(CommandError):
+                dev.stop_session()
+    assert _owed_warnings(caplog) == 1, [r.getMessage()
+                                         for r in caplog.records]
+
+
+def test_fu_e11_a_second_owed_pop_is_warned_again(monkeypatch, caplog):
+    """The once-only rule is per owed pop, not per connection: the first
+    reply comes 9 s late (warned, then recorded by a later wait); a later
+    pop that is never answered is a second possible loss and is said too."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [9.0] + [999.0] * 40})
+    board.errq.append(-200)
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board,
+                          verify=_verify_reads_its_refusal(IDN))
+        assert _owed_warnings(caplog) == 1
+        assert dev._comm._outstanding is None       # the 9 s reply landed
+        board.sd_logging = True
+        for _ in range(2):
+            try:
+                dev.stop_session()
+            except CommandError:
+                pass
+    assert _owed_warnings(caplog) == 2, [r.getMessage()
+                                         for r in caplog.records]
+
+
+@pytest.mark.parametrize("trigger", ["leftover", "verify"])
+def test_fu_e12_a_second_late_pop_is_not_eaten_by_the_echo_setter(
+        monkeypatch, caplog, trigger):
+    """#311 final gate r9 #0: the drain waits for a late reply once, so a
+    second late pop is still owed when open() disables echo. The echo
+    setter discarded it unaccounted: the reply stayed owed for the whole
+    connection and every later command waited about 6 s first (connect
+    18.4 s, each power_up 14.2 s). It now settles the owed reply first."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [1.05, 1.05]})
+    board.errq.append(-200)
+    kw = {}
+    if trigger == "leftover":
+        board.late_once = b"DAQIFI> "
+    else:
+        kw["verify"] = _verify_reads_its_refusal(IDN)
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board, **kw)
+    assert dev._comm._outstanding is None
+    assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
+    for _ in range(2):
+        t0 = time.monotonic()
+        dev.power_up()                    # must not raise CommandError
+        assert time.monotonic() - t0 < 3.0
+
+
+def test_fu_e13_a_pop_past_an_untellable_reply_is_warned(monkeypatch, caplog):
+    """#311 final gate r9 #1: a stray line ahead of the state reply makes
+    that reply untellable (_owed_lost). The pop that follows is written
+    past it; its reply comes 1.5 s late, so the board has removed the
+    older -200 and it is not recorded. That loss was silent: every warning
+    was gated on the reply not being lost already."""
+    board = _Board(sd_logging=True)
+    dev, _ = _connect(monkeypatch, board)
+    board.errq.append(-200)
+    board.once_after[COND.strip()] = b"stray 1\r\n"
+    board.timed[b"SYSTem:ERRor?"] = [1.5]
+    with caplog.at_level("WARNING"):
+        with pytest.raises(CommandError):
+            dev.stop_session()
+    assert board.errq == []
+    said = [r for r in caplog.records if "may be lost" in r.getMessage()]
+    assert len(said) == 1, [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.parametrize("make", [_RefusedFirstIdn, _LostFirstRefusal])
+def test_fu_e9_a_late_reply_in_the_final_queue_clear_is_warned(
+        monkeypatch, caplog, make):
+    """#311 final gate r8 #1: connect()'s final queue-clear
+    (drain_errors(record=True)) does not wait for a late reply, so a pop
+    whose reply comes 1.5 s late is not recorded (the accepted 1.1 s
+    limitation). It must not be lost silently."""
+    board = make(timed={b"SYSTem:ERRor?": [1.5]})
+    board.errq.append(-200)
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board)
+    assert board.errq == []
+    said = [r for r in caplog.records
+            if "queue-clear sent SYSTem:ERRor? and read no reply"
+            in r.getMessage()]
+    assert len(said) == 1, [r.getMessage() for r in caplog.records]
+
+
+class _ScriptedPort:
+    """Answers a written line with fixed bytes, all at once."""
+
+    is_open = True
+
+    def __init__(self, replies):
+        self.replies, self.buf = replies, b""
+
+    def write(self, data):
+        self.buf += self.replies.get(data.strip(), b"")
+        return len(data)
+
+    @property
+    def in_waiting(self):
+        return len(self.buf)
+
+    def read(self, n):
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+
+def test_fu_e6_a_pop_lost_to_a_stray_line_ahead_of_it_is_warned(
+        monkeypatch, caplog):
+    """#311 final gate r7 #2: a foreign line arrives ahead of the
+    SYSTem:ERRor? reply in the same read. The window is an anomaly and the
+    reply cannot be told apart, so the popped entry is lost, as on main;
+    it must not be lost silently."""
+    iface = SerialInterface("FAKEPORT")
+    iface._serial = _ScriptedPort(
+        {b"SYSTem:ERRor?": b'stray 1\r\n-200,"Execution error"\r\n'})
+    monkeypatch.setattr(iface, "_drain_bounded", lambda t: None)
+    iface._proven = True
+    with caplog.at_level("WARNING"):
+        status, _ = iface._query_window(iface._ERROR_QUERY, REPLY_ERRQ, 1.0)
+    assert status == "anomaly"
+    assert iface.probe_errors_popped == []
+    said = [r for r in caplog.records
+            if "can no longer be told apart" in r.getMessage()]
+    assert len(said) == 1, [r.getMessage() for r in caplog.records]
+
+
+def test_fu_e6b_the_drain_warns_once_for_a_pop_lost_to_a_stray_line(
+        monkeypatch, caplog):
+    """The same loss inside the drain: _anomaly warns, and the drain's own
+    exit check must not warn a second time for the same pop (r9 #1)."""
+    iface = SerialInterface("FAKEPORT")
+    iface._serial = _ScriptedPort(
+        {b"SYSTem:ERRor?": b'stray 1\r\n-200,"Execution error"\r\n'})
+    monkeypatch.setattr(iface, "_drain_bounded", lambda t: None)
+    iface._proven = True
+    iface._may_have_errors = True
+    with caplog.at_level("WARNING"):
+        iface._drain_probe_errors()
+    assert iface.probe_errors_popped == []
+    said = [r for r in caplog.records if "may be lost" in r.getMessage()]
+    assert len(said) == 1, [r.getMessage() for r in caplog.records]
+
+
+def test_fu_e1_a_pop_is_recorded_though_a_tail_anomaly_follows(monkeypatch):
+    """Final gate r4 #1: the SYSTem:ERRor? reply arrives whole, then a
+    foreign line lands inside the tail window. The window is an anomaly and
+    its line is not returned, but the board has already popped the entry, so
+    it must be recorded where the reply was recognised."""
+    iface = SerialInterface("FAKEPORT")
+    iface._serial = _ScriptedPort(
+        {b"SYSTem:ERRor?": b'-200,"Execution error"\r\nstray 1\r\n'})
+    monkeypatch.setattr(iface, "_drain_bounded", lambda t: None)
+    iface._proven = True
+    status, _ = iface._query_window(iface._ERROR_QUERY, REPLY_ERRQ, 1.0)
+    assert status == "anomaly"
+    assert iface.probe_errors_popped == ['-200,"Execution error"']
+
+
+def test_fu_e2_drain_errors_record_keeps_pops_made_before_a_failure(
+        monkeypatch):
+    """Final gate r4 #2: connect()'s own drain_errors() pops an older error,
+    then its next write fails. What it already popped must stay on record:
+    record=True records each pop as it is made."""
+    iface = SerialInterface("FAKEPORT")
+    calls = []
+
+    def send_query(cmd, delay=0.0):
+        calls.append(cmd)
+        if len(calls) == 1:
+            return '-200,"Execution error'      # send_query strips quotes
+        raise RuntimeError("serial write failed")
+
+    monkeypatch.setattr(iface, "send_query", send_query)
+    with pytest.raises(RuntimeError):
+        iface.drain_errors(record=True)
+    assert iface.probe_errors_popped == ['-200,"Execution error"']
+    iface.probe_errors_popped.clear()
+    calls.clear()
+    with pytest.raises(RuntimeError):
+        iface.drain_errors()                    # default: records nothing
+    assert iface.probe_errors_popped == []
+
+
+def test_fu_e3_one_shape_for_a_reply_from_either_pop_path():
+    """Final gate r4 #3: send_query strips the closing quote, so
+    drain_errors() hands over '-200,"Undefined header' where the probe sees
+    the whole reply. Both are recorded in the whole reply's shape."""
+    iface = SerialInterface("FAKEPORT")
+    iface.record_popped_errors(['-200,"Undefined header',
+                                '-200,"Undefined header"',
+                                '0,"No error"'])
+    assert iface.probe_errors_popped == ['-200,"Undefined header"'] * 2
+
+
