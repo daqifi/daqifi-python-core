@@ -2401,9 +2401,9 @@ class SerialInterface:
         Each popped entry is recorded by _query_window or _judge, where its
         reply is recognised. A pop whose reply misses its window stays owed:
         open()'s echo setter records it if it lands in that setter's drain
-        (_record_late_probe_pop; it used to be discarded there, which left it
-        owed and stalled every later command, final gate r4 #0), and
-        otherwise the next write waits for it and _judge records it."""
+        (_record_late_probe_pop, final gate r4 #0), and otherwise whatever
+        reads next waits for it through _settle_owed_before_unjudged_read,
+        so _judge records it, or gives it up as lost (final gate r5)."""
         for _ in range(self.SESSION_ERROR_POPS):
             if not self._ready(self.SESSION_READ_BUDGET_S, lost_ok=True):
                 return
@@ -2712,6 +2712,9 @@ class SerialInterface:
                 empty_polls += 1
             time.sleep(0.02)
         self._record_late_probe_pop(bytes(heard))
+        # #311 final gate r5 #1: a reply still owed may land between the
+        # last poll and the reset below, so it is settled first.
+        self._settle_owed_before_unjudged_read()
         # Belt-and-suspenders: explicit input-buffer reset so any
         # bytes still in flight when we stopped polling don't bleed
         # into the next caller's read (e.g. discovery's *IDN?).
@@ -2856,8 +2859,9 @@ class SerialInterface:
         try:
             # #299 r8 #5: one query outstanding on the connection, plain or
             # probe. A probe reply still owed is read first, so this read
-            # cannot swallow it.
-            self._settle_owed_before_plain_write()
+            # cannot swallow it (#311 r5: one that never comes is marked
+            # lost, so this does not wait for it on every command).
+            self._settle_owed_before_unjudged_read()
             # Send command with CR terminator
             cmd_bytes = (command + "\r").encode('ascii')
             self._serial.write(cmd_bytes)
@@ -2918,6 +2922,27 @@ class SerialInterface:
         while (self._outstanding is not None and not self._owed_lost
                and time.monotonic() < end):
             self._read_more()
+
+    def _settle_owed_before_unjudged_read(self) -> None:
+        """The one way past an owed probe reply (#311 final gate r5): every
+        read that does not judge what it gets -- a plain command's read,
+        query_binary's reset and raw read, the echo setter's reset -- calls
+        this first. The owed reply is waited for through the judged read
+        (_settle_owed_before_plain_write), so a late pop is recorded
+        whichever of them it would have landed in. One that has still not
+        come may arrive inside the unjudged read and be lost there, so it can
+        no longer be told apart: it is marked lost, as _anomaly does, so no
+        later write waits for it again, and a popped error it carried may be
+        lost, which is logged."""
+        self._settle_owed_before_plain_write()
+        if self._outstanding is not None and not self._owed_lost:
+            self._owed_lost = True
+            self._may_have_errors = True
+            if self._outstanding == REPLY_ERRQ:
+                _log.warning(
+                    "A SYSTem:ERRor? reply this connection's probe is owed "
+                    "did not arrive within %.1f s; a board error it popped "
+                    "may be lost unrecorded.", self.SESSION_READ_BUDGET_S)
 
     def send_query(self, query: str, delay: float = 0.1) -> str:
         """
@@ -3004,6 +3029,9 @@ class SerialInterface:
                 # being accurate (the loop already gates on it).
                 pass
             try:
+                # #311 final gate r5 #0: the reset and the raw read below
+                # judge nothing, so an owed probe reply is settled first.
+                self._settle_owed_before_unjudged_read()
                 ser.reset_input_buffer()
                 # Use \r\n to match ScpiMessage.get_bytes() — the canonical
                 # wire format. send_command() uses bare \r for legacy

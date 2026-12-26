@@ -37,10 +37,13 @@ aims to follow [Semantic Versioning](https://semver.org/).
   recorded where its reply is recognised, so a stray byte after it, or a
   failure later in the same queue-clear, does not lose it, and the
   queue-clear's replies are recorded in the same shape as the probe's. A
-  probe pop whose reply misses its 1 s window and then lands while the echo
-  setter runs is recorded, not discarded, so it no longer stays owed and
-  stalls every later command; one that lands after that is read and
-  recorded by the next write's wait for it.
+  probe pop whose reply misses its 1 s window is waited for, up to 6 s,
+  before anything that would discard it unread (the echo setter's buffer
+  reset, a command's read, `query_binary()`, a stream start), and is
+  recorded when it lands. One that has still not come by then is given up:
+  a WARNING says a board error it popped may be lost unrecorded, and later
+  commands no longer wait for it. If it arrives later still, a command's
+  read can take it as that command's reply.
 
 ### Fixed
 - **A short protobuf frame no longer puts SD log readings on the wrong

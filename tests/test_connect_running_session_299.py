@@ -3196,3 +3196,109 @@ def test_fu_e4_the_echo_setter_records_a_late_probe_pop_it_reads(
     else:
         assert iface.probe_errors_popped == ['-200,"Execution error"']
         assert iface._outstanding is None
+
+
+# ---- #311 final gate r5: one way past an owed probe reply ----------------
+
+POP_REPLY = b'-200,"Undefined header"\r\n'
+
+
+class _BufferedBoard(_CondButNoInterface):
+    """A real OS receive buffer: bytes arrive whether or not the port is
+    polled, so a reset discards a reply that landed during the caller's last
+    sleep. Here every reply still in flight lands at the reset, which is that
+    race at its worst (r5 #1)."""
+
+    def reset_input_buffer(self):
+        for item in list(self._timed):
+            self._rx += item[1]
+            self._timed.remove(item)
+        self._rx.clear()
+
+
+def test_fu_f1_a_pop_reply_landing_at_the_echo_setters_reset_is_recorded(
+        monkeypatch, caplog):
+    """r5 #1: the probe pop's reply comes after its 1 s window and lands
+    just before the echo setter resets the input buffer. The setter used to
+    reset first, so the reply was lost, the popped error unrecorded, and it
+    stayed owed: every later command waited 6 s for it."""
+    board = _BufferedBoard(timed={b"SYSTem:ERRor?": [1.5]})
+    board.errq.append(-200)
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board,
+                          verify=_verify_reads_its_refusal(IDN))
+    assert board.errq == []
+    assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
+    assert dev._comm._outstanding is None
+    t1 = time.monotonic()
+    dev.power_up()
+    assert time.monotonic() - t1 < 3.0
+
+
+def test_fu_f0_stop_session_records_a_late_pop_before_its_metadata_query(
+        monkeypatch, caplog):
+    """r5 #0: stop_session()'s pop reply comes 1.5 s late. The metadata
+    query after it (query_binary) resets the buffer and reads raw; it used
+    to swallow the reply, so the error was recorded nowhere, the metadata
+    read failed on it, and every later command waited 6 s."""
+    board = _Board(measuring=True, interface=0,
+                   packet_after={STOP.strip(): CHUNK})
+    monkeypatch.setattr(comm_mod.serial, "Serial", lambda *a, **k: board)
+    dev = NyquistDevice.connect("FAKEPORT")
+    assert dev.session_active is True
+    board.errq.append(-200)
+    board.timed[b"SYSTem:ERRor?"] = [1.5]
+    with caplog.at_level("WARNING"):
+        dev.stop_session()
+    assert board.errq == []
+    assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
+    assert dev._comm._outstanding is None
+    t1 = time.monotonic()
+    dev._comm.send_query("*IDN?")
+    assert time.monotonic() - t1 < 3.0
+
+
+def _owing(board):
+    """A SerialInterface on ``board`` that is owed a pop reply arriving
+    0.3 s from now."""
+    comm = comm_mod.SerialInterface("FAKEPORT", timeout=0.3)
+    comm._serial = board
+    comm._outstanding = REPLY_ERRQ
+    board._timed.append([time.monotonic() + 0.3, POP_REPLY])
+    return comm
+
+
+@pytest.mark.parametrize("reader", ["send_command", "query_binary",
+                                    "stream_start"])
+def test_fu_f2_every_unjudged_reader_settles_an_owed_pop_first(reader):
+    """r5: each reader that judges nothing it reads waits for an owed pop
+    reply through the judged read first, so the pop is recorded and the
+    reader does not get it."""
+    from daqifi.streaming import StreamManager
+    board = _BufferedBoard()
+    comm = _owing(board)
+    if reader == "send_command":
+        comm.send_command("*IDN?", delay=0)
+    elif reader == "query_binary":
+        comm.query_binary("SYSTem:SYSInfoPB?", timeout=0.1)
+    else:
+        sm = StreamManager(comm, channels=[0], sample_rate=10, format=2)
+        sm._send_start("SYSTem:StartStreamData 10")
+    assert comm._outstanding is None
+    assert comm.probe_errors_popped == ['-200,"Undefined header"']
+
+
+def test_fu_f3_a_pop_reply_that_never_comes_is_given_up_once(caplog):
+    """r5: an owed pop reply that never comes is waited for once, then
+    marked lost with a warning, so later commands do not wait for it."""
+    board = _Board()
+    comm = comm_mod.SerialInterface("FAKEPORT", timeout=0.3)
+    comm._serial = board
+    comm._outstanding = REPLY_ERRQ
+    with caplog.at_level("WARNING"):
+        comm.send_command("*IDN?", delay=0)
+    assert comm._owed_lost is True
+    assert any("may be lost" in r.getMessage() for r in caplog.records)
+    t1 = time.monotonic()
+    comm.send_command("*IDN?", delay=0)
+    assert time.monotonic() - t1 < 1.0

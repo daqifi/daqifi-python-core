@@ -663,6 +663,12 @@ class StreamManager:
         are dropped; the rest seeds the decode buffers. Returns the first
         text line, for the START-rejection check.
         """
+        # #311 final gate r5: this read judges nothing, so a probe reply the
+        # connection is still owed is settled first (a comm without probe
+        # state, e.g. a TCP one, has nothing owed).
+        settle = getattr(self._comm, "_settle_owed_before_unjudged_read", None)
+        if callable(settle):
+            settle()
         port = self._comm._serial
         port.write((start_cmd + "\r").encode("ascii"))
         # #263: bounded, no flush(). A stall raises SerialTimeoutException,
