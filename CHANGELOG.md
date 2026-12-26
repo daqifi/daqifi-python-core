@@ -39,7 +39,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
   queue-clear's replies are recorded in the same shape as the probe's. A
   probe pop whose reply misses its 1 s window is waited for, up to 6 s,
   before anything that would discard it unread (the echo setter's buffer
-  reset, a command's read, `query_binary()`, a stream start), and is
+  reset, a command's read, `query_binary()`, an SD download, a stream
+  start), and is
   recorded when it lands. One that has still not come by then is given up:
   a WARNING says a board error it popped may be lost unrecorded, and later
   commands no longer wait for it (see the known limitations below).
@@ -187,12 +188,14 @@ aims to follow [Semantic Versioning](https://semver.org/).
     read as a success.
   - A `SYSTem:ERRor?` reply from the probe's queue-clearing that is more
     than 6 s late is given up, with a WARNING that a popped error may be
-    lost. If it then arrives while a later `send_command()` /
-    `send_query()` (or `query_binary()`) is reading, that call returns the
-    error text with or instead of its own reply. main has the same hazard
-    (#320), but there the reply stays owed and every later command waits
-    6 s for it first; this release removes that repeated wait, and in
-    return a reply that late can be misread by more of the reads after it.
+    lost. If it then arrives while a later read that judges nothing is
+    running (`send_command()` / `send_query()`, `query_binary()`,
+    `sd_get_file()` / `sd_get_file_binary()`, or a stream start), that call
+    returns the error text with or instead of its own reply or file bytes.
+    main has the same hazard (#320), but there the reply stays owed and
+    every later command waits 6 s for it first; this release removes that
+    repeated wait, and in return a reply that late can be misread by more of
+    the reads after it.
   - A `verify` refusal that arrives after `connect()` has returned
     (measured: 3.0 s after `verify` returned, on an idle board) is not
     popped, and the next setter's error check reads it. `connect()`

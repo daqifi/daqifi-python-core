@@ -3269,7 +3269,8 @@ def _owing(board):
 
 
 @pytest.mark.parametrize("reader", ["send_command", "query_binary",
-                                    "stream_start"])
+                                    "stream_start", "sd_get_file",
+                                    "sd_get_file_binary"])
 def test_fu_f2_every_unjudged_reader_settles_an_owed_pop_first(reader):
     """r5: each reader that judges nothing it reads waits for an owed pop
     reply through the judged read first, so the pop is recorded and the
@@ -3281,9 +3282,17 @@ def test_fu_f2_every_unjudged_reader_settles_an_owed_pop_first(reader):
         comm.send_command("*IDN?", delay=0)
     elif reader == "query_binary":
         comm.query_binary("SYSTem:SYSInfoPB?", timeout=0.1)
-    else:
+    elif reader == "stream_start":
         sm = StreamManager(comm, channels=[0], sample_rate=10, format=2)
         sm._send_start("SYSTem:StartStreamData 10")
+    else:
+        # r6 #1: the SD downloads read raw; the pop must not reach the file.
+        dev = NyquistDevice("FAKEPORT")       # constructing opens no port
+        dev._comm = comm
+        try:
+            getattr(dev, reader)("x.csv", timeout=0.3)
+        except Exception:                                   # noqa: BLE001
+            pass                    # no file on the fake: only the pop counts
     assert comm._outstanding is None
     assert comm.probe_errors_popped == ['-200,"Undefined header"']
 
@@ -3302,3 +3311,63 @@ def test_fu_f3_a_pop_reply_that_never_comes_is_given_up_once(caplog):
     t1 = time.monotonic()
     comm.send_command("*IDN?", delay=0)
     assert time.monotonic() - t1 < 1.0
+
+
+@pytest.mark.parametrize("t1,t2", [(1.05, 1.25), (0.95, 1.12)],
+                         ids=["split_in_echo_drain", "split_window_and_drain"])
+def test_fu_f4_a_late_pop_reply_split_across_reads_is_recorded_whole(
+        monkeypatch, caplog, t1, t2):
+    """r6 #0: the pop reply's first 10 bytes and its rest arrive in
+    different reads: both in the echo setter's drain window, or the first in
+    the probe's 1 s window and the rest in the drain. The setter used to
+    classify the fragment, recording '-200,"Unde"' or missing the reply and
+    waiting 6 s to give it up."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [t1, t2]},
+                                split=(10, 0))
+    board.errq.append(-200)
+    t0 = time.monotonic()
+    with caplog.at_level("WARNING"):
+        dev, _ = _connect(monkeypatch, board,
+                          verify=_verify_reads_its_refusal(IDN))
+    took = time.monotonic() - t0
+    assert dev.probe_errors_cleared == ['-200,"Undefined header"']
+    assert dev._comm._outstanding is None
+    assert not any("may be lost" in r.getMessage() for r in caplog.records)
+    assert took < 8.0, took
+
+
+def test_fu_f5_a_fragment_left_when_the_reply_is_given_up_is_dropped():
+    """r6 #0: the start of an owed reply held when it is given up is dropped,
+    so it cannot be glued to a later reply."""
+    comm = comm_mod.SerialInterface("FAKEPORT", timeout=0.3)
+    comm._serial = _Board()
+    comm._outstanding = REPLY_ERRQ
+    comm._rxbuf = b'-200,"Unde'
+    comm.send_command("*IDN?", delay=0)
+    assert comm._owed_lost is True
+    assert comm._rxbuf == b""
+
+
+def test_fu_f6_closing_with_a_pop_reply_owed_warns(caplog):
+    """r6: close() abandons an owed pop reply, and says so."""
+    comm = comm_mod.SerialInterface("FAKEPORT", timeout=0.3)
+    comm._serial = _Board()
+    comm._outstanding = REPLY_ERRQ
+    with caplog.at_level("WARNING"):
+        comm.close()
+    assert any("still owed" in r.getMessage() for r in caplog.records)
+
+
+def test_fu_f7_an_owed_state_reply_keeps_the_299_contract(monkeypatch):
+    """r6: the settle before an unjudged read is for a probe POP only. A
+    state reply that never comes stays owed (not lost) until the next open,
+    and the echo setter does not wait SESSION_READ_BUDGET_S for it first
+    (measured: about 15 s to open here, 21 s with that wait)."""
+    board = _Board(sd_logging=True, timed={COND.strip(): [60, 60, 60]})
+    board.late_once = CHUNK
+    t0 = time.monotonic()
+    iface = _open(monkeypatch, board)
+    took = time.monotonic() - t0
+    assert iface._outstanding == REPLY_STATE
+    assert iface._owed_lost is False
+    assert took < 18.0, took

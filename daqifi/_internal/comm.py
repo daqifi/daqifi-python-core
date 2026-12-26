@@ -2400,10 +2400,10 @@ class SerialInterface:
 
         Each popped entry is recorded by _query_window or _judge, where its
         reply is recognised. A pop whose reply misses its window stays owed:
-        open()'s echo setter records it if it lands in that setter's drain
-        (_record_late_probe_pop, final gate r4 #0), and otherwise whatever
-        reads next waits for it through _settle_owed_before_unjudged_read,
-        so _judge records it, or gives it up as lost (final gate r5)."""
+        open()'s echo setter judges what it drains (_judge, final gate r4 #0
+        and r6 #0), and whatever reads next waits for it through
+        _settle_owed_before_unjudged_read, so _judge records it, or gives it
+        up as lost (final gate r5)."""
         for _ in range(self.SESSION_ERROR_POPS):
             if not self._ready(self.SESSION_READ_BUDGET_S, lost_ok=True):
                 return
@@ -2711,7 +2711,12 @@ class SerialInterface:
             else:
                 empty_polls += 1
             time.sleep(0.02)
-        self._record_late_probe_pop(bytes(heard))
+        # #311 final gate r6 #0: an owed probe reply among these bytes is
+        # judged by the same whole-line rule as every other read (_judge), so
+        # a reply split across the probe's window and this drain is completed,
+        # never classified from a fragment.
+        if heard and self._outstanding == REPLY_ERRQ:
+            self._judge(bytes(heard))
         # #311 final gate r5 #1: a reply still owed may land between the
         # last poll and the reset below, so it is settled first.
         self._settle_owed_before_unjudged_read()
@@ -2723,21 +2728,6 @@ class SerialInterface:
                 self._serial.reset_input_buffer()
         except (serial.SerialException, OSError):
             pass
-
-    def _record_late_probe_pop(self, heard: bytes) -> None:
-        """A probe SYSTem:ERRor? reply still owed when the echo setter runs
-        has already removed its entry from the board: if it is among the
-        bytes the setter discards, record it (#311 final gate r4 #0). One
-        reply is owed at most, so the first error-shaped line is it."""
-        if self._outstanding != REPLY_ERRQ or not heard:
-            return
-        for raw in re.split(rb"\r\n|\r|\n", heard):
-            piece = _strip_prompt(raw.decode("ascii", "replace"))
-            popped = find_system_error_reply([piece]) if piece else None
-            if popped is not None:
-                self.record_popped_errors([popped])
-                self._outstanding = None
-                return
 
     def _drain_bounded(self, deadline_s: float) -> None:
         """Wait, BOUNDED, for the OS output queue to empty. No ``flush()``.
@@ -2822,6 +2812,11 @@ class SerialInterface:
             # this port), so there is nothing to restore (re-gate #6).
             self._serial.close()
             return clean
+        if self._outstanding == REPLY_ERRQ and not self._owed_lost:
+            # #311 final gate r6: closing abandons the reply; say so.
+            _log.warning("Closing with a SYSTem:ERRor? reply this "
+                         "connection's probe is still owed; a board error it "
+                         "popped may be lost unrecorded.")
         try:
             # Refused by CancellablePort once the caller has given up.
             self._serial.write(b"SYSTem:ECHO 1\r\n")
@@ -2859,9 +2854,10 @@ class SerialInterface:
         try:
             # #299 r8 #5: one query outstanding on the connection, plain or
             # probe. A probe reply still owed is read first, so this read
-            # cannot swallow it (#311 r5: one that never comes is marked
+            # cannot swallow it (#311 r5: a pop that never comes is marked
             # lost, so this does not wait for it on every command).
             self._settle_owed_before_unjudged_read()
+            self._settle_owed_before_plain_write()
             # Send command with CR terminator
             cmd_bytes = (command + "\r").encode('ascii')
             self._serial.write(cmd_bytes)
@@ -2924,25 +2920,33 @@ class SerialInterface:
             self._read_more()
 
     def _settle_owed_before_unjudged_read(self) -> None:
-        """The one way past an owed probe reply (#311 final gate r5): every
-        read that does not judge what it gets -- a plain command's read,
-        query_binary's reset and raw read, the echo setter's reset -- calls
-        this first. The owed reply is waited for through the judged read
+        """The one way past an owed probe SYSTem:ERRor? pop (#311 final gate
+        r5, r6): every read that does not judge what it gets -- a plain
+        command's read, query_binary's reset and raw read, the echo setter's
+        reset, an SD download, a stream START -- calls this first. The pop
+        reply is waited for through the judged read
         (_settle_owed_before_plain_write), so a late pop is recorded
         whichever of them it would have landed in. One that has still not
         come may arrive inside the unjudged read and be lost there, so it can
         no longer be told apart: it is marked lost, as _anomaly does, so no
-        later write waits for it again, and a popped error it carried may be
-        lost, which is logged."""
+        later write waits for it again, and that a popped error may be lost
+        is logged. The start of a line still held is dropped: the unjudged
+        read takes the bytes from here on, and it must not be glued to a
+        later reply.
+
+        Only a pop: an owed state reply keeps the #299 contract (it stays
+        owed until the next open(), and no other probe query is written)."""
+        if self._outstanding != REPLY_ERRQ or self._owed_lost:
+            return
         self._settle_owed_before_plain_write()
-        if self._outstanding is not None and not self._owed_lost:
+        self._rxbuf = b""
+        if self._outstanding == REPLY_ERRQ and not self._owed_lost:
             self._owed_lost = True
             self._may_have_errors = True
-            if self._outstanding == REPLY_ERRQ:
-                _log.warning(
-                    "A SYSTem:ERRor? reply this connection's probe is owed "
-                    "did not arrive within %.1f s; a board error it popped "
-                    "may be lost unrecorded.", self.SESSION_READ_BUDGET_S)
+            _log.warning(
+                "A SYSTem:ERRor? reply this connection's probe is owed did "
+                "not arrive within %.1f s; a board error it popped may be "
+                "lost unrecorded.", self.SESSION_READ_BUDGET_S)
 
     def send_query(self, query: str, delay: float = 0.1) -> str:
         """
@@ -3287,3 +3291,12 @@ class SerialInterface:
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Context manager exit"""
         self.close()
+
+
+def _settle_owed(comm) -> None:
+    """Before a read outside SerialInterface that judges nothing (an SD
+    download, a stream START): settle a probe reply ``comm`` is still owed
+    (#311 final gate r5, r6). A comm without probe state (TCP) owes none."""
+    settle = getattr(comm, "_settle_owed_before_unjudged_read", None)
+    if callable(settle):
+        settle()

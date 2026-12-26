@@ -6,7 +6,7 @@ Provides high-level API for device interaction.
 
 import threading
 from typing import Callable, Dict, Any, Optional, Union, List
-from ._internal.comm import (DataSample, SerialInterface, PowerState, DeviceMetadata,
+from ._internal.comm import (_settle_owed, DataSample, SerialInterface, PowerState, DeviceMetadata,
                              find_identity_line, reply_has_error,
                              SESSION_STATE_QUERY,
                              SEND_DRAIN_TIMEOUT_S, drain_output_bounded)
@@ -1407,6 +1407,9 @@ class NyquistDevice:
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
         cmd_bytes = (cmd + "\r").encode('ascii')
+        # #311 final gate r6 #1: this read judges nothing, so a probe reply
+        # still owed is settled first, never spliced into the file.
+        _settle_owed(self._comm)
         self._comm._serial.write(cmd_bytes)
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
         drain_output_bounded(
@@ -1475,6 +1478,9 @@ class NyquistDevice:
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
         cmd_bytes = (cmd + "\r").encode('ascii')
+        # #311 final gate r6 #1: this read judges nothing, so a probe reply
+        # still owed is settled first, never spliced into the file.
+        _settle_owed(self._comm)
         self._comm._serial.write(cmd_bytes)
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
         drain_output_bounded(
