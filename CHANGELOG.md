@@ -42,8 +42,7 @@ aims to follow [Semantic Versioning](https://semver.org/).
   reset, a command's read, `query_binary()`, a stream start), and is
   recorded when it lands. One that has still not come by then is given up:
   a WARNING says a board error it popped may be lost unrecorded, and later
-  commands no longer wait for it. If it arrives later still, a command's
-  read can take it as that command's reply.
+  commands no longer wait for it (see the known limitations below).
 
 ### Fixed
 - **A short protobuf frame no longer puts SD log readings on the wrong
@@ -186,6 +185,13 @@ aims to follow [Semantic Versioning](https://semver.org/).
   - `SYSTem:ERRor?` replies more than about 1.1 s late, during the pop at
     the end of `connect()`, can make the next setter the board refused
     read as a success.
+  - A `SYSTem:ERRor?` reply from the probe's queue-clearing that is more
+    than 6 s late is given up, with a WARNING that a popped error may be
+    lost. If it then arrives while a later `send_command()` /
+    `send_query()` (or `query_binary()`) is reading, that call returns the
+    error text with or instead of its own reply. main has the same hazard
+    (#320),
+    where the reply also stays owed and every later command waits 6 s.
   - A `verify` refusal that arrives after `connect()` has returned
     (measured: 3.0 s after `verify` returned, on an idle board) is not
     popped, and the next setter's error check reads it. `connect()`
