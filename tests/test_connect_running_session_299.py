@@ -3076,14 +3076,19 @@ def test_fu_c_an_applied_stop_whose_confirm_fails_forgets_sd_sizes(
     assert dev.sd_get_file_size("DAQiFi/log.bin") == 0
 
 
+@pytest.mark.parametrize("late_s", [1.05, 2.0], ids=["in_echo_drain",
+                                                     "after_echo_drain"])
 def test_fu_e0_a_pop_reply_late_past_its_window_is_waited_for(
-        monkeypatch, caplog):
+        monkeypatch, caplog, late_s):
     """Final gate r4 #0: on a verify connect the probe's SYSTem:ERRor?
     reply comes 1.05 s after the write, just past its 1 s window. The drain
     must wait for it, not abandon it: abandoned, it was owed when open()'s
     echo setter ran, which swallowed it unrecorded, added ~13 s to connect()
     and left every later command waiting out the owed reply."""
-    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [1.05]})
+    # 2.0 s lands after the echo setter's short drain has ended, so only the
+    # drain's wait for the owed reply records it (1.05 s is also caught by
+    # the echo setter, the other half of the fix, fu_e4).
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [late_s]})
     board.errq.append(-200)
     t0 = time.monotonic()
     with caplog.at_level("WARNING"):
