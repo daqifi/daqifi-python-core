@@ -2398,19 +2398,17 @@ class SerialInterface:
         SESSION_ERROR_POPS; a reply that does not parse ends it. Only an
         empty queue clears the marks that called for it.
 
-        A pop whose reply misses its window is waited for, not abandoned
-        (final gate r4 #0): the next round's _ready reads the late reply
-        (recorded by _judge) before it writes again. Abandoning it left the
-        reply owed, so open()'s echo setter swallowed it unrecorded and every
-        later command waited out the owed reply. Each popped entry is
-        recorded by _query_window or _judge, where its reply is recognised."""
+        Each popped entry is recorded by _query_window or _judge, where its
+        reply is recognised. A pop whose reply misses its window stays owed:
+        open()'s echo setter records it if it lands in that setter's drain
+        (_record_late_probe_pop; it used to be discarded there, which left it
+        owed and stalled every later command, final gate r4 #0), and
+        otherwise the next write waits for it and _judge records it."""
         for _ in range(self.SESSION_ERROR_POPS):
             if not self._ready(self.SESSION_READ_BUDGET_S, lost_ok=True):
                 return
             status, line = self._query_window(self._ERROR_QUERY, REPLY_ERRQ,
                                               1.0)
-            if status == "timeout":
-                continue
             reply = (find_system_error_reply([line]) if status == "clean"
                      else None)
             if reply is None:

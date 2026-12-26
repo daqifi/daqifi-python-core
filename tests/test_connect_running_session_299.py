@@ -3078,16 +3078,14 @@ def test_fu_c_an_applied_stop_whose_confirm_fails_forgets_sd_sizes(
 
 @pytest.mark.parametrize("late_s", [1.05, 2.0], ids=["in_echo_drain",
                                                      "after_echo_drain"])
-def test_fu_e0_a_pop_reply_late_past_its_window_is_waited_for(
+def test_fu_e0_a_pop_reply_late_past_its_window_is_still_recorded(
         monkeypatch, caplog, late_s):
     """Final gate r4 #0: on a verify connect the probe's SYSTem:ERRor?
-    reply comes 1.05 s after the write, just past its 1 s window. The drain
-    must wait for it, not abandon it: abandoned, it was owed when open()'s
-    echo setter ran, which swallowed it unrecorded, added ~13 s to connect()
-    and left every later command waiting out the owed reply."""
-    # 2.0 s lands after the echo setter's short drain has ended, so only the
-    # drain's wait for the owed reply records it (1.05 s is also caught by
-    # the echo setter, the other half of the fix, fu_e4).
+    reply comes after its 1 s window. It used to be swallowed unrecorded by
+    open()'s echo setter, which added ~13 s to connect() and left every later
+    command waiting out the owed reply. 1.05 s lands in the echo setter's
+    drain (recorded there, see fu_e4); 2.0 s lands after it and is read by
+    the next write's wait for the owed reply."""
     board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [late_s]})
     board.errq.append(-200)
     t0 = time.monotonic()
