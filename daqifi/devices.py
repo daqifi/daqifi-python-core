@@ -2977,11 +2977,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
         self._is_streaming = False
         # The _connect_generation the last START went out on (#300).
         self._streaming_generation: Optional[int] = None
-        # The _connect_generation an SD recording was started on, if this
-        # connection started one (#321): the logging and streaming flags
-        # outlive a reconnect, and a stream started before SD was enabled
-        # does not record.
-        self._sd_recording_generation: Optional[int] = None
+        # Whether SD logging is enabled on the board by this object (any
+        # helper, prepare_sd_interface() included), and whether the last
+        # START it sent began an SD recording (#321). The firmware decides
+        # SD logging at START and keeps recording across a reconnect.
+        self._sd_enabled_on_board = False
+        self._sd_recording = False
         self._is_logging_to_sd = False
         self._streaming_frequency = 100
         # Tracks the most recently fetched SD-card file listing as
@@ -3056,8 +3057,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         self._streaming_generation = self._connect_generation
         # The firmware decides SD logging at START: with SD enabled this
         # START records (#321).
-        self._sd_recording_generation = (
-            self._connect_generation if self._is_logging_to_sd else None)
+        self._sd_recording = self._is_logging_to_sd or self._sd_enabled_on_board
         self._set_state(DeviceState.Streaming)
 
     def _refuse_wifi_start_with_sd_enabled(self) -> None:
@@ -3141,6 +3141,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # State moves after the command is out -- see start_streaming.
         self.send(scpi_commands.enable_storage_sd())
         self._is_logging_to_sd = True
+        self._sd_enabled_on_board = True
         self._forget_sd_card_sizes()
 
     def connect(
@@ -3171,6 +3172,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         if self._is_logging_to_sd:
             self._forget_sd_card_sizes()
         self._is_logging_to_sd = False
+        self._sd_enabled_on_board = False
 
     def set_sd_logging_file_name(self, file_name: str, overwrite: bool = False) -> None:
         """Low-level helper: send ``SD:FILE`` only, without reading the
@@ -3450,7 +3452,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         self._is_logging_to_sd = True
         self._forget_sd_card_sizes()
         self._is_streaming = True
-        self._sd_recording_generation = self._connect_generation
+        self._sd_enabled_on_board = self._sd_recording = True
         self._set_state(DeviceState.Streaming)
         return log_file_name
 
@@ -3480,6 +3482,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         if self._is_logging_to_sd:
             self._forget_sd_card_sizes()
         self._is_logging_to_sd = False
+        self._sd_enabled_on_board = False
 
     @_exclusive_sd_operation
     def delete_sd_card_file(self, file_name: str) -> None:
@@ -4780,6 +4783,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         if self._is_logging_to_sd:
             self._forget_sd_card_sizes()
         self._is_logging_to_sd = False
+        self._sd_enabled_on_board = False
 
     def prepare_sd_interface(self) -> None:
         # ⛔ OWNS THE EXCHANGE FOR ITS WHOLE BODY. Structural, not a
@@ -4802,6 +4806,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
             self.send(scpi_commands.disable_network_lan())
             time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
         self.send(scpi_commands.enable_storage_sd())
+        self._sd_enabled_on_board = True
         time.sleep(self._SD_INTERFACE_SETTLE_DELAY_S)
 
     # ---- Lower-level WiFi setters (escape hatch for fine-grained control) -
@@ -4839,17 +4844,16 @@ class DaqifiStreamingDevice(DaqifiDevice):
         restart the WiFi module, or end the recording, mid-session. A
         recording this connection did not start is not known here.
 
-        A recording is a START sent on THIS connection while SD logging was
-        enabled (start_sd_card_logging(), or start_streaming() after
-        enable_sd_card_logging()), with both flags still set. Not refused:
-        enable_sd_card_logging() alone, or after a stream already started
-        (the firmware decides SD logging at START); flags left from an
-        earlier connection. A device that is not connected is left to the
-        caller's own DeviceNotConnectedError."""
+        A recording is a START this object sent while it had SD logging
+        enabled on the board (start_sd_card_logging(), or start_streaming()
+        after enable_sd_card_logging() or prepare_sd_interface()), not yet
+        stopped. It stays refused across a reconnect, since the firmware
+        keeps recording when the port closes; stop_sd_card_logging() ends
+        it. Not refused: SD enabled after a stream already started (the
+        firmware decides SD logging at START). A device that is not
+        connected is left to the caller's own DeviceNotConnectedError."""
         if (self.is_connected and self.is_usb_connection
-                and self._is_logging_to_sd and self._is_streaming
-                and self._sd_recording_generation
-                == self._connect_generation):
+                and self._is_streaming and self._sd_recording):
             raise RuntimeError(
                 "Cannot change the network configuration while logging to SD "
                 "card over USB; call stop_sd_card_logging() first.")

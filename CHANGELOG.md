@@ -38,15 +38,17 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `LAN:ENAbled 0` staged by hand is therefore overridden: to apply one,
   send `SYSTem:COMMunicate:LAN:APPLY` as a raw command.
 - **`apply_network_configuration()` and `update_network_configuration()`
-  raise `RuntimeError` while this connection's SD recording runs over USB
-  (#321)** (started on this connection with `start_sd_card_logging()`, or
-  with `start_streaming()` after `enable_sd_card_logging()`), before
-  sending anything, as the SD operations already do. On
+  raise `RuntimeError` while an SD recording this device object started
+  runs over USB (#321)** (with `start_sd_card_logging()`, or with
+  `start_streaming()` after `enable_sd_card_logging()` or
+  `prepare_sd_interface()`), before sending anything, as the SD operations
+  already do. The refusal holds across a reconnect, because the firmware
+  keeps recording when the port closes, until `stop_sd_card_logging()`. On
   firmware before v3.10.0, which has no mid-stream command gate, the apply
   would restart the WiFi module during the recording, and the update's SD
   disable could end it; v3.10.0 and later refuse both commands mid-session
-  anyway. A recording another client started is not known to this
-  connection and is not covered.
+  anyway. A recording another client or process started is not known here
+  and is not covered.
 - **A short protobuf frame no longer puts SD log readings on the wrong
   channel when its channels can be told, and is no longer dropped silently
   from a live stream** (#308). (When they cannot be told, see below: a log

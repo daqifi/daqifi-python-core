@@ -177,15 +177,55 @@ def test_enabling_sd_after_a_stream_started_is_not_refused():
         _close(device)
 
 
-def test_a_recording_from_an_earlier_connection_is_not_refused():
-    """Both flags outlive a reconnect, and the board may have stopped or
-    reset since: only a recording started on this connection is refused."""
+def test_a_recording_stays_refused_across_a_reconnect():
+    """Round 3 #0: the firmware keeps recording when the port closes, so a
+    reconnect (or a redundant connect() on a live link) does not end the
+    refusal; only stop_sd_card_logging() does."""
     device = _quiet(_fakes._make_device_with_serial_facade())
     try:
         device.start_sd_card_logging(file_name="run.bin")
+        device.connect()                       # redundant: link still up
+        device._transport.stream.written.clear()
+        with pytest.raises(RuntimeError, match="logging to SD card over USB"):
+            device.apply_network_configuration()
         _close(device)
         device.connect()
-        assert device._is_logging_to_sd and device._is_streaming
+        device._transport.stream.written.clear()
+        with pytest.raises(RuntimeError, match="logging to SD card over USB"):
+            device.update_network_configuration(_cfg())
+        assert device._transport.stream.written == []
+        device.stop_sd_card_logging()
+        device.apply_network_configuration()
+        assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
+            device._transport.stream.written)
+    finally:
+        _close(device)
+
+
+def test_a_stream_started_after_prepare_sd_interface_is_refused():
+    """Round 3 #1: prepare_sd_interface() enables SD on the board too, so a
+    START after it records, as after enable_sd_card_logging()."""
+    device = _quiet(_fakes._make_device_with_serial_facade())
+    try:
+        device.prepare_sd_interface()
+        device.set_sd_logging_file_name("run.bin")
+        device.start_streaming()
+        device._transport.stream.written.clear()
+        with pytest.raises(RuntimeError, match="logging to SD card over USB"):
+            device.apply_network_configuration()
+        assert device._transport.stream.written == []
+    finally:
+        _close(device)
+
+
+def test_a_stream_after_the_sd_interface_was_handed_back_is_not_refused():
+    """prepare_lan_interface() disables SD again, so a later START does not
+    record and the network change goes through."""
+    device = _quiet(_fakes._make_device_with_serial_facade())
+    try:
+        device.prepare_sd_interface()
+        device.prepare_lan_interface()
+        device.start_streaming()
         device.apply_network_configuration()
         assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
             device._transport.stream.written)
@@ -200,7 +240,7 @@ def test_a_recording_over_wifi_is_not_refused():
         assert not device.is_usb_connection
         device._is_logging_to_sd = True
         device._is_streaming = True
-        device._sd_recording_generation = device._connect_generation
+        device._sd_recording = True
         device.apply_network_configuration()
         assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
             device._transport.stream.written)
