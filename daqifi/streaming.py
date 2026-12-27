@@ -18,6 +18,7 @@ from enum import Enum
 from ._internal.comm import (SEND_DRAIN_TIMEOUT_S, SerialInterface,
                              drain_output_bounded)
 from ._internal.analog_mask import mask_fits, mask_positions
+from ._internal.serial_read import read_backlog
 from ._internal import scpi
 from .communication import ProtobufMessageParser
 from .exceptions import CommandError, ConfigurationError
@@ -1008,9 +1009,9 @@ class StreamManager:
 
         try:
             # Read available data from serial port
-            if self._comm._serial.in_waiting > 0:
-                chunk = self._comm._serial.read(self._comm._serial.in_waiting).decode('utf-8', errors='ignore')
-                self._read_buffer += chunk
+            data = read_backlog(self._comm._serial)  # #326: see serial_read
+            if data:
+                self._read_buffer += data.decode('utf-8', errors='ignore')
 
             # Try to find complete JSON object
             start_idx = self._read_buffer.find('{')
@@ -1126,9 +1127,9 @@ class StreamManager:
         """
         try:
             # Read available data from serial port
-            if self._comm._serial.in_waiting > 0:
-                chunk = self._comm._serial.read(self._comm._serial.in_waiting).decode('utf-8', errors='ignore')
-                self._read_buffer += chunk
+            data = read_backlog(self._comm._serial)  # #326: see serial_read
+            if data:
+                self._read_buffer += data.decode('utf-8', errors='ignore')
 
             # Look for complete line (ends with \n)
             newline_idx = self._read_buffer.find('\n')
@@ -1275,10 +1276,9 @@ class StreamManager:
         # would mask the actual fault site (Qodo PR #149
         # /agentic_review #3).
         try:
-            in_waiting = self._comm._serial.in_waiting
-
-            if in_waiting > 0:
-                self._pb_buffer.extend(self._comm._serial.read(in_waiting))
+            data = read_backlog(self._comm._serial)  # #326: see serial_read
+            if data:
+                self._pb_buffer.extend(data)
 
             if not self._pb_buffer:
                 return None

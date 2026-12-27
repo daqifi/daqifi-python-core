@@ -34,6 +34,7 @@ from ._internal.comm import (
     UdpEndPoint,
     serial_open_error,
 )
+from ._internal.serial_read import port_read_timeout
 from ._internal.hid_enumerator import HidApiPlatform, HidPlatform
 
 _log = logging.getLogger(__name__)
@@ -769,8 +770,10 @@ class SerialStreamTransport:
                         )
 
                 # Mirror upstream: drop ReadTimeout to 500ms post-open
-                # so consumer threads can be stopped promptly.
-                self._serial.timeout = 0.5
+                # so consumer threads can be stopped promptly; on Windows
+                # 50 ms (#326), so the consumer's 64 KiB read also delivers
+                # a slow stream within ~50 ms instead of in 0.5 s lumps.
+                self._serial.timeout = port_read_timeout(0.5)
 
                 with self._io_lock:
                     self._session += 1

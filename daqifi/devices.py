@@ -42,6 +42,7 @@ from ._internal.comm import (
     drain_output_bounded,
 )
 from ._internal.scpi import ChannelDirection, ConnectionStatus, DeviceState, StreamInterface
+from ._internal.serial_read import read_backlog
 from ._internal import scpi_commands
 from .channels import ChannelsPopulatedEventArgs
 from .communication import (
@@ -4526,11 +4527,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
                     f"{self._SD_DOWNLOAD_TIMEOUT_S:.0f}s "
                     f"({bytes_written} bytes written, no EOF marker)."
                 )
-            in_waiting = raw_stream.in_waiting  # serial and TCP streams both have it
-            chunk = (
-                raw_stream.read(min(in_waiting, self._SD_DOWNLOAD_BUFFER_BYTES))
-                if in_waiting else b""
-            )
+            # #326: one large read on a Windows serial port (an in_waiting
+            # read there loses whole USB packets); serial and TCP streams
+            # elsewhere read what is waiting, as before.
+            chunk = read_backlog(raw_stream, self._SD_DOWNLOAD_BUFFER_BYTES)
             if not chunk:
                 quiet = now - last_data >= settle_s or now >= idle_deadline
                 # No size: the device's read-error marker ending what came,

@@ -18,6 +18,7 @@ from typing import IO, Any, Callable, Generic, List, Optional, Protocol, Sequenc
 from enum import IntEnum
 import builtins
 
+from .serial_read import port_read_timeout
 from .scpi import (ConnectionStatus, contains_scpi_error,
                    find_system_error_reply)
 
@@ -1865,7 +1866,11 @@ class SerialInterface:
             self._serial = serial.Serial(
                 port=self.port,
                 baudrate=self.baudrate,
-                timeout=self.timeout,
+                # #326: on Windows a short read timeout, so the bulk readers'
+                # one large read (read_backlog) returns promptly. Only the
+                # port's read timeout: the write timeout and send_command's
+                # reply window keep self.timeout.
+                timeout=port_read_timeout(self.timeout),
                 write_timeout=write_timeout,
                 bytesize=serial.EIGHTBITS,
                 parity=serial.PARITY_NONE,

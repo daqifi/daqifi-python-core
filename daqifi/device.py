@@ -12,6 +12,7 @@ from ._internal.comm import (DataSample, SerialInterface, PowerState, DeviceMeta
                              SEND_DRAIN_TIMEOUT_S, drain_output_bounded)
 import time
 
+from ._internal.serial_read import read_backlog
 from ._internal import scpi, scpi_commands
 from ._internal.scpi import check_setter_response
 from .channels import (
@@ -1513,9 +1514,10 @@ class NyquistDevice:
         scanned = 0
         overlap = len(END_OF_FILE_MARKER) - 1
         while time.monotonic() < deadline:
-            pending = serial.in_waiting
+            chunk = read_backlog(serial)    # #326: see serial_read
+            pending = len(chunk)
             if pending:
-                out.extend(serial.read(pending))
+                out.extend(chunk)
             if head is None:
                 head = skip.head_span(out)
             done = False
