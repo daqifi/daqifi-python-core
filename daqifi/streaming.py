@@ -65,6 +65,30 @@ class StreamState(Enum):
 # samples are waiting (#192).
 _IDLE_POLL_SECONDS = 0.001
 
+#: How long stop() waits for the callback worker to end.
+_STOP_JOIN_TIMEOUT_S = 2.0
+#: How long the callback worker may spend, once stop() has asked it to end,
+#: delivering whole records that already reached the host (pc#328). Kept
+#: well under _STOP_JOIN_TIMEOUT_S so a slow callback cannot make stop()
+#: wait out the join; what is still buffered then is dropped and logged.
+_STOP_DRAIN_BUDGET_S = 1.0
+
+
+class _SessionStop(threading.Event):
+    """One streaming session's stop request, for its callback worker.
+
+    Set by stop(). ``drain`` says whether the worker delivers the whole
+    records already buffered before it ends: True when stop() came from
+    another thread, False when the callback itself called stop() (the
+    caller stopped after the sample it had; as before, nothing more
+    follows). ``returned`` is set when stop() stops waiting for the worker,
+    and no callback starts after it."""
+
+    def __init__(self):
+        super().__init__()
+        self.drain = True
+        self.returned = threading.Event()
+
 # The device's timestamp tick counter is an unsigned 32-bit value.
 _TICK_RANGE = 1 << 32
 _TICK_HALF_RANGE = 1 << 31
@@ -428,7 +452,10 @@ class StreamManager:
         self._dispatch_epoch_base: Optional[float] = None
         self._dispatch_last_sample_ts: Optional[float] = None
         self._thread: Optional[threading.Thread] = None
-        self._stop_event = threading.Event()
+        self._stop_event = _SessionStop()
+        # Set by the callback worker while it delivers what is buffered after
+        # stop(): the readers then parse only, never read the port.
+        self._drain_only = False
         # Whether the device has been sent START and not yet STOP: stop()
         # must still send STOP after a callback error moved the state to
         # ERROR, or the board keeps streaming.
@@ -560,7 +587,8 @@ class StreamManager:
         # A new event per session, not a shared one cleared here: a worker
         # of an earlier session (even one whose thread bootstrap resumes only
         # now) keeps its own, already-set event and never reads again.
-        self._stop_event = threading.Event()
+        self._stop_event = _SessionStop()
+        self._drain_only = False
         self._buffer.clear()
         self._value_reader = self._new_value_reader()  # warn once per session
         self._read_buffer = ""  # Clear read buffer (JSON/CSV)
@@ -842,22 +870,29 @@ class StreamManager:
         if self._state != StreamState.RUNNING and not self._device_streaming:
             return
 
-        # Signal thread to stop
-        self._stop_event.set()
+        # Signal thread to stop. A stop() from the callback (this is the
+        # worker) asks for no drain: that caller stopped after the sample in
+        # hand, and gets no more (pc#328).
+        session = self._stop_event
+        thread = self._thread
+        session.drain = thread is None or thread is not threading.current_thread()
+        session.set()
 
         # Wait for the worker, unless this is the worker (stop() called
         # from the callback): it ends once the callback returns. A worker
         # still alive after the join keeps its reference, so start() can
         # refuse to run a second one beside it.
-        thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             try:
-                thread.join(timeout=2.0)
+                thread.join(timeout=_STOP_JOIN_TIMEOUT_S)
             except RuntimeError:
                 # Not started, or still bootstrapping after an interrupted
                 # start(): nothing to wait for, and it won't read (its
                 # session's event is set).
                 pass
+        # From here no callback starts, even from a worker the join gave up
+        # on (it may still be inside a slow callback).
+        session.returned.set()
         if thread is not None and not thread.is_alive():
             self._thread = None
 
@@ -1029,7 +1064,7 @@ class StreamManager:
             # timeout, and this returns one record per call, so reading on
             # every call would pace the stream at one record per timeout.
             bounds = _json_object_bounds(self._read_buffer)
-            if bounds is None:
+            if bounds is None and not self._drain_only:
                 data = read_backlog(self._comm._serial)  # see serial_read
                 if data:
                     self._read_buffer += data.decode('utf-8', errors='ignore')
@@ -1133,7 +1168,7 @@ class StreamManager:
         try:
             # Read from the port only when no whole line is buffered (#326;
             # see _read_sample_json for why).
-            if '\n' not in self._read_buffer:
+            if '\n' not in self._read_buffer and not self._drain_only:
                 data = read_backlog(self._comm._serial)  # see serial_read
                 if data:
                     self._read_buffer += data.decode('utf-8', errors='ignore')
@@ -1283,7 +1318,8 @@ class StreamManager:
         # would mask the actual fault site (Qodo PR #149
         # /agentic_review #3).
         try:
-            data = read_backlog(self._comm._serial)  # #326: see serial_read
+            data = (b"" if self._drain_only
+                    else read_backlog(self._comm._serial))  # #326: see serial_read
             if data:
                 self._pb_buffer.extend(data)
 
@@ -1482,10 +1518,7 @@ class StreamManager:
                 if sample is _SKIPPED:
                     continue
                 if sample is not None:
-                    self._buffer.add_sample(sample)
-                    self._dispatch_per_channel(sample)
-                    if self._callback is not None:
-                        self._callback(sample)
+                    self._deliver(sample)
                 else:
                     # Wait only when there was nothing to deliver. Pacing
                     # every sample by the sample period, as before, could
@@ -1500,7 +1533,60 @@ class StreamManager:
             except Exception:
                 _LOGGER.exception("Streaming error")
                 self._state = StreamState.ERROR
-                break
+                return  # no drain either: no callback after an error
+        if stop_event.is_set() and getattr(stop_event, "drain", False):
+            self._drain_after_stop(stop_event)
+
+    def _deliver(self, sample: Sample) -> None:
+        """Hand one sample to the buffer, the per-channel handlers and the
+        callback."""
+        self._buffer.add_sample(sample)
+        self._dispatch_per_channel(sample)
+        if self._callback is not None:
+            self._callback(sample)
+
+    def _drain_after_stop(self, stop_event: threading.Event) -> None:
+        """Deliver the whole records already buffered when stop() asked the
+        worker to end, without reading the port again (pc#328).
+
+        On Windows one read brings in up to 64 KiB (serial_read), and the
+        records are then delivered one at a time; without this, a stop()
+        dropped what remained of that read, about 50-70 ms of samples that
+        had reached the host. Decoded protobuf samples, whole text records
+        and whole protobuf frames are all delivered; a partial record is
+        dropped, as before. Bounded by _STOP_DRAIN_BUDGET_S and by stop()
+        returning; whatever is left then is dropped and logged."""
+        deadline = time.monotonic() + _STOP_DRAIN_BUDGET_S
+        returned = getattr(stop_event, "returned", None)
+        delivered = 0
+        why = None
+        self._drain_only = True
+        try:
+            while True:
+                if returned is not None and returned.is_set():
+                    why = "stop() had returned"
+                    break
+                if time.monotonic() >= deadline:
+                    why = "the %.1f s drain budget ran out" % _STOP_DRAIN_BUDGET_S
+                    break
+                sample = self._poll_sample()
+                if sample is _SKIPPED:
+                    continue
+                if sample is None:
+                    return  # every whole buffered record was delivered
+                self._deliver(sample)
+                delivered += 1
+        except Exception:
+            _LOGGER.exception("Streaming error while delivering the samples "
+                              "buffered at stop()")
+            why = "of that error"
+        finally:
+            self._drain_only = False
+        _LOGGER.warning(
+            "stop(): delivered %d buffered samples, then dropped the rest "
+            "because %s: %d decoded samples, %d bytes of text, %d bytes of "
+            "protobuf", delivered, why, len(self._pending_pb_samples),
+            len(self._read_buffer), len(self._pb_buffer))
 
     def _dispatch_per_channel(self, sample: Sample) -> None:
         """Fan a multi-channel :class:`Sample` out to per-channel handlers

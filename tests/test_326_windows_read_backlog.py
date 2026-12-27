@@ -12,11 +12,14 @@ import importlib.util
 import io
 import os
 import sys
+import threading
+import time
 import types
 
 import pytest
 import serial
 
+from daqifi import streaming
 from daqifi._internal import serial_read
 from daqifi._internal.comm import SerialInterface
 from daqifi._internal.serial_read import (
@@ -343,3 +346,169 @@ def test_newer_transport_sets_the_read_timeout_once_at_open(monkeypatch, platfor
         assert len(port.timeouts) == 2      # the open value, then this one
     finally:
         transport.close()
+
+
+# ------------------------------------------- pc#328: stop() keeps what was read
+
+_N = 60
+_SITES = {1: "_read_sample_json", 2: "_read_sample_csv", 0: "_read_sample_protobuf"}
+_FMTS = pytest.mark.parametrize("fmt", [1, 2, 0], ids=["json", "csv", "protobuf"])
+
+
+def _records(fmt, n=_N, first_ts=1000):
+    """``n`` one-channel records in format ``fmt``, as one burst."""
+    if fmt == 1:
+        return b'{"meta":{"tick_hz":1000}}\n' + b"".join(
+            b'{"ts":%d,"ai":[{"ch":0,"val":2048}]}\n' % (first_ts + i)
+            for i in range(n))
+    if fmt == 2:
+        return _CSV_HEAD + b"".join(
+            b"%d,2048\n" % (first_ts + i) for i in range(n))
+    return b"".join(_st._frame(msg_time_stamp=first_ts + i, analog_in_data=[2048])
+                    for i in range(n))
+
+
+def _until(cond, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not cond() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    return cond()
+
+
+def _drop_logs(caplog):
+    return [r.getMessage() for r in caplog.records
+            if "dropped the rest" in r.getMessage()]
+
+
+@_FMTS
+def test_stop_delivers_the_records_already_read(windows, fmt, caplog):
+    """pc#328: one Windows read brings a whole burst in; the worker delivers
+    it one record at a time. A stop() from another thread while the first
+    record is in the callback must still deliver the other _N - 1, from the
+    buffer, without another read. (At d7edd178 only the first arrived.)"""
+    fake = _WinFakeSerial(on_start=_records(fmt), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=fmt)
+    seen, where, first = [], {}, threading.Event()
+
+    def cb(sample):
+        seen.append(sample)
+        if len(seen) == 1:
+            where.update(pending=len(sm._pending_pb_samples),
+                         text=len(sm._read_buffer), pb=len(sm._pb_buffer))
+            first.set()
+            assert _until(sm._stop_event.is_set)   # hold it until stop()
+
+    sm.start(callback=cb)
+    assert first.wait(5.0)
+    reads = len(fake.site_reads(_SITES[fmt]))
+    sm.stop()
+    assert len(seen) == _N
+    assert [s.timestamp for s in seen] == sorted(s.timestamp for s in seen)
+    assert len(fake.site_reads(_SITES[fmt])) == reads   # parsed, not read
+    assert sm._thread is None and not _drop_logs(caplog)
+    # Where the rest sat when stop() was asked for: protobuf decodes a
+    # read's frames at once into the sample queue; text stays as text.
+    if fmt == 0:
+        assert where == dict(pending=_N - 1, text=0, pb=0)
+    else:
+        assert where["pending"] == 0 and where["text"] > 0 and where["pb"] == 0
+
+
+@_FMTS
+def test_a_stop_from_the_callback_delivers_nothing_more(windows, fmt, caplog):
+    """A callback that stops after a sample gets no more, as before pc#328,
+    and nothing is logged as dropped: that caller asked for no more."""
+    fake = _WinFakeSerial(on_start=_records(fmt), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=fmt)
+    seen, done = [], threading.Event()
+
+    def cb(sample):
+        seen.append(sample)
+        if len(seen) == 1:
+            sm.stop()
+            done.set()
+
+    sm.start(callback=cb)
+    assert done.wait(5.0)
+    worker = sm._thread
+    if worker is not None:
+        worker.join(5.0)
+        assert not worker.is_alive()
+    time.sleep(0.1)
+    assert len(seen) == 1
+    assert not _drop_logs(caplog)
+
+
+def test_a_slow_callback_cannot_hold_stop_and_the_drop_is_logged(
+        windows, monkeypatch, caplog):
+    """The drain is bounded: with a callback slower than the budget allows,
+    stop() returns after about the budget, not the 2 s join; no callback
+    starts after it returns; and what was left is logged with its size."""
+    monkeypatch.setattr(streaming, "_STOP_DRAIN_BUDGET_S", 0.3)
+    fake = _WinFakeSerial(on_start=_records(1), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=1)
+    seen, first = [], threading.Event()
+
+    def cb(sample):
+        seen.append(sample)
+        if len(seen) == 1:
+            first.set()
+            assert _until(sm._stop_event.is_set)
+        else:
+            time.sleep(0.05)
+
+    sm.start(callback=cb)
+    assert first.wait(5.0)
+    t0 = time.monotonic()
+    sm.stop()
+    took = time.monotonic() - t0
+    at_return = len(seen)
+    time.sleep(0.4)
+    assert len(seen) == at_return, "a callback started after stop() returned"
+    assert took < 1.0, took
+    assert 2 <= at_return < _N
+    assert sm._thread is None
+    logs = _drop_logs(caplog)
+    assert len(logs) == 1 and "drain budget" in logs[0], logs
+    assert "%d buffered samples" % (at_return - 1) in logs[0], logs
+
+
+def test_no_callback_after_the_callback_raised(windows):
+    fake = _WinFakeSerial(on_start=_records(1), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=1)
+    seen, first = [], threading.Event()
+
+    def cb(sample):
+        seen.append(sample)
+        first.set()
+        raise RuntimeError("callback failed")
+
+    sm.start(callback=cb)
+    assert first.wait(5.0)
+    assert _until(lambda: sm._thread is None or not sm._thread.is_alive())
+    sm.stop()
+    time.sleep(0.1)
+    assert len(seen) == 1
+
+
+@_FMTS
+def test_the_drain_parses_what_is_buffered_and_never_reads(windows, fmt):
+    """Each buffer the drain empties, directly: whole text records in
+    _read_buffer, whole protobuf frames in _pb_buffer (not yet decoded).
+    More bytes wait at the port; the drain must not read them."""
+    fake = _WinFakeSerial()
+    fake.rx += _records(fmt, first_ts=5000)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=fmt)
+    if fmt == 0:
+        sm._pb_buffer.extend(_records(0))
+    else:
+        sm._read_buffer = _records(fmt).decode()
+    seen = []
+    sm._callback = seen.append
+    session = streaming._SessionStop()
+    session.set()
+    sm._drain_after_stop(session)
+    assert len(seen) == _N
+    assert not fake.site_reads(_SITES[fmt])
+    assert sm._drain_only is False
+
