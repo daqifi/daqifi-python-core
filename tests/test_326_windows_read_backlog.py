@@ -205,6 +205,9 @@ class _WinFakeSerial(_Recording, _st._FakeSerial):
 
 
 _CSV_HEAD = b"# Timestamp Tick Rate: 1000 Hz\nain0_ts,ain0_val\n"
+#: Later than _send_start's read window (its 0.2 s settle plus the comm
+#: timeout), so the stream bytes reach the reader, not START's own read.
+_AFTER_START_S = 1.0
 _JSON = (b'{"meta":{"tick_hz":1000}}\n'
          b'{"ts":1000,"ai":[{"ch":0,"val":2048}]}\n'
          b'{"ts":1100,"ai":[{"ch":0,"val":2049}]}\n')
@@ -218,17 +221,55 @@ _JSON = (b'{"meta":{"tick_hz":1000}}\n'
      "_read_sample_protobuf"),
 ], ids=["json", "csv", "protobuf"])
 def test_legacy_stream_reads_large_on_windows(windows, fmt, data, site):
-    fake = _WinFakeSerial(on_start=data)
+    # Delivered after START's own read window (start_delay_s), so the
+    # reader under test reads them; bytes that arrive with START are taken
+    # by _send_start and the reader then has no read to make.
+    fake = _WinFakeSerial(on_start=data, start_delay_s=_AFTER_START_S)
     sm = _st._manager(fake, channels=[0], sample_rate=10, format=fmt)
     sm.start()
     try:
-        samples = sm.read(num_samples=2, timeout=2.0)
+        samples = sm.read(num_samples=2, timeout=5.0)
     finally:
         sm.stop()
     assert len(samples) == 2
     reads = fake.site_reads(site)
     assert reads and {r[0] for r in reads} == {WIN_READ_SIZE}
     assert all(r[2] == "read_backlog" for r in reads)
+
+
+@pytest.mark.parametrize("fmt, data, site", [
+    (1, b'{"meta":{"tick_hz":1000}}\n' + b"".join(
+        b'{"ts":%d,"ai":[{"ch":0,"val":2048}]}\n' % (1000 + 100 * i)
+        for i in range(20)), "_read_sample_json"),
+    (2, _CSV_HEAD + b"".join(b"%d,2048\n" % (1000 + 100 * i) for i in range(20)),
+     "_read_sample_csv"),
+    # A guard, not a must-fail: the protobuf reader already decoded every
+    # buffered frame at once and read only with its queue empty.
+    (0, b"".join(_st._frame(msg_time_stamp=1000 + 100 * i, analog_in_data=[2048])
+                 for i in range(20)), "_read_sample_protobuf"),
+], ids=["json", "csv", "protobuf"])
+def test_legacy_stream_parses_buffered_records_without_a_read_each(
+        windows, fmt, data, site):
+    """pc#328 audit r1: on Windows each read_backlog waits up to the port's
+    read timeout. A reader that reads before parsing each record is paced at
+    one record per timeout (about 20/s at 50 ms), however many records are
+    already buffered. With 20 records delivered at once, one read must bring
+    them all and the rest must be parsed from the buffer, so at most one more
+    read follows the one that brought them (the old reader made ~19)."""
+    fake = _WinFakeSerial(on_start=data, start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=fmt)
+    sm.start()
+    try:
+        samples = sm.read(num_samples=20, timeout=5.0)
+    finally:
+        sm.stop()
+    assert len(samples) == 20
+    reads = fake.site_reads(site)
+    # Before the records arrive the reader polls (empty reads); what matters
+    # is what it does once they are buffered. r[1] = bytes waiting.
+    first = next(i for i, r in enumerate(reads) if r[1])
+    after = reads[first + 1:]
+    assert len(after) <= 1, after   # one read per record would be ~19
 
 
 # ------------------------------------------------------- the open-time timeout

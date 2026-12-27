@@ -35,6 +35,22 @@ _SKIPPED = object()
 DEFAULT_BUFFER_SIZE = 100_000
 
 
+def _json_object_bounds(buf: str) -> Optional[Tuple[int, int]]:
+    """(start, end) of the first complete ``{...}`` object in ``buf`` by brace
+    depth, or None when there is no ``{`` or the object is not complete."""
+    start = buf.find('{')
+    if start == -1:
+        return None
+    depth = 0
+    for i in range(start, len(buf)):
+        if buf[i] == '{':
+            depth += 1
+        elif buf[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return start, i + 1
+    return None
+
 class StreamState(Enum):
     """Streaming state"""
     STOPPED = "STOPPED"
@@ -1008,31 +1024,20 @@ class StreamManager:
         import json
 
         try:
-            # Read available data from serial port
-            data = read_backlog(self._comm._serial)  # #326: see serial_read
-            if data:
-                self._read_buffer += data.decode('utf-8', errors='ignore')
-
-            # Try to find complete JSON object
-            start_idx = self._read_buffer.find('{')
-            if start_idx == -1:
+            # Read from the port only when no whole record is buffered
+            # (#326): on Windows read_backlog waits up to the port's read
+            # timeout, and this returns one record per call, so reading on
+            # every call would pace the stream at one record per timeout.
+            bounds = _json_object_bounds(self._read_buffer)
+            if bounds is None:
+                data = read_backlog(self._comm._serial)  # see serial_read
+                if data:
+                    self._read_buffer += data.decode('utf-8', errors='ignore')
+                bounds = _json_object_bounds(self._read_buffer)
+            if bounds is None:
+                # No '{' yet, or an incomplete object: keep buffering
                 return None
-
-            # Find matching closing brace
-            brace_count = 0
-            end_idx = -1
-            for i in range(start_idx, len(self._read_buffer)):
-                if self._read_buffer[i] == '{':
-                    brace_count += 1
-                elif self._read_buffer[i] == '}':
-                    brace_count -= 1
-                    if brace_count == 0:
-                        end_idx = i + 1
-                        break
-
-            if end_idx == -1:
-                # Incomplete JSON, keep buffering
-                return None
+            start_idx, end_idx = bounds
 
             # Extract and parse JSON
             json_str = self._read_buffer[start_idx:end_idx]
@@ -1126,10 +1131,12 @@ class StreamManager:
             Sample or None if no data available
         """
         try:
-            # Read available data from serial port
-            data = read_backlog(self._comm._serial)  # #326: see serial_read
-            if data:
-                self._read_buffer += data.decode('utf-8', errors='ignore')
+            # Read from the port only when no whole line is buffered (#326;
+            # see _read_sample_json for why).
+            if '\n' not in self._read_buffer:
+                data = read_backlog(self._comm._serial)  # see serial_read
+                if data:
+                    self._read_buffer += data.decode('utf-8', errors='ignore')
 
             # Look for complete line (ends with \n)
             newline_idx = self._read_buffer.find('\n')
