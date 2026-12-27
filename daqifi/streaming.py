@@ -857,6 +857,12 @@ class StreamManager:
         """
         Stop streaming.
 
+        With a callback, a stop() from another thread first lets the
+        callback receive the whole records already received from the port
+        (for at most ``_STOP_DRAIN_BUDGET_S``; what is left is dropped and
+        logged), and no callback starts after stop() returns. A stop()
+        called from inside the callback delivers nothing more.
+
         Example:
             stream.start()
             time.sleep(10)
