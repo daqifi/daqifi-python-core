@@ -3051,6 +3051,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
         self._streaming_generation = self._connect_generation
         self._set_state(DeviceState.Streaming)
 
+    def _initialize_send_sequence(self) -> None:
+        super()._initialize_send_sequence()
+        # Its first command is SYSTem:STReam:STOP, so no stream runs now, as
+        # after stop_streaming() (#322 r4).
+        self._is_streaming = False
+
     def _refuse_wifi_start_with_sd_enabled(self) -> None:
         """Raise ConfigurationError before a WiFi START that the firmware
         would refuse because SD storage is on (#300).
@@ -3415,6 +3421,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 # and a STOP then could end another client's session.
                 try:
                     self.send(scpi_commands.stop_streaming())
+                    self._is_streaming = False
                 except Exception:
                     pass
             if self.is_connected:
@@ -4821,7 +4828,31 @@ class DaqifiStreamingDevice(DaqifiDevice):
             self._apply_network_configuration_locked, "apply_network_configuration"
         )
 
+    def _refuse_apply_while_usb_streaming(self) -> None:
+        """Refuse, before anything is sent, while a stream runs over USB
+        (#321), an SD recording included: firmware before v3.10.0 (no
+        mid-stream gate) would restart the WiFi module mid-stream, and
+        v3.10.0 and later refuse ENAbled and APPLY mid-stream anyway.
+        _is_streaming outlives a reconnect, as the stream does; only a stop
+        clears it (stop_streaming(), stop_sd_card_logging(), or initialize(),
+        whose first command is STOP), so a stream the board refused or ended
+        needs one stop_streaming() (harmless on an idle board). A device that is not
+        connected is left to the caller's own DeviceNotConnectedError."""
+        if self.is_connected and self.is_usb_connection and self._is_streaming:
+            raise RuntimeError(
+                "Cannot apply the network configuration while streaming over "
+                "USB; call stop_streaming(), or stop_sd_card_logging() for an "
+                "SD recording, first.")
+
     def _apply_network_configuration_locked(self) -> None:
+        self._refuse_apply_while_usb_streaming()
+        # LAN:ENAbled 1 right before the apply, as update_network_configuration
+        # (through prepare_lan_interface) and daqifi-core both do (#321). Over
+        # USB an SD operation sends ENAbled 0 and restores it afterwards; an
+        # apply at ENAbled 0 switches the radio off on firmware that honours
+        # it (daqifi-nyquist-firmware#945). The setter is accepted by every
+        # firmware since v3.0.0b0; a USB stream is refused above.
+        self.send(scpi_commands.enable_network_lan())
         self.send(scpi_commands.apply_network_lan())
         time.sleep(self._WIFI_MODULE_RESTART_DELAY_S)
 
