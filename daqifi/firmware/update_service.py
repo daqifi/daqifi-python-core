@@ -1129,14 +1129,13 @@ class DefaultFirmwareUpdateService:
                 # A cancel already requested must not still power the
                 # module on or switch the device into update mode.
                 deadline.check()
-                if device.is_streaming:
-                    device.stop_streaming()
                 from daqifi._internal import scpi_commands
 
                 # Stop the stream whatever is_streaming says: one started by
                 # a raw send isn't tracked, and its output would fill every
-                # text exchange below.
-                device.send(scpi_commands.stop_streaming())
+                # text exchange below. stop_streaming() sends the STOP
+                # unconditionally and clears the flag (#322 r4).
+                device.stop_streaming()
 
                 # The WINC is off in standby and right after a PIC32
                 # reflash, and LAN commands are refused then, so FWUpdate

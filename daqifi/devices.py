@@ -3051,6 +3051,12 @@ class DaqifiStreamingDevice(DaqifiDevice):
         self._streaming_generation = self._connect_generation
         self._set_state(DeviceState.Streaming)
 
+    def _initialize_send_sequence(self) -> None:
+        super()._initialize_send_sequence()
+        # Its first command is SYSTem:STReam:STOP, so no stream runs now, as
+        # after stop_streaming() (#322 r4).
+        self._is_streaming = False
+
     def _refuse_wifi_start_with_sd_enabled(self) -> None:
         """Raise ConfigurationError before a WiFi START that the firmware
         would refuse because SD storage is on (#300).
@@ -3415,6 +3421,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 # and a STOP then could end another client's session.
                 try:
                     self.send(scpi_commands.stop_streaming())
+                    self._is_streaming = False
                 except Exception:
                     pass
             if self.is_connected:
@@ -4827,8 +4834,9 @@ class DaqifiStreamingDevice(DaqifiDevice):
         mid-stream gate) would restart the WiFi module mid-stream, and
         v3.10.0 and later refuse ENAbled and APPLY mid-stream anyway.
         _is_streaming outlives a reconnect, as the stream does; only a stop
-        clears it, so a stream the board refused or ended needs one
-        stop_streaming() (harmless on an idle board). A device that is not
+        clears it (stop_streaming(), stop_sd_card_logging(), or initialize(),
+        whose first command is STOP), so a stream the board refused or ended
+        needs one stop_streaming() (harmless on an idle board). A device that is not
         connected is left to the caller's own DeviceNotConnectedError."""
         if self.is_connected and self.is_usb_connection and self._is_streaming:
             raise RuntimeError(

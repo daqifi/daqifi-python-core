@@ -218,3 +218,24 @@ def test_a_stream_over_wifi_is_not_refused():
         assert _APPLY in _written(device)
     finally:
         _close(device)
+
+
+def test_apply_goes_through_after_initialize_stopped_the_stream():
+    """Round 4: initialize()'s send sequence starts with SYSTem:STReam:STOP,
+    so after a reconnect and initialize no stream runs and the apply must
+    not be refused on a stale flag."""
+    device = _quiet(_fakes._make_device_with_serial_facade())
+    try:
+        _start_plain_stream(device)
+        _close(device)
+        device.connect()
+        with pytest.raises(RuntimeError, match=_REFUSED):
+            device.apply_network_configuration()
+        device._initialize_send_sequence()     # what initialize() sends
+        assert b"SYSTem:STReam:STOP" in _lines(device)
+        assert not device._is_streaming
+        device._transport.stream.written.clear()
+        device.apply_network_configuration()
+        assert _APPLY in _written(device)
+    finally:
+        _close(device)

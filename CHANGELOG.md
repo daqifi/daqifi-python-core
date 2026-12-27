@@ -43,8 +43,10 @@ aims to follow [Semantic Versioning](https://semver.org/).
   gate, the apply would restart the WiFi module mid-stream; v3.10.0 and
   later refuse `LAN:ENAbled` and `LAN:APPLY` mid-stream anyway (-221).
   This is new for a plain USB stream too: before, the apply went out.
-  The refusal follows `is_streaming`, which outlives a reconnect as the
-  stream does, so a stream the board refused or ended on its own needs one
+  The refusal follows the streaming flag, which outlives a reconnect as the
+  stream does and is cleared by a stop (`stop_streaming()`,
+  `stop_sd_card_logging()`, or `initialize()`, which sends STOP first). A
+  stream the board refused or ended on its own therefore needs one
   `stop_streaming()` (harmless on an idle board) before the apply.
   `update_network_configuration()` is unchanged: it stops a running
   stream first.
