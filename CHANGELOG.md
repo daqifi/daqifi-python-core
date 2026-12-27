@@ -30,43 +30,38 @@ aims to follow [Semantic Versioning](https://semver.org/).
   own probes popped from the error queue, oldest first, as
   `SYSTem:ERRor?` replies (each also logged at WARNING). `connect()` clears
   the queue after a probe or a `verify` callback that may have queued an
-  error; an older error it clears with it is reported here, never dropped
-  unseen. That covers every pop `connect()` makes (the probe's own, a
-  late-matched probe reply, and its final queue-clear), with three
-  exceptions, each logged at WARNING as a board error that may be lost: a
-  probe pop whose reply comes later than `connect()`'s wait for it; a pop
-  whose reply arrives with an unexpected line ahead of it, so it cannot be
-  told apart; and a pop in the final queue-clear whose reply is more than
-  about 1 s late (that pop does not wait). Each pop is
+  error; an older error it clears with it is reported here. That covers
+  the pops `connect()` makes (the probe's own, a late-matched probe reply,
+  and its final queue-clear), except a pop whose reply arrives with an
+  unexpected line ahead of it, so it cannot be told apart, one in the final
+  queue-clear (which does not wait) whose reply is more than about 1 s
+  late, and one whose reply arrives only after `connect()` has returned.
+  Such an error is not recorded or logged: it goes unseen, as before. Each pop is
   recorded where its reply is recognised, so a stray byte after it, or a
   failure later in the same queue-clear, does not lose it, and the
   queue-clear's replies are recorded in the same shape as the probe's. A
-  probe pop whose reply misses its 1 s window is waited for, up to 6 s
-  more, once per queue-clearing pass (not after an unexpected line, when
-  the reply could not be told apart anyway), and recorded when it lands;
-  a late reply that reads the queue empty ends the pass. One still owed
-  is waited for again, up to 6 s, before the echo setter discards input,
-  and recorded if it lands. One that never comes is left owed, as before,
-  with one WARNING (per owed pop, not per pass) that a popped error may
-  be lost unrecorded, and every later command then waits about 6 s for
-  it first, as before (#320). The waits cost time only when a reply is
-  late. Measured on a test double:
-  - One reply up to 6.4 s late: up to about 3.6 s more than before when
-    the old code popped too (a leftover prompt), where an on-time reply
-    costs nothing; up to about 9.6 s more after a `verify` callback, where
-    the old code did not pop at all, and an on-time reply costs about
-    0.2 s.
-  - Two or three replies each 2.0 s late: `connect()` up to 9.5 s after a
-    leftover prompt (before: 6.9 s) and 8.2 s after `verify` (before:
-    1.7 s); later commands are not slowed. With one reply 1.05 s late the
-    old code left every later command waiting about 14 s; it no longer
-    does.
-  - A reply that never comes: `connect()` about 27 s after `verify`, and
-    every later command about 14 s (before: about 2 s, with no pop, and
-    the next setter's error check read the refusal); with a recording
-    running, about 21 s and 14 s (before: about 15 s and 14 s).
-  The longest `connect()` measured is about 27 s, when a probe pop's reply
-  never arrives after a `verify` callback.
+  probe pop whose reply misses its 1 s window and then lands while the echo
+  setter runs is recorded whole, not discarded, even when it arrives in two
+  pieces either side of the window or the setter's read, so it no longer stays owed and
+  stalls every later command; one that lands after that is read and
+  recorded by the next plain command's or SD download's wait for it (up
+  to about 6 s), but a metadata refresh discards it unrecorded. Before, a
+  late reply could land inside a file `sd_get_file()` or
+  `sd_get_file_binary()` downloaded, for example right after a
+  `stop_session()` that could not confirm its stop. A plain write waits for an owed
+  pop reply only once: after one 6 s wait has timed out, later writes
+  don't wait for the same reply again, and it stays owed so a later reader
+  that sees it (such as `stop_session()`) still records it. A pop whose
+  reply never comes therefore costs, measured on a test double, about 9 s
+  in `connect()` after a `verify` callback (before: about 2 s, with no pop,
+  and the next setter's error check read the refusal) and about 10 s after
+  a leftover prompt (before: about 16 s, and every later command about
+  14 s). A reply that never comes, or comes 7.5 s or more late, can be
+  consumed unrecorded by a later command; `stop_session()` then raises
+  after about 14.5 s although the board stopped, until the device is
+  disconnected and connected again. A port that never answers at all (a wrong port) fails after
+  about 33 s (before: about 27 s), because the identity read's own pop
+  waits for its reply first.
 
 ### Fixed
 - **`apply_network_configuration()` sends `SYSTem:COMMunicate:LAN:ENAbled 1`
@@ -197,10 +192,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
   defers the setup), bytes heard unasked or a `verify` callback's own
   query (whether or not the callback read the reply) may have queued is
   popped before `connect()` returns. An older error the pop clears with it (one no
-  probe caused) is never dropped unseen: every error `connect()`'s own
-  queue-clearing pops is kept, oldest first, in the new
-  `NyquistDevice.probe_errors_cleared` and logged at WARNING (except the
-  three cases named above, each warned as possibly lost). A `stop_session()` that cannot confirm its stop, or
+  probe caused) is kept, oldest first, in the new
+  `NyquistDevice.probe_errors_cleared` and logged at WARNING, except in the
+  cases named above. A `stop_session()` that cannot confirm its stop, or
   fails or is interrupted while sending it, leaves `session_active`
   `None`; it forgets the cached SD file sizes on every exit, a raise
   included. The identity is always a whole
