@@ -6,6 +6,10 @@ Over USB, an SD operation sends ENAbled 0 and restores it only afterwards
 it at 0 until stop_sd_card_logging(). On firmware that honours the enable
 flag (daqifi-nyquist-firmware#945), an APPLY at ENAbled 0 switches the
 radio off, so a user setting WiFi up would turn it off instead.
+
+apply_network_configuration() is also refused while a stream runs over USB
+(an SD recording included); update_network_configuration() stops a running
+stream first, as before.
 """
 
 import importlib.util
@@ -52,88 +56,8 @@ def test_apply_sends_lan_enable_immediately_before_apply():
             pass
 
 
-def _refused_while_recording(call):
-    """Start a recording over USB, then make the network call: it must raise
-    before sending anything and leave the recording as it was."""
-    device = _fakes._make_device_with_serial_facade()
-    try:
-        device._WIFI_MODULE_RESTART_DELAY_S = 0.0
-        device._SD_INTERFACE_SETTLE_DELAY_S = 0.0
-        assert device.is_usb_connection
-        device.start_sd_card_logging(file_name="run.bin")
-        assert device._is_logging_to_sd
-        device._transport.stream.written.clear()
-        with pytest.raises(RuntimeError, match="logging to SD card over USB"):
-            call(device)
-        assert device._transport.stream.written == []
-        assert device._is_logging_to_sd
-    finally:
-        try:
-            device.disconnect()
-        except Exception:                                         # noqa: BLE001
-            pass
-
-
-def test_apply_is_refused_while_this_connections_usb_recording_runs():
-    """On firmware before v3.10.0 (no mid-stream gate) ENAbled 1 + APPLY
-    would restart the WiFi module during the recording."""
-    _refused_while_recording(lambda d: d.apply_network_configuration())
-
-
-def test_update_is_refused_while_this_connections_usb_recording_runs():
-    """update_network_configuration sends the SD disable and ENAbled 1
-    (prepare_lan_interface): on firmware before v3.10.0 that can end the
-    recording."""
-    _refused_while_recording(lambda d: d.update_network_configuration(
-        NetworkConfiguration(ssid="AP", mode=WifiMode.EXISTING_NETWORK,
-                             security_type=WifiSecurityType.WPA_PSK_PHRASE,
-                             password="pw")))
-
-
-def _cfg():
-    return NetworkConfiguration(ssid="AP", mode=WifiMode.EXISTING_NETWORK,
-                                security_type=WifiSecurityType.WPA_PSK_PHRASE,
-                                password="pw")
-
-
-@pytest.mark.parametrize("call", ["apply", "update"])
-def test_enabling_sd_without_a_recording_is_not_refused(call):
-    """enable_sd_card_logging() sets the logging flag but starts nothing and
-    sends no ENAbled 0: a network change then goes through as before."""
-    device = _fakes._make_device_with_serial_facade()
-    try:
-        device._WIFI_MODULE_RESTART_DELAY_S = 0.0
-        device._SD_INTERFACE_SETTLE_DELAY_S = 0.0
-        device.enable_sd_card_logging()
-        assert device._is_logging_to_sd and not device._is_streaming
-        if call == "apply":
-            device.apply_network_configuration()
-        else:
-            device.update_network_configuration(_cfg())
-        assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
-            device._transport.stream.written)
-    finally:
-        try:
-            device.disconnect()
-        except Exception:                                         # noqa: BLE001
-            pass
-
-
-def test_apply_after_the_link_dropped_mid_recording_says_not_connected():
-    """A recording's flag outlives a dropped link: apply must report the
-    device as not connected, as it did before the guard, not the recording."""
-    from daqifi.exceptions import DeviceNotConnectedError
-    device = _fakes._make_device_with_serial_facade()
-    device._WIFI_MODULE_RESTART_DELAY_S = 0.0
-    device._SD_INTERFACE_SETTLE_DELAY_S = 0.0
-    device.start_sd_card_logging(file_name="run.bin")
-    try:
-        device.disconnect()
-    except Exception:                                             # noqa: BLE001
-        pass
-    assert device._is_logging_to_sd and not device.is_connected
-    with pytest.raises(DeviceNotConnectedError):
-        device.apply_network_configuration()
+_REFUSED = "while streaming over USB"
+_APPLY = b"SYSTem:COMMunicate:LAN:APPLY"
 
 
 def _quiet(device):
@@ -149,100 +73,148 @@ def _close(device):
         pass
 
 
-def test_a_stream_started_after_enabling_sd_is_a_recording_and_refused():
-    """The firmware decides SD logging at START: enable, then start, records."""
+def _cfg():
+    return NetworkConfiguration(ssid="AP", mode=WifiMode.EXISTING_NETWORK,
+                                security_type=WifiSecurityType.WPA_PSK_PHRASE,
+                                password="pw")
+
+
+def _written(device):
+    return b"".join(device._transport.stream.written)
+
+
+def _start_recording(device):
+    device.start_sd_card_logging(file_name="run.bin")
+
+
+def _start_stream_after_enable(device):
+    device.enable_sd_card_logging()
+    device.start_streaming()
+
+
+def _start_stream_after_prepare_sd(device):
+    # Round 3 #1: the low-level helpers record without any SD flag.
+    device.prepare_sd_interface()
+    device.set_sd_logging_file_name("run.bin")
+    device.start_streaming()
+
+
+def _start_plain_stream(device):
+    device.start_streaming()
+
+
+def _enable_after_stream(device):
+    device.start_streaming()
+    device.enable_sd_card_logging()
+
+
+@pytest.mark.parametrize("start", [
+    _start_recording, _start_stream_after_enable,
+    _start_stream_after_prepare_sd, _start_plain_stream,
+    _enable_after_stream])
+def test_apply_is_refused_while_any_usb_stream_runs(start):
+    """On firmware before v3.10.0 (no mid-stream gate) ENAbled 1 + APPLY
+    would restart the WiFi module mid-stream; v3.10.0 refuses both. The
+    refusal comes before anything is written and changes no state."""
     device = _quiet(_fakes._make_device_with_serial_facade())
     try:
-        device.enable_sd_card_logging()
-        device.start_streaming()
+        assert device.is_usb_connection
+        start(device)
+        logging_before = device._is_logging_to_sd
         device._transport.stream.written.clear()
-        with pytest.raises(RuntimeError, match="logging to SD card over USB"):
+        with pytest.raises(RuntimeError, match=_REFUSED):
             device.apply_network_configuration()
         assert device._transport.stream.written == []
+        assert device._is_streaming
+        assert device._is_logging_to_sd == logging_before
     finally:
         _close(device)
 
 
-def test_enabling_sd_after_a_stream_started_is_not_refused():
-    """A stream started before SD was enabled does not record (the firmware
-    decides at START), so the network change goes through as before."""
+def test_the_refusal_holds_across_a_reconnect_until_a_stop():
+    """Round 3 #0: the board keeps recording when the port closes, and
+    is_streaming outlives a reconnect, so neither a redundant connect() nor
+    a close and connect lifts the refusal; stop_streaming() does, and is
+    the remedy for a stream the board refused or ended by itself."""
     device = _quiet(_fakes._make_device_with_serial_facade())
     try:
-        device.start_streaming()
-        device.enable_sd_card_logging()
-        device.update_network_configuration(_cfg())
-        assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
-            device._transport.stream.written)
-    finally:
-        _close(device)
-
-
-def test_a_recording_stays_refused_across_a_reconnect():
-    """Round 3 #0: the firmware keeps recording when the port closes, so a
-    reconnect (or a redundant connect() on a live link) does not end the
-    refusal; only stop_sd_card_logging() does."""
-    device = _quiet(_fakes._make_device_with_serial_facade())
-    try:
-        device.start_sd_card_logging(file_name="run.bin")
+        _start_recording(device)
         device.connect()                       # redundant: link still up
-        device._transport.stream.written.clear()
-        with pytest.raises(RuntimeError, match="logging to SD card over USB"):
+        with pytest.raises(RuntimeError, match=_REFUSED):
             device.apply_network_configuration()
         _close(device)
         device.connect()
         device._transport.stream.written.clear()
-        with pytest.raises(RuntimeError, match="logging to SD card over USB"):
-            device.update_network_configuration(_cfg())
-        assert device._transport.stream.written == []
-        device.stop_sd_card_logging()
-        device.apply_network_configuration()
-        assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
-            device._transport.stream.written)
-    finally:
-        _close(device)
-
-
-def test_a_stream_started_after_prepare_sd_interface_is_refused():
-    """Round 3 #1: prepare_sd_interface() enables SD on the board too, so a
-    START after it records, as after enable_sd_card_logging()."""
-    device = _quiet(_fakes._make_device_with_serial_facade())
-    try:
-        device.prepare_sd_interface()
-        device.set_sd_logging_file_name("run.bin")
-        device.start_streaming()
-        device._transport.stream.written.clear()
-        with pytest.raises(RuntimeError, match="logging to SD card over USB"):
+        with pytest.raises(RuntimeError, match=_REFUSED):
             device.apply_network_configuration()
         assert device._transport.stream.written == []
+        device.stop_streaming()
+        assert not device._is_streaming
+        device.apply_network_configuration()
+        assert _APPLY in _written(device)
     finally:
         _close(device)
 
 
-def test_a_stream_after_the_sd_interface_was_handed_back_is_not_refused():
-    """prepare_lan_interface() disables SD again, so a later START does not
-    record and the network change goes through."""
+def test_apply_goes_through_after_stop_sd_card_logging():
     device = _quiet(_fakes._make_device_with_serial_facade())
     try:
-        device.prepare_sd_interface()
-        device.prepare_lan_interface()
-        device.start_streaming()
+        _start_recording(device)
+        device.stop_sd_card_logging()
+        device._transport.stream.written.clear()
         device.apply_network_configuration()
-        assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
-            device._transport.stream.written)
+        assert _APPLY in _written(device)
     finally:
         _close(device)
 
 
-def test_a_recording_over_wifi_is_not_refused():
-    """The refusal is for USB, where the recording holds LAN:ENAbled 0."""
+def test_update_still_stops_a_running_stream_and_applies():
+    """update_network_configuration() has no refusal: as on main it stops a
+    running stream first and sends its own APPLY 1."""
+    device = _quiet(_fakes._make_device_with_serial_facade())
+    try:
+        _start_recording(device)
+        device._transport.stream.written.clear()
+        device.update_network_configuration(_cfg())
+        lines = _lines(device)
+        assert b"SYSTem:STReam:STOP" in lines, lines
+        assert b"SYSTem:COMMunicate:LAN:APPLY 1" in lines, lines
+        assert not device._is_streaming
+    finally:
+        _close(device)
+
+
+def test_enabling_sd_without_a_stream_is_not_refused():
+    """enable_sd_card_logging() starts nothing: the apply goes through."""
+    device = _quiet(_fakes._make_device_with_serial_facade())
+    try:
+        device.enable_sd_card_logging()
+        assert device._is_logging_to_sd and not device._is_streaming
+        device.apply_network_configuration()
+        assert _APPLY in _written(device)
+    finally:
+        _close(device)
+
+
+def test_apply_after_the_link_dropped_mid_recording_says_not_connected():
+    """The streaming flag outlives a dropped link: apply must report the
+    device as not connected, as it did before the guard."""
+    from daqifi.exceptions import DeviceNotConnectedError
+    device = _quiet(_fakes._make_device_with_serial_facade())
+    _start_recording(device)
+    _close(device)
+    assert device._is_streaming and not device.is_connected
+    with pytest.raises(DeviceNotConnectedError):
+        device.apply_network_configuration()
+
+
+def test_a_stream_over_wifi_is_not_refused():
+    """The refusal is for USB only, as before this change over WiFi."""
     device = _quiet(_fakes._make_device_with_serial_facade(usb=False))
     try:
         assert not device.is_usb_connection
-        device._is_logging_to_sd = True
         device._is_streaming = True
-        device._sd_recording = True
         device.apply_network_configuration()
-        assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
-            device._transport.stream.written)
+        assert _APPLY in _written(device)
     finally:
         _close(device)

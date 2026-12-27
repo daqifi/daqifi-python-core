@@ -37,18 +37,17 @@ aims to follow [Semantic Versioning](https://semver.org/).
   settings. The setter is accepted by every firmware since v3.0.0b0. A
   `LAN:ENAbled 0` staged by hand is therefore overridden: to apply one,
   send `SYSTem:COMMunicate:LAN:APPLY` as a raw command.
-- **`apply_network_configuration()` and `update_network_configuration()`
-  raise `RuntimeError` while an SD recording this device object started
-  runs over USB (#321)** (with `start_sd_card_logging()`, or with
-  `start_streaming()` after `enable_sd_card_logging()` or
-  `prepare_sd_interface()`), before sending anything, as the SD operations
-  already do. The refusal holds across a reconnect, because the firmware
-  keeps recording when the port closes, until `stop_sd_card_logging()`. On
-  firmware before v3.10.0, which has no mid-stream command gate, the apply
-  would restart the WiFi module during the recording, and the update's SD
-  disable could end it; v3.10.0 and later refuse both commands mid-session
-  anyway. A recording another client or process started is not known here
-  and is not covered.
+- **`apply_network_configuration()` raises `RuntimeError` while a stream
+  runs over USB (#321)**, an SD recording included, before sending
+  anything. On firmware before v3.10.0, which has no mid-stream command
+  gate, the apply would restart the WiFi module mid-stream; v3.10.0 and
+  later refuse `LAN:ENAbled` and `LAN:APPLY` mid-stream anyway (-221).
+  This is new for a plain USB stream too: before, the apply went out.
+  The refusal follows `is_streaming`, which outlives a reconnect as the
+  stream does, so a stream the board refused or ended on its own needs one
+  `stop_streaming()` (harmless on an idle board) before the apply.
+  `update_network_configuration()` is unchanged: it stops a running
+  stream first.
 - **A short protobuf frame no longer puts SD log readings on the wrong
   channel when its channels can be told, and is no longer dropped silently
   from a live stream** (#308). (When they cannot be told, see below: a log
