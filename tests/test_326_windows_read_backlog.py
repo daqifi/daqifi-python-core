@@ -258,3 +258,47 @@ def test_legacy_port_keeps_its_timeout_elsewhere(posix, monkeypatch):
     monkeypatch.setattr(serial, "Serial", fake_serial)
     assert SerialInterface("TEST-NOT-A-PORT", timeout=1.0).open() is False
     assert seen["timeout"] == 1.0
+
+
+class _OpenedPort:
+    """What the newer transport gets back from serial.Serial: records every
+    timeout it is given (the transport sets it once, right after open)."""
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.timeouts = [kwargs.get("timeout")]
+        self.dtr = self.rts = None
+        self.is_open = True
+
+    @property
+    def timeout(self):
+        return self.timeouts[-1]
+
+    @timeout.setter
+    def timeout(self, value):
+        self.timeouts.append(value)
+
+    def set_buffer_size(self, **kwargs):
+        pass
+
+    def close(self):
+        self.is_open = False
+
+
+@pytest.mark.parametrize("platform, expected", [
+    ("win32", WIN_PORT_READ_TIMEOUT_S), ("linux", 0.5)])
+def test_newer_transport_sets_the_read_timeout_once_at_open(monkeypatch, platform, expected):
+    from daqifi.transport import SerialStreamTransport
+
+    monkeypatch.setattr(serial_read, "sys", types.SimpleNamespace(platform=platform))
+    opened = []
+    monkeypatch.setattr(serial, "Serial", lambda **k: opened.append(_OpenedPort(**k)) or opened[-1])
+    transport = SerialStreamTransport("TEST-NOT-A-PORT")
+    try:
+        transport.connect()
+        assert len(opened) == 1
+        port = opened[0]
+        assert port.timeout == expected
+        assert len(port.timeouts) == 2      # the open value, then this one
+    finally:
+        transport.close()
