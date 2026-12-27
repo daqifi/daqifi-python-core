@@ -69,6 +69,29 @@ aims to follow [Semantic Versioning](https://semver.org/).
   never arrives after a `verify` callback.
 
 ### Fixed
+- **`apply_network_configuration()` sends `SYSTem:COMMunicate:LAN:ENAbled 1`
+  right before `LAN:APPLY` (#321)**, as `update_network_configuration()` and
+  daqifi-core already do. Over USB an SD operation sends `ENAbled 0` and
+  restores it only afterwards (not at all if the connection drops first),
+  and a recording leaves it at 0 until `stop_sd_card_logging()`. On firmware
+  that honours the flag (daqifi-nyquist-firmware#945), an apply at
+  `ENAbled 0` would switch the WiFi radio off instead of applying the
+  settings. The setter is accepted by every firmware since v3.0.0b0. A
+  `LAN:ENAbled 0` staged by hand is therefore overridden: to apply one,
+  send `SYSTem:COMMunicate:LAN:APPLY` as a raw command.
+- **`apply_network_configuration()` raises `RuntimeError` while a stream
+  runs over USB (#321)**, an SD recording included, before sending
+  anything. On firmware before v3.10.0, which has no mid-stream command
+  gate, the apply would restart the WiFi module mid-stream; v3.10.0 and
+  later refuse `LAN:ENAbled` and `LAN:APPLY` mid-stream anyway (-221).
+  This is new for a plain USB stream too: before, the apply went out.
+  The refusal follows the streaming flag, which outlives a reconnect as the
+  stream does and is cleared by a stop (`stop_streaming()`,
+  `stop_sd_card_logging()`, or `initialize()`, which sends STOP first). A
+  stream the board refused or ended on its own therefore needs one
+  `stop_streaming()` (harmless on an idle board) before the apply.
+  `update_network_configuration()` is unchanged: it stops a running
+  stream first.
 - **A short protobuf frame no longer puts SD log readings on the wrong
   channel when its channels can be told, and is no longer dropped silently
   from a live stream** (#308). (When they cannot be told, see below: a log

@@ -293,6 +293,10 @@ class _FakeStreamingDevice:
         self.sent_commands.append(text)
 
     def stop_streaming(self) -> None:
+        # Like DaqifiStreamingDevice.stop_streaming: the STOP goes out
+        # whatever the flag says.
+        from daqifi._internal import scpi_commands
+        self.send(scpi_commands.stop_streaming())
         self.is_streaming = False
 
     def execute_text_command(
