@@ -363,13 +363,21 @@ class NyquistDevice:
                 - A state reply more than about 18 s late can be read as
                   the identity (``firmware_version`` then ends in
                   ``;<condition>``).
-                - connect() can take about 27 s (the longest measured, on
-                  a test double), when a probe pop's reply never arrives
-                  after a `verify` callback; every later command then
-                  waits about 6 s for it first (#320).
                 - ``SYSTem:ERRor?`` replies more than about 1.1 s late,
                   during the pop at the end of connect(), can make the
                   next setter the board refused read as a success.
+                - connect() can take about 9 s when a probe pop's reply
+                  never arrives after a `verify` callback (about 10 s
+                  after a leftover prompt). Later commands then run at
+                  normal speed: a plain write waits for an owed reply only
+                  once (#320). On a port that never answers at all it
+                  fails after about 33 s.
+                - A probe pop's reply that never arrives, or arrives 7.5 s
+                  or more late (after that one wait), can be consumed
+                  unrecorded by a later command and then stays owed;
+                  :meth:`stop_session` then raises after about 14.5 s
+                  although the board stopped. Disconnect and connect
+                  again to clear it.
                 - A `verify` refusal that arrives after connect() has
                   returned (measured: 3.0 s after `verify` returned, on
                   an idle board) is not popped, and the next setter's
@@ -562,7 +570,8 @@ class NyquistDevice:
                     # may have queued one; pop them, so the next setter's
                     # SYSTem:ERRor? reads only its own result.
                     # Final gate r3: what this pop clears is recorded
-                    # too (probe_errors_cleared), never dropped unseen.
+                    # too (probe_errors_cleared) where its reply is
+                    # recognised (not when an unexpected line hides it).
                     try:
                         # record=True: each pop is recorded as it is
                         # made, so a failure part-way loses none (r4 #2).
@@ -675,15 +684,14 @@ class NyquistDevice:
         or a ``verify`` callback that may have queued an error, so the next
         setter reads only its own; an older error that no probe caused (an
         earlier session's, another transport's) is cleared with it and
-        reported here rather than dropped unseen. That covers every pop
-        connect() makes: the probe's own, a late-matched probe reply, and
-        connect()'s final queue-clear. Three cases are not covered, and
-        each is logged at WARNING as a board error that may be lost: a
-        probe pop whose reply comes later than connect()'s wait for it; a
-        pop whose reply arrives with an unexpected line ahead of it, so it
-        cannot be told apart from that line; and a pop in the final
-        queue-clear whose reply is more than about 1 s late (that pop does
-        not wait; the already-accepted late ``SYSTem:ERRor?`` reply)."""
+        reported here. That covers the pops connect() makes (the probe's
+        own, a late-matched probe reply, and connect()'s final
+        queue-clear), except a pop whose reply arrives with an unexpected
+        line ahead of it, one in the final queue-clear (which does not
+        wait; the already-accepted late ``SYSTem:ERRor?`` reply) whose reply
+        is more than about 1 s late, and one whose reply arrives only after
+        connect() has returned. Such an error is not recorded or logged: it
+        goes unseen, as before."""
         return list(self._comm.probe_errors_popped)
 
     def stop_session(self) -> None:
@@ -1415,6 +1423,9 @@ class NyquistDevice:
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
         cmd_bytes = (cmd + "\r").encode('ascii')
+        # A probe pop's reply still owed would land inside the file: read
+        # (and record) it first, as every send_command() does (#311).
+        self._comm._settle_owed_before_plain_write()
         self._comm._serial.write(cmd_bytes)
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
         drain_output_bounded(
@@ -1483,6 +1494,9 @@ class NyquistDevice:
         # Send GET command
         cmd = scpi_commands.get_sd_file(filename).data
         cmd_bytes = (cmd + "\r").encode('ascii')
+        # A probe pop's reply still owed would land inside the file: read
+        # (and record) it first, as every send_command() does (#311).
+        self._comm._settle_owed_before_plain_write()
         self._comm._serial.write(cmd_bytes)
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
         drain_output_bounded(
