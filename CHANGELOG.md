@@ -37,7 +37,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
   settings. The setter is accepted by every firmware since v3.0.0b0.
 - **`apply_network_configuration()` and `update_network_configuration()`
   raise `RuntimeError` while this connection's SD recording runs over USB
-  (#321)**, before sending anything, as the SD operations already do. On
+  (#321)** (started with `start_sd_card_logging()`, or a stream started
+  after `enable_sd_card_logging()`), before sending anything, as the SD operations already do. On
   firmware before v3.10.0, which has no mid-stream command gate, the apply
   would restart the WiFi module during the recording, and the update's SD
   disable could end it; v3.10.0 and later refuse both commands mid-session

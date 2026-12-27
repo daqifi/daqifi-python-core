@@ -88,3 +88,49 @@ def test_update_is_refused_while_this_connections_usb_recording_runs():
         NetworkConfiguration(ssid="AP", mode=WifiMode.EXISTING_NETWORK,
                              security_type=WifiSecurityType.WPA_PSK_PHRASE,
                              password="pw")))
+
+
+def _cfg():
+    return NetworkConfiguration(ssid="AP", mode=WifiMode.EXISTING_NETWORK,
+                                security_type=WifiSecurityType.WPA_PSK_PHRASE,
+                                password="pw")
+
+
+@pytest.mark.parametrize("call", ["apply", "update"])
+def test_enabling_sd_without_a_recording_is_not_refused(call):
+    """enable_sd_card_logging() sets the logging flag but starts nothing and
+    sends no ENAbled 0: a network change then goes through as before."""
+    device = _fakes._make_device_with_serial_facade()
+    try:
+        device._WIFI_MODULE_RESTART_DELAY_S = 0.0
+        device._SD_INTERFACE_SETTLE_DELAY_S = 0.0
+        device.enable_sd_card_logging()
+        assert device._is_logging_to_sd and not device._is_streaming
+        if call == "apply":
+            device.apply_network_configuration()
+        else:
+            device.update_network_configuration(_cfg())
+        assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
+            device._transport.stream.written)
+    finally:
+        try:
+            device.disconnect()
+        except Exception:                                         # noqa: BLE001
+            pass
+
+
+def test_apply_after_the_link_dropped_mid_recording_says_not_connected():
+    """A recording's flag outlives a dropped link: apply must report the
+    device as not connected, as it did before the guard, not the recording."""
+    from daqifi.exceptions import DeviceNotConnectedError
+    device = _fakes._make_device_with_serial_facade()
+    device._WIFI_MODULE_RESTART_DELAY_S = 0.0
+    device._SD_INTERFACE_SETTLE_DELAY_S = 0.0
+    device.start_sd_card_logging(file_name="run.bin")
+    try:
+        device.disconnect()
+    except Exception:                                             # noqa: BLE001
+        pass
+    assert device._is_logging_to_sd and not device.is_connected
+    with pytest.raises(DeviceNotConnectedError):
+        device.apply_network_configuration()

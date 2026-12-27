@@ -4827,8 +4827,14 @@ class DaqifiStreamingDevice(DaqifiDevice):
         recording runs over USB (#321): it holds LAN:ENAbled 0 for its whole
         length, and firmware before v3.10.0 (no mid-stream gate) would
         restart the WiFi module, or end the recording, mid-session. A
-        recording this connection did not start is not known here."""
-        if self._is_logging_to_sd and self.is_usb_connection:
+        recording this connection did not start is not known here.
+
+        A recording is ``_is_logging_to_sd`` with the stream started:
+        enable_sd_card_logging() alone sets the flag without a recording or
+        ENAbled 0, and is not refused. A device that is not connected is
+        left to the caller's own DeviceNotConnectedError."""
+        if (self.is_connected and self.is_usb_connection
+                and self._is_logging_to_sd and self._is_streaming):
             raise RuntimeError(
                 "Cannot change the network configuration while logging to SD "
                 "card over USB; call stop_sd_card_logging() first.")
