@@ -27,6 +27,22 @@ aims to follow [Semantic Versioning](https://semver.org/).
   as `samples` is iterated (#308).
 
 ### Fixed
+- **On Windows the newer API's stream arrives promptly again (#326).** Its
+  reader makes one 64 KiB read, and the port's 0.5 s read timeout bounded that
+  read, so a slow stream arrived in lumps: on a Nyquist NQ1, samples reached the
+  program a median 234-254 ms (worst 516 ms) after the device sent them, at
+  10 Hz and at 1 kHz. With the port opened at a 50 ms read timeout the median is
+  31-34 ms (worst 69 ms). The legacy `NyquistDevice` stream was already prompt
+  and is unchanged.
+- **On Windows the SD downloads and the `NyquistDevice` stream read the port
+  with one 64 KiB read instead of `read(in_waiting)` (#326).** In the test
+  suite, the `in_waiting` form was measured to lose whole 512-byte USB packets
+  silently on Windows (daqifi-nyquist-firmware#1470); the large read is the form
+  that lost none there. python-core itself showed no loss with either form in
+  24 runs per version, so this is a precaution taken from that measurement, not
+  a measured python-core fix. Not covered: after a pause of 5 s or more without
+  any read, a 512-byte packet can still be lost with the large read too
+  (daqifi-nyquist-firmware#1771). Other platforms and TCP read as before.
 - **`apply_network_configuration()` sends `SYSTem:COMMunicate:LAN:ENAbled 1`
   right before `LAN:APPLY` (#321)**, as `update_network_configuration()` and
   daqifi-core already do. Over USB an SD operation sends `ENAbled 0` and
@@ -103,6 +119,17 @@ aims to follow [Semantic Versioning](https://semver.org/).
   query lets the START go ahead as before.
 
 ### Behaviour changes
+- **On Windows, python-core opens its serial ports with a 50 ms read timeout
+  (#326),** set once at open, never during a session. It was 1.0 s
+  (`NyquistDevice`, or the `timeout` you passed) and 0.5 s
+  (`DaqifiStreamingDevice`). If your program reads the port itself
+  (`device._comm._serial` or `transport.stream`), a `read(n)` now returns after
+  at most 50 ms with whatever has arrived, which may be fewer bytes than asked
+  for, or none: read in a loop until you have them or your own deadline passes.
+  python-core's own command replies do not depend on the longer value: they
+  are read against their own deadlines. `NyquistDevice`'s `timeout` still sets
+  the write timeout and how long `send_command` waits for a reply. Linux and
+  macOS are unchanged.
 - **`NyquistDevice.connect()` never stops a session on its own** (#299).
   This reverses the default of an earlier, never-released revision of this
   change, where `stop_running=None` stopped a stream left pouring into the
