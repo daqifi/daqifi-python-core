@@ -34,11 +34,14 @@ aims to follow [Semantic Versioning](https://semver.org/).
   and a recording leaves it at 0 until `stop_sd_card_logging()`. On firmware
   that honours the flag (daqifi-nyquist-firmware#945), an apply at
   `ENAbled 0` would switch the WiFi radio off instead of applying the
-  settings. The setter is accepted by every firmware since v3.0.0b0.
+  settings. The setter is accepted by every firmware since v3.0.0b0. A
+  `LAN:ENAbled 0` staged by hand is therefore overridden: to apply one,
+  send `SYSTem:COMMunicate:LAN:APPLY` as a raw command.
 - **`apply_network_configuration()` and `update_network_configuration()`
   raise `RuntimeError` while this connection's SD recording runs over USB
-  (#321)** (started with `start_sd_card_logging()`, or a stream started
-  after `enable_sd_card_logging()`), before sending anything, as the SD operations already do. On
+  (#321)** (started on this connection with `start_sd_card_logging()`, or
+  with `start_streaming()` after `enable_sd_card_logging()`), before
+  sending anything, as the SD operations already do. On
   firmware before v3.10.0, which has no mid-stream command gate, the apply
   would restart the WiFi module during the recording, and the update's SD
   disable could end it; v3.10.0 and later refuse both commands mid-session

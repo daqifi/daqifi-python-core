@@ -2977,6 +2977,11 @@ class DaqifiStreamingDevice(DaqifiDevice):
         self._is_streaming = False
         # The _connect_generation the last START went out on (#300).
         self._streaming_generation: Optional[int] = None
+        # The _connect_generation an SD recording was started on, if this
+        # connection started one (#321): the logging and streaming flags
+        # outlive a reconnect, and a stream started before SD was enabled
+        # does not record.
+        self._sd_recording_generation: Optional[int] = None
         self._is_logging_to_sd = False
         self._streaming_frequency = 100
         # Tracks the most recently fetched SD-card file listing as
@@ -3049,6 +3054,10 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # The connection this START went out on: the flag outlives a
         # reconnect, and a stale one must not skip the #300 check.
         self._streaming_generation = self._connect_generation
+        # The firmware decides SD logging at START: with SD enabled this
+        # START records (#321).
+        self._sd_recording_generation = (
+            self._connect_generation if self._is_logging_to_sd else None)
         self._set_state(DeviceState.Streaming)
 
     def _refuse_wifi_start_with_sd_enabled(self) -> None:
@@ -3441,6 +3450,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
         self._is_logging_to_sd = True
         self._forget_sd_card_sizes()
         self._is_streaming = True
+        self._sd_recording_generation = self._connect_generation
         self._set_state(DeviceState.Streaming)
         return log_file_name
 
@@ -4829,12 +4839,17 @@ class DaqifiStreamingDevice(DaqifiDevice):
         restart the WiFi module, or end the recording, mid-session. A
         recording this connection did not start is not known here.
 
-        A recording is ``_is_logging_to_sd`` with the stream started:
-        enable_sd_card_logging() alone sets the flag without a recording or
-        ENAbled 0, and is not refused. A device that is not connected is
-        left to the caller's own DeviceNotConnectedError."""
+        A recording is a START sent on THIS connection while SD logging was
+        enabled (start_sd_card_logging(), or start_streaming() after
+        enable_sd_card_logging()), with both flags still set. Not refused:
+        enable_sd_card_logging() alone, or after a stream already started
+        (the firmware decides SD logging at START); flags left from an
+        earlier connection. A device that is not connected is left to the
+        caller's own DeviceNotConnectedError."""
         if (self.is_connected and self.is_usb_connection
-                and self._is_logging_to_sd and self._is_streaming):
+                and self._is_logging_to_sd and self._is_streaming
+                and self._sd_recording_generation
+                == self._connect_generation):
             raise RuntimeError(
                 "Cannot change the network configuration while logging to SD "
                 "card over USB; call stop_sd_card_logging() first.")

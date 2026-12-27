@@ -134,3 +134,75 @@ def test_apply_after_the_link_dropped_mid_recording_says_not_connected():
     assert device._is_logging_to_sd and not device.is_connected
     with pytest.raises(DeviceNotConnectedError):
         device.apply_network_configuration()
+
+
+def _quiet(device):
+    device._WIFI_MODULE_RESTART_DELAY_S = 0.0
+    device._SD_INTERFACE_SETTLE_DELAY_S = 0.0
+    return device
+
+
+def _close(device):
+    try:
+        device.disconnect()
+    except Exception:                                             # noqa: BLE001
+        pass
+
+
+def test_a_stream_started_after_enabling_sd_is_a_recording_and_refused():
+    """The firmware decides SD logging at START: enable, then start, records."""
+    device = _quiet(_fakes._make_device_with_serial_facade())
+    try:
+        device.enable_sd_card_logging()
+        device.start_streaming()
+        device._transport.stream.written.clear()
+        with pytest.raises(RuntimeError, match="logging to SD card over USB"):
+            device.apply_network_configuration()
+        assert device._transport.stream.written == []
+    finally:
+        _close(device)
+
+
+def test_enabling_sd_after_a_stream_started_is_not_refused():
+    """A stream started before SD was enabled does not record (the firmware
+    decides at START), so the network change goes through as before."""
+    device = _quiet(_fakes._make_device_with_serial_facade())
+    try:
+        device.start_streaming()
+        device.enable_sd_card_logging()
+        device.update_network_configuration(_cfg())
+        assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
+            device._transport.stream.written)
+    finally:
+        _close(device)
+
+
+def test_a_recording_from_an_earlier_connection_is_not_refused():
+    """Both flags outlive a reconnect, and the board may have stopped or
+    reset since: only a recording started on this connection is refused."""
+    device = _quiet(_fakes._make_device_with_serial_facade())
+    try:
+        device.start_sd_card_logging(file_name="run.bin")
+        _close(device)
+        device.connect()
+        assert device._is_logging_to_sd and device._is_streaming
+        device.apply_network_configuration()
+        assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
+            device._transport.stream.written)
+    finally:
+        _close(device)
+
+
+def test_a_recording_over_wifi_is_not_refused():
+    """The refusal is for USB, where the recording holds LAN:ENAbled 0."""
+    device = _quiet(_fakes._make_device_with_serial_facade(usb=False))
+    try:
+        assert not device.is_usb_connection
+        device._is_logging_to_sd = True
+        device._is_streaming = True
+        device._sd_recording_generation = device._connect_generation
+        device.apply_network_configuration()
+        assert b"SYSTem:COMMunicate:LAN:APPLY" in b"".join(
+            device._transport.stream.written)
+    finally:
+        _close(device)
