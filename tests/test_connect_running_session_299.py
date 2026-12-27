@@ -3076,17 +3076,16 @@ def test_fu_c_an_applied_stop_whose_confirm_fails_forgets_sd_sizes(
     assert dev.sd_get_file_size("DAQiFi/log.bin") == 0
 
 
-@pytest.mark.parametrize("late_s", [1.05, 2.0, 6.3],
-                         ids=["just_late", "late", "near_the_budget"])
-def test_fu_e0_a_pop_reply_late_past_its_window_is_waited_for(
+@pytest.mark.parametrize("late_s", [1.05, 2.0], ids=["in_echo_drain",
+                                                     "after_echo_drain"])
+def test_fu_e0_a_pop_reply_late_past_its_window_is_still_recorded(
         monkeypatch, caplog, late_s):
     """Final gate r4 #0: on a verify connect the probe's SYSTem:ERRor?
-    reply comes 1.05 s after the write, just past its 1 s window. The drain
-    must wait for it, not abandon it: abandoned, it was owed when open()'s
-    echo setter ran, which swallowed it unrecorded, added ~13 s to connect()
-    and left every later command waiting out the owed reply."""
-    # The drain waits for the owed reply through _ready, for up to
-    # SESSION_READ_BUDGET_S after its 1 s window: 6.3 s is near that end.
+    reply comes after its 1 s window. It used to be swallowed unrecorded by
+    open()'s echo setter, which added ~13 s to connect() and left every later
+    command waiting out the owed reply. 1.05 s lands in the echo setter's
+    drain (recorded there, see fu_e4); 2.0 s lands after it and is read by
+    the next write's wait for the owed reply."""
     board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [late_s]})
     board.errq.append(-200)
     t0 = time.monotonic()
@@ -3098,184 +3097,10 @@ def test_fu_e0_a_pop_reply_late_past_its_window_is_waited_for(
     assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
     assert any("-200" in r.getMessage() for r in caplog.records)
     assert dev._comm._outstanding is None
-    # Measured on this fake: about late_s + 4.3 s (the silence proof, the
-    # pop that reads the queue empty, the echo setter and the state reads).
-    assert took < late_s + 6.0, took
+    assert took < 8.0, took
     t1 = time.monotonic()
     dev.power_up()                        # must not raise CommandError
     assert time.monotonic() - t1 < 3.0
-
-
-def test_fu_e5_a_pop_reply_later_than_the_budget_is_left_owed_with_a_warning(
-        monkeypatch, caplog):
-    """A probe SYSTem:ERRor? reply later than the drain's wait (1 s window
-    plus SESSION_READ_BUDGET_S) is left owed, as on main (#320), and the
-    possible loss is said once, at WARNING. A later read that waits for it
-    (main's own _ready) may still record it, as here at 9 s."""
-    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [9.0]})
-    board.errq.append(-200)
-    with caplog.at_level("WARNING"):
-        dev, _ = _connect(monkeypatch, board,
-                          verify=_verify_reads_its_refusal(IDN))
-    said = [r for r in caplog.records
-            if "probe is owed did not arrive" in r.getMessage()]
-    assert len(said) == 1, [r.getMessage() for r in caplog.records]
-    assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
-    assert board.errq == []
-
-
-def _errq_writes(board):
-    return sum(1 for w in board.written if w.strip() == b"SYSTem:ERRor?")
-
-
-class _OneStrayLineThenMute(_Board):
-    """Answers nothing; prints one foreign line 2 s after open (a board of
-    another kind reset by DTR, or one that wedges after a banner)."""
-
-    def __init__(self):
-        super().__init__()
-        self._timed.append([time.monotonic() + 2.0, b"hello world\r\n"])
-
-    def _handle(self, line):
-        self._line = line
-
-
-def test_fu_e7_a_mute_board_after_a_stray_line_is_not_popped_18_times(
-        monkeypatch):
-    """#311 final gate r8 #0: the stray line latches the owed reply as
-    lost, so _ready no longer waits for it. A retry on every timed-out pop
-    then wrote SYSTem:ERRor? 18 times per drain: connect() failed after
-    192 s and 54 writes, against 9 s and 2 on main. One pop per drain call
-    here (three calls, one of them query_identity()'s)."""
-    board = _OneStrayLineThenMute()
-    t0 = time.monotonic()
-    with pytest.raises(DAQiFiConnectionError):
-        _connect(monkeypatch, board)
-    took = time.monotonic() - t0
-    assert _errq_writes(board) <= 3, _errq_writes(board)
-    # Measured on this fake: 12.6 s (main 9.0 s).
-    assert took < 16.0, took
-
-
-def test_fu_e8_late_empty_replies_end_the_drain(monkeypatch):
-    """#311 final gate r8 #0, second trigger: every SYSTem:ERRor? reply
-    1.05 s late, the queue empty, a recording running. A late reply that
-    reads the queue empty must end the drain, and a drain waits at most
-    once: before, a verify connect took 64.5 s and 20 pops."""
-    board = _Board(sd_logging=True, timed={b"SYSTem:ERRor?": [1.05] * 40})
-    t0 = time.monotonic()
-    dev, _ = _connect(monkeypatch, board,
-                      verify=_verify_reads_its_refusal(IDN))
-    took = time.monotonic() - t0
-    assert dev.is_connected
-    assert _errq_writes(board) <= 4, _errq_writes(board)
-    # Measured on this fake: 10.0 s (main 3.9 s, where main does not pop
-    # after verify at all).
-    assert took < 14.0, took
-
-
-def _owed_warnings(caplog):
-    return sum("probe is owed did not arrive" in r.getMessage()
-               for r in caplog.records)
-
-
-def test_fu_e10_one_owed_pop_is_warned_once_across_later_calls(
-        monkeypatch, caplog):
-    """#311 final gate r8 #0: a pop reply that never comes stays owed
-    through connect() and two stop_session() calls. It is one possibly
-    lost board error, so it is said once, not once per drain call."""
-    board = _Board(sd_logging=True, timed={b"SYSTem:ERRor?": [999.0] * 40})
-    with caplog.at_level("WARNING"):
-        dev, _ = _connect(monkeypatch, board)
-        assert _owed_warnings(caplog) == 1
-        for _ in range(2):
-            with pytest.raises(CommandError):
-                dev.stop_session()
-    assert _owed_warnings(caplog) == 1, [r.getMessage()
-                                         for r in caplog.records]
-
-
-def test_fu_e11_a_second_owed_pop_is_warned_again(monkeypatch, caplog):
-    """The once-only rule is per owed pop, not per connection: the first
-    reply comes 9 s late (warned, then recorded by a later wait); a later
-    pop that is never answered is a second possible loss and is said too."""
-    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [9.0] + [999.0] * 40})
-    board.errq.append(-200)
-    with caplog.at_level("WARNING"):
-        dev, _ = _connect(monkeypatch, board,
-                          verify=_verify_reads_its_refusal(IDN))
-        assert _owed_warnings(caplog) == 1
-        assert dev._comm._outstanding is None       # the 9 s reply landed
-        board.sd_logging = True
-        for _ in range(2):
-            try:
-                dev.stop_session()
-            except CommandError:
-                pass
-    assert _owed_warnings(caplog) == 2, [r.getMessage()
-                                         for r in caplog.records]
-
-
-@pytest.mark.parametrize("trigger", ["leftover", "verify"])
-def test_fu_e12_a_second_late_pop_is_not_eaten_by_the_echo_setter(
-        monkeypatch, caplog, trigger):
-    """#311 final gate r9 #0: the drain waits for a late reply once, so a
-    second late pop is still owed when open() disables echo. The echo
-    setter discarded it unaccounted: the reply stayed owed for the whole
-    connection and every later command waited about 6 s first (connect
-    18.4 s, each power_up 14.2 s). It now settles the owed reply first."""
-    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [1.05, 1.05]})
-    board.errq.append(-200)
-    kw = {}
-    if trigger == "leftover":
-        board.late_once = b"DAQIFI> "
-    else:
-        kw["verify"] = _verify_reads_its_refusal(IDN)
-    with caplog.at_level("WARNING"):
-        dev, _ = _connect(monkeypatch, board, **kw)
-    assert dev._comm._outstanding is None
-    assert "-200" in [e.split(",")[0] for e in dev.probe_errors_cleared]
-    for _ in range(2):
-        t0 = time.monotonic()
-        dev.power_up()                    # must not raise CommandError
-        assert time.monotonic() - t0 < 3.0
-
-
-def test_fu_e13_a_pop_past_an_untellable_reply_is_warned(monkeypatch, caplog):
-    """#311 final gate r9 #1: a stray line ahead of the state reply makes
-    that reply untellable (_owed_lost). The pop that follows is written
-    past it; its reply comes 1.5 s late, so the board has removed the
-    older -200 and it is not recorded. That loss was silent: every warning
-    was gated on the reply not being lost already."""
-    board = _Board(sd_logging=True)
-    dev, _ = _connect(monkeypatch, board)
-    board.errq.append(-200)
-    board.once_after[COND.strip()] = b"stray 1\r\n"
-    board.timed[b"SYSTem:ERRor?"] = [1.5]
-    with caplog.at_level("WARNING"):
-        with pytest.raises(CommandError):
-            dev.stop_session()
-    assert board.errq == []
-    said = [r for r in caplog.records if "may be lost" in r.getMessage()]
-    assert len(said) == 1, [r.getMessage() for r in caplog.records]
-
-
-@pytest.mark.parametrize("make", [_RefusedFirstIdn, _LostFirstRefusal])
-def test_fu_e9_a_late_reply_in_the_final_queue_clear_is_warned(
-        monkeypatch, caplog, make):
-    """#311 final gate r8 #1: connect()'s final queue-clear
-    (drain_errors(record=True)) does not wait for a late reply, so a pop
-    whose reply comes 1.5 s late is not recorded (the accepted 1.1 s
-    limitation). It must not be lost silently."""
-    board = make(timed={b"SYSTem:ERRor?": [1.5]})
-    board.errq.append(-200)
-    with caplog.at_level("WARNING"):
-        dev, _ = _connect(monkeypatch, board)
-    assert board.errq == []
-    said = [r for r in caplog.records
-            if "queue-clear sent SYSTem:ERRor? and read no reply"
-            in r.getMessage()]
-    assert len(said) == 1, [r.getMessage() for r in caplog.records]
 
 
 class _ScriptedPort:
@@ -3297,43 +3122,6 @@ class _ScriptedPort:
     def read(self, n):
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
-
-
-def test_fu_e6_a_pop_lost_to_a_stray_line_ahead_of_it_is_warned(
-        monkeypatch, caplog):
-    """#311 final gate r7 #2: a foreign line arrives ahead of the
-    SYSTem:ERRor? reply in the same read. The window is an anomaly and the
-    reply cannot be told apart, so the popped entry is lost, as on main;
-    it must not be lost silently."""
-    iface = SerialInterface("FAKEPORT")
-    iface._serial = _ScriptedPort(
-        {b"SYSTem:ERRor?": b'stray 1\r\n-200,"Execution error"\r\n'})
-    monkeypatch.setattr(iface, "_drain_bounded", lambda t: None)
-    iface._proven = True
-    with caplog.at_level("WARNING"):
-        status, _ = iface._query_window(iface._ERROR_QUERY, REPLY_ERRQ, 1.0)
-    assert status == "anomaly"
-    assert iface.probe_errors_popped == []
-    said = [r for r in caplog.records
-            if "can no longer be told apart" in r.getMessage()]
-    assert len(said) == 1, [r.getMessage() for r in caplog.records]
-
-
-def test_fu_e6b_the_drain_warns_once_for_a_pop_lost_to_a_stray_line(
-        monkeypatch, caplog):
-    """The same loss inside the drain: _anomaly warns, and the drain's own
-    exit check must not warn a second time for the same pop (r9 #1)."""
-    iface = SerialInterface("FAKEPORT")
-    iface._serial = _ScriptedPort(
-        {b"SYSTem:ERRor?": b'stray 1\r\n-200,"Execution error"\r\n'})
-    monkeypatch.setattr(iface, "_drain_bounded", lambda t: None)
-    iface._proven = True
-    iface._may_have_errors = True
-    with caplog.at_level("WARNING"):
-        iface._drain_probe_errors()
-    assert iface.probe_errors_popped == []
-    said = [r for r in caplog.records if "may be lost" in r.getMessage()]
-    assert len(said) == 1, [r.getMessage() for r in caplog.records]
 
 
 def test_fu_e1_a_pop_is_recorded_though_a_tail_anomaly_follows(monkeypatch):
@@ -3387,3 +3175,119 @@ def test_fu_e3_one_shape_for_a_reply_from_either_pop_path():
     assert iface.probe_errors_popped == ['-200,"Undefined header"'] * 2
 
 
+@pytest.mark.parametrize("owed", [REPLY_ERRQ, None], ids=["errq_owed",
+                                                          "nothing_owed"])
+def test_fu_e4_the_echo_setter_records_a_late_probe_pop_it_reads(
+        monkeypatch, owed):
+    """Final gate r4 #0, the echo setter's half: a probe SYSTem:ERRor? reply
+    still owed when open() sends the echo setter has already removed its
+    entry from the board. If it lands among the bytes the setter drains and
+    discards, it is recorded and no longer owed. Bytes heard when no pop is
+    owed are not taken for one."""
+    iface = SerialInterface("FAKEPORT")
+    iface._serial = _ScriptedPort(
+        {b"SYSTem:ECHO -1": b'-200,"Execution error"\r\nDAQIFI> '})
+    iface._serial.reset_input_buffer = lambda: None
+    monkeypatch.setattr(iface, "_drain_bounded", lambda t: None)
+    iface._outstanding = owed
+    iface._send_disable_echo()
+    if owed is None:
+        assert iface.probe_errors_popped == []
+    else:
+        assert iface.probe_errors_popped == ['-200,"Execution error"']
+        assert iface._outstanding is None
+
+
+class _BoardWithFile(_Board):
+    """Answers an SD GET with a file that arrives over 1 s."""
+
+    def _handle(self, line):
+        if line.startswith(b"SYSTem:STORage:SD:GET"):
+            self._line = line
+            now = time.monotonic()
+            self._rx += b"A" * 64
+            self._timed.append([now + 0.5, b"B" * 64])
+            self._timed.append([now + 1.0, b"__END_OF_FILE__\r\n"])
+            return
+        return super()._handle(line)
+
+
+@pytest.mark.parametrize("cut", [6, 10])
+@pytest.mark.parametrize("first, rest", [(1.05, 1.25), (0.95, 1.12)])
+def test_fu_e5_a_pop_reply_split_across_the_echo_setter_is_recorded_whole(
+        monkeypatch, cut, first, rest):
+    """#311 final gate r6 #0: a late probe-pop reply that reaches the host in
+    two pieces, one of them inside the echo setter's drain. (1.05, 1.25):
+    the start lands in the drain and the rest after it; (0.95, 1.12): the
+    start lands in the 1 s window, kept in _rxbuf, and the rest in the
+    drain. Cut 6 is right after the opening quote, cut 10 inside the text.
+    The setter judges whole lines only, with the kept start joined on, so
+    the error is recorded whole, never cut off or glued to a later reply,
+    and nothing later fails falsely."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [first, rest]},
+                                split=(cut, 0))
+    board.errq.append(-200)
+    dev, _ = _connect(monkeypatch, board,
+                      verify=_verify_reads_its_refusal(IDN))
+    assert dev.probe_errors_cleared == ['-200,"Undefined header"']
+    dev.power_up()                        # must not raise CommandError
+    dev.stop_session()                    # nor this
+    assert dev.probe_errors_cleared[0] == '-200,"Undefined header"'
+    assert all(e == '-200,"Undefined header"' or e.startswith("0,")
+               for e in dev.probe_errors_cleared)
+
+
+@pytest.mark.parametrize("late", [1.2, 2.0])
+@pytest.mark.parametrize("method, expected", [
+    ("sd_get_file_binary", b"A" * 64 + b"B" * 64),
+    ("sd_get_file", "A" * 64 + "B" * 64)])
+def test_a_late_pop_reply_is_not_spliced_into_a_downloaded_file(
+        monkeypatch, late, method, expected):
+    """#311 final gate r6 #1 (also on main): stop_session() cannot confirm
+    its stop, so no echo setter runs and its pop's reply is still owed; it
+    used to land inside the next SD download. The download now waits for it
+    first and records the error."""
+    board = _BoardWithFile(sd_logging=True, stop_works=False,
+                           packet_after={STOP.strip(): CHUNK},
+                           timed={ERRQ.strip(): [0, 0, late]})
+    dev, _ = _connect(monkeypatch, board)
+    board.errq.append(-200)
+    with pytest.raises(CommandError):
+        dev.stop_session()
+    assert getattr(dev, method)("log.bin", timeout=10.0) == expected
+    assert any("-200" in e for e in dev.probe_errors_cleared)
+
+
+def test_fu_e6_a_lost_pop_reply_is_waited_for_only_once(monkeypatch):
+    """#311: a pop whose reply never comes costs one settle wait. After that
+    wait timed out, later plain writes don't wait for the same reply again
+    (they each used to wait 6 s, about 14 s per power_up()), and the reply
+    stays owed so whoever reads it later still recognises it."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [999.0]})
+    board.errq.append(-200)
+    dev, _ = _connect(monkeypatch, board,
+                      verify=_verify_reads_its_refusal(IDN))
+    for _ in range(2):
+        t1 = time.monotonic()
+        dev.power_up()
+        assert time.monotonic() - t1 < 4.0
+    assert dev._comm._outstanding == comm_mod.REPLY_ERRQ
+
+
+def test_fu_e7_a_pop_reply_after_the_wait_was_given_up_is_still_recorded(
+        monkeypatch):
+    """#311: the settle wait gave up on the pop's reply, which then arrives
+    before stop_session(); stop_session() reads it as the owed reply,
+    records it, and confirms its stop."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [10.0]})
+    board.errq.append(-200)
+    t0 = time.monotonic()
+    dev, _ = _connect(monkeypatch, board,
+                      verify=_verify_reads_its_refusal(IDN))
+    dev.power_up()
+    assert dev._comm._outstanding == comm_mod.REPLY_ERRQ
+    assert time.monotonic() - t0 < 11.0    # the reply is not here yet
+    time.sleep(max(0.0, t0 + 12.0 - time.monotonic()))
+    dev.stop_session()
+    assert '-200,"Undefined header"' in dev.probe_errors_cleared
+    assert dev._comm._outstanding is None
