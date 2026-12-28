@@ -154,5 +154,7 @@ setup(
         ],
     },
     include_package_data=True,
+    # Tells type checkers that the hints in the package are meant for them.
+    package_data={"daqifi": ["py.typed"]},
     zip_safe=False,
 )

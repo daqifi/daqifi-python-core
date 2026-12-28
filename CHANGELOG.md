@@ -7,6 +7,10 @@ aims to follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Three notebooks in `examples/notebooks` (read a voltage, record to a CSV
+  file, plot a signal), and `examples/simulated_board.py`, a simulated
+  Nyquist 1 to try them without a board on Linux and macOS.
+- The package tells type checkers about its type hints (`py.typed`).
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders
   (#287). On `DaqifiStreamingDevice`, `download_sd_card_file` and
   `download_sd_card_file_to_temp` accept it, so files in the numbered folders

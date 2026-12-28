@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""
+A simulated Nyquist 1 on a virtual serial port, to try the examples without a board.
+
+    python examples/simulated_board.py
+
+It prints the name of its port. Give that name to an example, or to a notebook
+through the DAQIFI_PORT environment variable. Linux and macOS only: Windows has
+no virtual serial ports of its own.
+
+It knows only the commands that the notebooks need. The values are made up: a
+sine wave on each input, with another period on each. It says nothing about how a
+real board behaves under load or after a fault.
+"""
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+
+TICK_HZ = 50_000_000
+INPUTS = 16
+LINES = 16
+
+
+class SimulatedBoard:
+    """Answers on a virtual serial port until ``close()``."""
+
+    def __init__(self) -> None:
+        import pty
+        import tty
+
+        self._board, self._client = pty.openpty()
+        tty.setraw(self._client)
+        #: The name that a program connects to, for example /dev/pts/3.
+        self.port = os.ttyname(self._client)
+        self._enabled = set()
+        self._outputs = 0
+        self._directions = 0
+        self._errors = []
+        self._format = 0
+        self._rate = 0  # 0: no stream runs
+        self._due = 0.0
+        self._start = time.monotonic()
+        self._stopping = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stopping.set()
+        self._thread.join()
+        os.close(self._board)
+        os.close(self._client)
+
+    def __enter__(self) -> "SimulatedBoard":
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
+    def volts(self, channel: int, seconds: float) -> float:
+        """What an input measures at a moment."""
+        return 2.5 + 2 * math.sin(2 * math.pi * seconds / (1 + channel))
+
+    def _run(self) -> None:
+        import select
+
+        received = b""
+        while not self._stopping.is_set():
+            readable, _, _ = select.select([self._board], [], [], 0.002)
+            if readable:
+                received += os.read(self._board, 4096)
+                *lines, received = re.split(rb"[\r\n]", received)
+                for line in lines:
+                    if line.strip():
+                        self._answer(line.decode("ascii", "replace").strip())
+            while self._rate and time.monotonic() >= self._due:
+                self._send_record()
+
+    def _send(self, text: str) -> None:
+        os.write(self._board, (text + "\r\n").encode("ascii"))
+
+    def _refuse(self, code: int, reason: str) -> None:
+        self._errors.append(f'{code},"{reason}"')
+        self._send(f'**ERROR: {code}, "{reason}"')
+
+    def _answer(self, line: str) -> None:
+        name, _, value = line.partition(" ")
+        name = name.upper()
+        if name == "*IDN?":
+            self._send("DAQiFi,Nq1,0000000000000000,3.10.0")
+        elif name == "*IDN?;:STATUS:OPERATION:CONDITION?":
+            self._send(f"DAQiFi,Nq1,0000000000000000,3.10.0;{16 if self._rate else 0}")
+        elif name == "SYSTEM:STREAM:STOP":
+            self._rate = 0
+        elif name == "SYSTEM:STREAM:INTERFACE?":
+            self._send("0")
+        elif name == "SYSTEM:SYSINFOPB?":
+            self._send_info()
+        elif name == "SYSTEM:ERROR?":
+            self._send(self._errors.pop(0) if self._errors else '0,"No error"')
+        elif self._rate:
+            self._refuse(-221, "Settings conflict")
+        elif name == "SYSTEM:ECHO":
+            pass
+        elif name == "SYSTEM:STREAM:FORMAT":
+            self._format = int(value)
+        elif name == "SYSTEM:STREAM:START":
+            self._start_stream(int(value))
+        elif name == "ENABLE:VOLTAGE:DC?":
+            self._send(str(sum(1 << i for i in self._enabled)))
+        elif name == "CONFIGURE:ADC:CHANNEL?":
+            self._send("1" if int(value) in self._enabled else "0")
+        elif name == "CONFIGURE:ADC:CHANNEL":
+            channel, state = (int(part) for part in value.split(","))
+            (self._enabled.add if state else self._enabled.discard)(channel)
+        elif name == "DIO:PORT:DIRECTION?":
+            self._send(str(self._directions))
+        elif name == "DIO:PORT:DIRECTION":
+            self._directions = self._port_value(value, self._directions)
+        elif name == "DIO:PORT:STATE?":
+            self._send(str(self._outputs & self._directions))
+        elif name == "DIO:PORT:STATE":
+            self._outputs = self._port_value(value, self._outputs)
+        else:
+            self._refuse(-113, "Undefined header")
+
+    def _send_info(self) -> None:
+        from daqifi._internal.proto.DaqifiOutMessage_pb2 import DaqifiOutMessage
+
+        info = DaqifiOutMessage(
+            device_pn="Nq1", device_fw_rev="3.10.0", timestamp_freq=TICK_HZ,
+            analog_in_port_num=INPUTS, digital_port_num=LINES,
+        ).SerializeToString()
+        assert len(info) < 128  # so its length fits into the one byte before it
+        os.write(self._board, bytes([len(info)]) + info)
+
+    @staticmethod
+    def _port_value(value: str, old: int) -> int:
+        """``<all lines>``, or ``<line>,<state>`` for one of them."""
+        parts = [int(part) for part in value.split(",")]
+        if len(parts) == 1:
+            return parts[0]
+        line, state = parts
+        return old | 1 << line if state else old & ~(1 << line)
+
+    def _start_stream(self, rate: int) -> None:
+        if self._format != 1:
+            self._refuse(-221, "Settings conflict")  # Only JSON is simulated.
+            return
+        self._send(json.dumps({"meta": {"dev": "Nyquist NQ1", "tick_hz": TICK_HZ}}))
+        self._rate = rate
+        self._due = time.monotonic()
+
+    def _send_record(self) -> None:
+        seconds = self._due - self._start
+        self._due += 1 / self._rate
+        self._send(json.dumps({
+            "ts": int(seconds * TICK_HZ) % 2**32,
+            "ai": [{"ch": c, "val": round(self.volts(c, seconds), 4)} for c in sorted(self._enabled)],
+        }))
+
+
+def main() -> int:
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
+    if os.name == "nt":
+        print("The simulated board needs Linux or macOS.", file=sys.stderr)
+        return 1
+    with SimulatedBoard() as board:
+        print(f"A simulated Nyquist 1 is at {board.port}. Stop it with Ctrl+C.", flush=True)
+        try:
+            threading.Event().wait()
+        except KeyboardInterrupt:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

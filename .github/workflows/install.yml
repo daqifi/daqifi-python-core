@@ -1,0 +1,62 @@
+# Builds the package and installs it where nothing else is installed, on each
+# system that the README names. The tests run from a clone, so they can't see a
+# file that is missing from the wheel.
+#
+# Only when the packaging changes: the macOS runners are often late.
+name: install
+
+on:
+  pull_request:
+    paths:
+      - setup.py
+      - pyproject.toml
+      - requirements.txt
+      - daqifi/version.py
+      - daqifi/py.typed
+      - .github/workflows/install.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+        python-version: ["3.10", "3.13"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build the wheel, and install it with its dependencies
+        run: |
+          python -m pip install "build==1.6.1"
+          python -m build
+          python -m pip uninstall --yes build
+          python -m pip install "$(ls dist/*.whl)"
+          python -m pip check
+      - name: Use it, away from the clone
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          from importlib.resources import files
+
+          import daqifi
+          from daqifi import DeviceFinder, NyquistDevice
+          from daqifi._internal.proto import DaqifiOutMessage_pb2
+
+          assert "site-packages" in daqifi.__file__, daqifi.__file__
+          assert files("daqifi").joinpath("py.typed").is_file()
+          assert DeviceFinder.discover() == []
+          print("daqifi", daqifi.__version__, "is installed and looks for boards")
+          PY
