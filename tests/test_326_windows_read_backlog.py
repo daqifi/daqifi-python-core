@@ -733,7 +733,8 @@ def test_the_host_queue_is_capped_and_a_drop_is_logged_once_per_episode(caplog):
     ends = [r.getMessage() for r in caplog.records if "room again" in r.getMessage()]
     assert len(ends) == 1 and "120 bytes" in ends[0], ends
     reader._put(b"d" * 10)
-    assert reader.take() == (True, b"d" * 10)      # the gap comes first
+    gap, data = reader.take()                      # the gap comes first
+    assert gap is streaming._GAP and data == b"d" * 10   # b"c" * 60 ended mid-record
 
 
 def test_a_read_error_ends_the_stream_and_no_thread_outlives_stop(windows):
