@@ -23,12 +23,16 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
+import serial
+from google.protobuf.message import DecodeError
+
 from ._internal import scpi_commands
 from ._internal.analog_mask import mask_fits, mask_positions
+from ._internal.proto.DaqifiOutMessage_pb2 import DaqifiOutMessage
 from .device import NyquistDevice
 from .devices import AnalogChannel, DaqifiDeviceFactory
 from .discovery import DeviceFinder
-from .exceptions import DAQiFiError
+from .exceptions import DAQiFiError, StreamRunningError
 from .version import __version__
 
 log = logging.getLogger("daqifi.mqtt")
@@ -43,6 +47,11 @@ DIGITAL_EVERY = 0.25
 SILENCE = 5.0
 #: How long to wait before looking for a board again.
 RETRY_EVERY = 5.0
+
+BUSY = (
+    "The board is recording or sending samples for another program, and that goes first. When it is done, this "
+    "program starts by itself. If no other program uses the board, restart it: pull the USB cable and hold the "
+    "button until the light goes out.")
 
 #: What Home Assistant calls a quantity, for the units that leave no doubt.
 CLASSES = {
@@ -244,6 +253,53 @@ def _decimals(scale: float) -> int:
     return min(6, max(0, math.ceil(-math.log10(step) - 1e-9))) if step else 0
 
 
+def _is_left_over(port: str) -> bool:
+    """Whether the stream that pours into this port is one that this program started.
+
+    A board with a battery goes on with its stream when the cable is out or the
+    program is killed. It then looks like the stream of another program, except for
+    two things: the rate, which hardly anyone else uses, and that it goes to USB
+    alone. One that also goes to the SD card is a recording. The query is one that
+    the firmware answers during a stream.
+    """
+    with serial.Serial(port, 115200, timeout=0.05, write_timeout=1, exclusive=True) as link:
+        def listen(seconds: float) -> bytes:
+            end = time.monotonic() + seconds
+            data = b""
+            while time.monotonic() < end:
+                data += link.read(link.in_waiting or 1)
+            return data
+
+        listen(0.5)  # what waited in the buffers would count as faster
+        started = time.monotonic()
+        rate = _split(listen(2.0))[0] / (time.monotonic() - started)
+        if abs(rate - SAMPLE_RATE) > SAMPLE_RATE * 0.05:
+            return False
+        link.write(b"SYSTem:STReam:INTerface?\r\n")
+        answer = _split(listen(1.0))[1]
+    return re.findall(rb"(?<![0-9])([0-9])\r\n", answer) == [b"0"]
+
+
+def _split(data: bytes) -> Tuple[int, bytes]:
+    """The number of samples in a stream, and the bytes between them, which are text."""
+    count, at, text = 0, 0, b""
+    while at < len(data):
+        # A length of one or two bytes, and then the time stamp, which is field 1.
+        size, start = data[at], at + 1
+        if size > 127 and start < len(data):
+            size, start = size & 127 | data[start] << 7, start + 1
+        if 4 <= size <= 512 and data[start:start + 1] == b"\x08" and start + size <= len(data):
+            try:
+                DaqifiOutMessage.FromString(data[start:start + size])
+                count, at = count + 1, start + size
+                continue
+            except DecodeError:
+                pass
+        text += data[at:at + 1]
+        at += 1
+    return count, text
+
+
 class Board:
     """The board on USB, with its channels set up as the settings say, and a stream that runs."""
 
@@ -291,10 +347,17 @@ class Board:
         DaqifiDeviceFactory stops whatever the board is doing. This looks first,
         because a recording on the SD card must not end for a dashboard.
         """
-        with NyquistDevice.connect(port) as device:
+        try:
+            device = NyquistDevice.connect(port)
+        except StreamRunningError:
+            if not _is_left_over(port):
+                raise BoardNotReady(BUSY) from None
+            log.info("The board still sends for an earlier run of this program. Starting again.")
+            device = NyquistDevice.connect(port, stop_running=True)
+        with device:
             # Not False: when the state can't be read, something may be running.
             if device.session_active is not False:
-                raise BoardNotReady("The board is recording or streaming, and that goes first.")
+                raise BoardNotReady(BUSY)
             self.model = device.model
             for channel in self._digital:
                 line = device.digital_io[channel.index]

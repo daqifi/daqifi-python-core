@@ -48,6 +48,8 @@ class SimulatedBoard:
         #: What is connected to the digital lines, one bit for each.
         self.inputs = 0
         self._sends_lines = False
+        #: Where a stream goes: 0 is USB, 1 WiFi, 2 the SD card, 3 USB and the SD card.
+        self.interface = 0
         self._directions = 0
         self._errors = []
         self._format = 0
@@ -69,6 +71,10 @@ class SimulatedBoard:
 
     def __exit__(self, *_) -> None:
         self.close()
+
+    @property
+    def is_streaming(self) -> bool:
+        return self._rate > 0
 
     def volts(self, channel: int, seconds: float) -> float:
         """What an input measures at a moment."""
@@ -106,7 +112,7 @@ class SimulatedBoard:
         elif name == "SYSTEM:STREAM:STOP":
             self._rate = 0
         elif name == "SYSTEM:STREAM:INTERFACE?":
-            self._send("0")
+            self._send(str(self.interface))
         elif name == "SYSTEM:SYSINFOPB?":
             self._send_info()
         elif name == "SYSTEM:ERROR?":

@@ -178,12 +178,12 @@ def test_from_the_board_to_the_broker_and_back(start, monkeypatch):
 
 def test_a_board_that_records_is_left_alone(monkeypatch):
     stopped = []
-    device = SimpleNamespace(session_active=True, model="Nq1")
-    connection = SimpleNamespace(__enter__=None)
 
     class Connection:
+        session_active = True
+
         def __enter__(self):
-            return device
+            return self
 
         def __exit__(self, *_):
             stopped.append("closed")
@@ -195,6 +195,46 @@ def test_a_board_that_records_is_left_alone(monkeypatch):
     with pytest.raises(BoardNotReady, match="recording"):
         mqtt.Board(read_settings(SETTINGS.format(port="x"), {}))
     assert stopped == ["closed"]
+
+
+@pytest.fixture
+def simulated(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "examples"))
+    from simulated_board import SimulatedBoard
+
+    with SimulatedBoard() as board:
+        yield board
+
+
+def leave_a_stream(port, rate):
+    """What a program leaves behind that was killed, or whose cable was pulled."""
+    import serial
+
+    with serial.Serial(port, 115200) as link:
+        link.write(b"ENABLE:VOLTAGE:DC 5\r\nDIO:PORT:ENABLE 1\r\nSYSTEM:STREAM:START %d\r\n" % rate)
+        time.sleep(0.3)
+
+
+def test_its_own_old_stream_does_not_keep_it_out(start, simulated):
+    leave_a_stream(simulated.port, mqtt.SAMPLE_RATE)
+
+    bridge, broker = start(SETTINGS.format(port=simulated.port), mqtt.Board)
+
+    wait_for(lambda: broker.values("ai0"), 25)
+    assert broker.values("status")[-1] == "online"
+
+
+@pytest.mark.parametrize("rate, interface", [
+    (100, 0),  # another program
+    (mqtt.SAMPLE_RATE, 3),  # a recording on the SD card, with a stream beside it
+])
+def test_the_stream_of_someone_else_goes_on(simulated, rate, interface):
+    leave_a_stream(simulated.port, rate)
+    simulated.interface = interface
+
+    with pytest.raises(BoardNotReady, match="another program"):
+        mqtt.Board(read_settings(SETTINGS.format(port=simulated.port), {}))
+    assert simulated.is_streaming
 
 
 def test_home_assistant_learns_what_there_is_and_what_left(start):

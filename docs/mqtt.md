@@ -60,7 +60,8 @@ together. The log of Home Assistant says so.
   missed.
 - When the cable is out or the program stops, the values become unavailable. The
   program looks for the board again every 5 seconds.
-- A board that is recording to its SD card, or streaming, is left alone until it is done.
+- A board that is recording to its SD card, or streaming for another program, is left alone until it is done.
+- After a replug, or when the program was killed, it finds its own old stream and starts again.
 - Other programs can't use the board while this one runs.
 
 **Outputs.** A line that was an input becomes an output at low. An output keeps its
