@@ -237,6 +237,29 @@ def test_the_stream_of_someone_else_goes_on(simulated, rate, interface):
     assert simulated.is_streaming
 
 
+def test_a_stream_that_hides_the_identity_is_also_someone_elses(monkeypatch):
+    """What a board did at 500 and 1,000 Hz: the identity got lost between the samples."""
+    from daqifi.exceptions import ConnectionError as DAQiFiConnectionError
+
+    error = DAQiFiConnectionError("Failed to initialize device: no *IDN? identity line")
+    error.session_stream_pouring = True
+
+    def connect(port, **options):
+        assert not options, "this stops the stream"
+        raise error
+
+    monkeypatch.setattr(mqtt.NyquistDevice, "connect", connect)
+    monkeypatch.setattr(mqtt, "_is_left_over", lambda port: False)
+    settings = read_settings(SETTINGS.format(port="x"), {})
+    with pytest.raises(BoardNotReady, match="another program"):
+        mqtt.Board(settings)
+
+    # Without a stream it is another fault, and its own message stays.
+    error.session_stream_pouring = False
+    with pytest.raises(DAQiFiConnectionError, match="identity"):
+        mqtt.Board(settings)
+
+
 def test_home_assistant_learns_what_there_is_and_what_left(start):
     bridge, broker = start(SETTINGS.format(port="x"), FakeBoard)
     wait_for(lambda: any(t.endswith("/config") for t, _, _ in broker.sent))

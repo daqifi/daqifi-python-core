@@ -62,6 +62,8 @@ together. The log of Home Assistant says so.
   program looks for the board again every 5 seconds.
 - A board that is recording to its SD card, or streaming for another program, is left alone until it is done.
 - After a replug, or when the program was killed, it finds its own old stream and starts again.
+  It knows that stream by its rate of 110 samples a second. So it can also stop a USB
+  stream that another program runs at 105 to 115 samples a second. Use another rate there.
 - Other programs can't use the board while this one runs.
 
 **Outputs.** A line that was an input becomes an output at low. An output keeps its

@@ -32,7 +32,8 @@ from ._internal.proto.DaqifiOutMessage_pb2 import DaqifiOutMessage
 from .device import NyquistDevice
 from .devices import AnalogChannel, DaqifiDeviceFactory
 from .discovery import DeviceFinder
-from .exceptions import DAQiFiError, StreamRunningError
+from .exceptions import ConnectionError as DAQiFiConnectionError
+from .exceptions import DAQiFiError
 from .version import __version__
 
 log = logging.getLogger("daqifi.mqtt")
@@ -349,7 +350,11 @@ class Board:
         """
         try:
             device = NyquistDevice.connect(port)
-        except StreamRunningError:
+        except DAQiFiConnectionError as exc:
+            # A fast stream can also hide the identity, and connect() then says so
+            # with another error than StreamRunningError. Both have this mark.
+            if not getattr(exc, "session_stream_pouring", False):
+                raise
             if not _is_left_over(port):
                 raise BoardNotReady(BUSY) from None
             log.info("The board still sends for an earlier run of this program. Starting again.")
