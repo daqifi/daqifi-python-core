@@ -1145,7 +1145,9 @@ class StreamManager:
                 callback worker. Ignored without a callback.
 
         Raises:
-            ValueError: If ``drain_timeout`` is not a finite number >= 0.
+            ValueError: If ``drain_timeout`` is not a finite number >= 0, or
+                is too long to wait for (above ``threading.TIMEOUT_MAX`` less
+                ``_STOP_JOIN_TIMEOUT_S``). Refused before STOP is sent.
 
         Example:
             stream.start(callback=on_sample)
@@ -1160,6 +1162,14 @@ class StreamManager:
                 or not drain_timeout >= 0 or math.isinf(drain_timeout)):
             raise ValueError(
                 f"drain_timeout must be a finite number of seconds >= 0, "
+                f"got {drain_timeout!r}")
+        # The wait for the worker is drain_timeout plus _STOP_JOIN_TIMEOUT_S,
+        # and a wait longer than threading.TIMEOUT_MAX raises. Refused here,
+        # before anything is sent or changed (pc#328 r4).
+        if drain_timeout > threading.TIMEOUT_MAX - _STOP_JOIN_TIMEOUT_S:
+            raise ValueError(
+                f"drain_timeout must be at most "
+                f"{threading.TIMEOUT_MAX - _STOP_JOIN_TIMEOUT_S:g} s, "
                 f"got {drain_timeout!r}")
         # The device may be recording to the SD card, which changes what is
         # on it, so a cached listing length is stale. Fired before the state
@@ -1205,17 +1215,23 @@ class StreamManager:
 
         stop_error: Optional[Exception] = None
         try:
-            # Send SCPI command to stop streaming
-            timing["stop_sent"] = time.perf_counter()
-            self._comm.send_command(scpi.Streaming.STOP)
-            timing["stop_replied"] = time.perf_counter()
-            self._device_streaming = False
-            self._state = StreamState.STOPPED
-        except Exception as e:
-            self._state = StreamState.ERROR
-            stop_error = e
-
-        session.set()
+            try:
+                # Send SCPI command to stop streaming
+                timing["stop_sent"] = time.perf_counter()
+                self._comm.send_command(scpi.Streaming.STOP)
+                timing["stop_replied"] = time.perf_counter()
+                self._device_streaming = False
+                self._state = StreamState.STOPPED
+            except Exception as e:
+                self._state = StreamState.ERROR
+                stop_error = e
+        finally:
+            # Always, even when STOP's round trip is interrupted (pc#328 r4):
+            # the port reader has already ended, so a worker left unsignalled
+            # would poll an unread port. It now delivers what was read and
+            # ends; the board may still be streaming, and a second stop()
+            # sends STOP again.
+            session.set()
         # Wait for the worker, unless this is the worker (stop() called
         # from the callback): it ends once the callback returns. A worker
         # still alive after the join keeps its reference, so start() can

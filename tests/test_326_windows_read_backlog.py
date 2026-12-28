@@ -824,6 +824,54 @@ def test_drain_timeout_must_be_a_finite_non_negative_number(bad):
     assert not any("STOP" in w.upper() for w in fake.writes)   # refused first
 
 
+@pytest.mark.parametrize("big", [1e10, threading.TIMEOUT_MAX])
+def test_a_drain_timeout_too_long_to_wait_is_refused_before_stop(windows, big):
+    """pc#328 r4: the wait for the worker is drain_timeout plus
+    _STOP_JOIN_TIMEOUT_S, and a wait above threading.TIMEOUT_MAX raises
+    OverflowError. Such a drain_timeout is refused before STOP is sent or
+    the session touched: the stream goes on, and a later stop() ends it."""
+    fake = _WinFakeSerial(on_start=_records(2), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+    first = threading.Event()
+    sm.start(callback=lambda s: first.set())
+    assert first.wait(5.0)
+    sent = len(fake.writes)
+    with pytest.raises(ValueError, match="drain_timeout must be at most"):
+        sm.stop(drain_timeout=big)
+    assert len(fake.writes) == sent and not sm._stop_event.is_set()
+    assert sm._state == streaming.StreamState.RUNNING
+    sm.stop(drain_timeout=threading.TIMEOUT_MAX - streaming._STOP_JOIN_TIMEOUT_S)
+    assert sm._state == streaming.StreamState.STOPPED and sm._thread is None
+
+
+def test_an_interrupt_during_stop_still_ends_the_worker(windows, monkeypatch):
+    """pc#328 r4: stop() ends the port reader before STOP goes out, so an
+    interrupt during STOP's round trip must still signal the worker, or it
+    would poll an unread port forever. A second stop() then sends STOP."""
+    fake = _WinFakeSerial(on_start=_records(2), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+    first = threading.Event()
+    sm.start(callback=lambda s: first.set())
+    assert first.wait(5.0)
+    worker = sm._thread
+    real = sm._comm.send_command
+    calls = []
+
+    def interrupted(cmd, *a, **k):
+        calls.append(cmd)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real(cmd, *a, **k)
+
+    monkeypatch.setattr(sm._comm, "send_command", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        sm.stop()
+    assert sm._stop_event.is_set()
+    assert _until(lambda: not worker.is_alive())
+    sm.stop()
+    assert len(calls) == 2 and sm._state == streaming.StreamState.STOPPED
+
+
 def test_the_record_count_is_unknown_when_counting_takes_too_long(windows, monkeypatch, caplog):
     monkeypatch.setattr(streaming, "_DISCARD_COUNT_BUDGET_S", 0.0)
     sm, seen = _slow_stream(1, _N, 0.01)
