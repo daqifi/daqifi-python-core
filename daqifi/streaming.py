@@ -18,7 +18,7 @@ from enum import Enum
 from ._internal.comm import (SEND_DRAIN_TIMEOUT_S, SerialInterface,
                              drain_output_bounded)
 from ._internal.analog_mask import mask_fits, mask_positions
-from ._internal.serial_read import read_backlog
+from ._internal.serial_read import read_backlog, uses_blocking_read
 from ._internal import scpi
 from .communication import ProtobufMessageParser
 from .exceptions import CommandError, ConfigurationError
@@ -969,20 +969,29 @@ class StreamManager:
         time.sleep(0.2)
         # As send_command: wait up to its timeout for the first bytes (a
         # rejection can arrive after the 200 ms settle), then read until the
-        # line goes quiet.
+        # line goes quiet. These bytes are the stream's first (a busy
+        # stream keeps this loop reading for the whole timeout), so they
+        # are read with read_backlog (#326, pc#328 r4): on Windows one large
+        # read, where the line is quiet when a whole read timeout passes
+        # with nothing; elsewhere what is waiting, as before.
         raw = bytearray()
         timeout = getattr(self._comm, "timeout", 0.3)
         if not isinstance(timeout, (int, float)):
             timeout = 0.3
+        blocking = uses_blocking_read(port)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            waiting = port.in_waiting
-            if waiting:
-                raw.extend(port.read(waiting))
+            data = read_backlog(port)
+            if data:
+                raw.extend(data)
+                if blocking:
+                    continue     # the next read waits for more, or is quiet
                 time.sleep(0.05)
                 if not port.in_waiting:
                     break
-            else:
+            elif blocking and raw:
+                break
+            elif not blocking:
                 time.sleep(0.01)
         # If the read window ended inside the echo or the prompt (b"DAQIFI>"
         # with its space still in flight), read on briefly: deciding on a
@@ -992,10 +1001,10 @@ class StreamManager:
         while time.monotonic() < extra_deadline and self._ends_inside_console_prefix(
             bytes(raw), echo_line
         ):
-            waiting = port.in_waiting
-            if waiting:
-                raw.extend(port.read(waiting))
-            else:
+            data = read_backlog(port)
+            if data:
+                raw.extend(data)
+            elif not blocking:
                 time.sleep(0.01)
         head = self._strip_console_prefix(bytes(raw), echo_line)
         if self._format == 0:

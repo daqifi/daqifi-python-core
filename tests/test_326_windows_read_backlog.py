@@ -240,6 +240,30 @@ def test_legacy_stream_reads_large_on_windows(windows, fmt, data, site):
     assert all(r[2] == "read_backlog" for r in reads)
 
 
+@pytest.mark.parametrize("fmt, data", [
+    (1, _JSON),
+    (2, _CSV_HEAD + b"1000,2048\n1100,2049\n"),
+    (0, _st._frame(msg_time_stamp=1000, analog_in_data=[2048])
+        + _st._frame(msg_time_stamp=1100, analog_in_data=[2049])),
+], ids=["json", "csv", "protobuf"])
+def test_start_reads_the_first_stream_bytes_large_on_windows(windows, fmt, data):
+    """pc#328 r4: the bytes that arrive with START are the stream's first
+    (on a busy stream START's read window takes a whole second of them), so
+    _send_start reads them with read_backlog too: one large read each, never
+    read(in_waiting). They still reach the parser."""
+    fake = _WinFakeSerial(on_start=data)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=fmt)
+    sm.start()
+    try:
+        samples = sm.read(num_samples=2, timeout=5.0)
+    finally:
+        sm.stop()
+    assert len(samples) == 2
+    reads = fake.site_reads("_send_start")
+    assert reads and all(r[2] == "read_backlog" and r[0] == WIN_READ_SIZE
+                         for r in reads), reads
+
+
 @pytest.mark.parametrize("fmt, data, site", [
     (1, b'{"meta":{"tick_hz":1000}}\n' + b"".join(
         b'{"ts":%d,"ai":[{"ch":0,"val":2048}]}\n' % (1000 + 100 * i)
