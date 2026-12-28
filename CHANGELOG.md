@@ -27,6 +27,10 @@ aims to follow [Semantic Versioning](https://semver.org/).
   as `samples` is iterated (#308).
 
 ### Fixed
+- `NyquistDevice.firmware_version` and the `firmware_version` of a device that
+  `DeviceFinder` found are the version of the firmware (`3.10.0`). They were the
+  last field of `*IDN?`, which is `01-02` in every version. That field is still
+  returned when the device does not answer `SYSInfoPB?`.
 - **`apply_network_configuration()` sends `SYSTem:COMMunicate:LAN:ENAbled 1`
   right before `LAN:APPLY` (#321)**, as `update_network_configuration()` and
   daqifi-core already do. Over USB an SD operation sends `ENAbled 0` and

@@ -41,19 +41,41 @@ class DeviceInfo:
 # SerialInterface's own waits (writes time out at the port timeout): open
 # sleeps 0.1 s, writes the echo-off, waits 0.1 s and drains up to 0.5 s; the
 # query waits its delay, writes, and reads until the port timeout with one
-# read that can start just before it; close writes the echo-on and waits
-# 0.05 s.
+# read that can start just before it; SYSInfoPB? is written and read until its
+# own timeout; close writes the echo-on and waits 0.05 s.
 _IDENTIFY_PORT_TIMEOUT_S = 0.5
 _IDENTIFY_QUERY_DELAY_S = 0.2
+# How long the SYSInfoPB? reply may take. A board answers within milliseconds.
+_IDENTIFY_INFO_TIMEOUT_S = 0.5
 _IDENTIFY_WORST_HEALTHY_S = (
     0.1 + _IDENTIFY_PORT_TIMEOUT_S + 0.1 + 0.5                      # open
     + _IDENTIFY_QUERY_DELAY_S + _IDENTIFY_PORT_TIMEOUT_S            # query write
     + 2 * _IDENTIFY_PORT_TIMEOUT_S                                   # query reads
+    + _IDENTIFY_PORT_TIMEOUT_S + _IDENTIFY_INFO_TIMEOUT_S            # SYSInfoPB?
     + _IDENTIFY_PORT_TIMEOUT_S + 0.05                                # close
 )
 # Plus room for the port open itself; a probe past it is abandoned.
 _IDENTIFY_HARD_TIMEOUT_S = _IDENTIFY_WORST_HEALTHY_S + 3.0
 assert _IDENTIFY_HARD_TIMEOUT_S > _IDENTIFY_WORST_HEALTHY_S
+
+
+def _query_firmware_version(comm) -> str:
+    """The version in the reply to ``SYSInfoPB?``, or ``""`` if none came."""
+    from ._internal import scpi_commands
+    from ._internal.proto.DaqifiOutMessage_pb2 import DaqifiOutMessage
+    from .communication import ProtobufMessageParser
+
+    try:
+        raw = comm.query_binary(
+            scpi_commands.get_device_info().data,
+            timeout=_IDENTIFY_INFO_TIMEOUT_S)
+        messages, _ = ProtobufMessageParser(
+            message_factory=DaqifiOutMessage.FromString).parse_messages(raw)
+    except Exception:
+        # The board is identified; only its version is missing.
+        return ""
+    return next(
+        (m.data.device_fw_rev for m in reversed(messages) if m.data.device_fw_rev), "")
 
 
 class DeviceFinder:
@@ -137,6 +159,10 @@ class DeviceFinder:
                     info.serial_number = parts[2].strip()
                 if len(parts) >= 4:
                     info.firmware_version = parts[3].strip()
+                if info.manufacturer.upper() == "DAQIFI":
+                    # That field is a fixed 01-02 in the Nyquist firmware.
+                    info.firmware_version = (
+                        _query_firmware_version(comm) or info.firmware_version)
 
                 return info
 
