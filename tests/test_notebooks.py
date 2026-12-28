@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import sys
@@ -38,6 +39,7 @@ def run(tmp_path, monkeypatch):
                 env={**os.environ, "DAQIFI_PORT": board.port, "MPLBACKEND": "Agg", "PYTHONPATH": str(ROOT)},
             )
         assert done.returncode == 0, done.stderr
+        assert "Nq1, firmware 3.10.0" in done.stdout
         return done.stdout
 
     return run_notebook
@@ -73,3 +75,18 @@ def test_plot(run):
     found = [float(v) for v in re.search(r"^found (.+)$", output, re.M).group(1).split()]
     assert all(math.isclose(a, b, abs_tol=1e-9) for a, b in zip(found, [1.0, 0.5]))
     assert len(found) == 2
+
+
+def test_plot_of_noise_names_no_frequency(run, monkeypatch):
+    from simulated_board import SimulatedBoard
+
+    signal, noise = SimulatedBoard.volts, random.Random(1)
+    monkeypatch.setattr(
+        SimulatedBoard, "volts",
+        lambda board, channel, seconds: noise.gauss(2.5, 0.01) if channel == 1 else signal(board, channel, seconds),
+    )
+
+    output = run("3-plot.ipynb")
+
+    assert "channel_0: 1.0 Hz" in output
+    assert "channel_1: only noise" in output

@@ -25,6 +25,9 @@ import time
 TICK_HZ = 50_000_000
 INPUTS = 16
 LINES = 16
+#: The last field is the same in every firmware release. The version is in the reply to SYSInfoPB?.
+IDENTITY = "DAQiFi,Nq1,1234567890123456,01-02"
+FIRMWARE = "3.10.0"
 
 
 class SimulatedBoard:
@@ -92,9 +95,9 @@ class SimulatedBoard:
         name, _, value = line.partition(" ")
         name = name.upper()
         if name == "*IDN?":
-            self._send("DAQiFi,Nq1,1234567890123456,3.10.0")
+            self._send(IDENTITY)
         elif name == "*IDN?;:STATUS:OPERATION:CONDITION?":
-            self._send(f"DAQiFi,Nq1,1234567890123456,3.10.0;{16 if self._rate else 0}")
+            self._send(f"{IDENTITY};{16 if self._rate else 0}")
         elif name == "SYSTEM:STREAM:STOP":
             self._rate = 0
         elif name == "SYSTEM:STREAM:INTERFACE?":
@@ -133,7 +136,7 @@ class SimulatedBoard:
         from daqifi._internal.proto.DaqifiOutMessage_pb2 import DaqifiOutMessage
 
         info = DaqifiOutMessage(
-            device_pn="Nq1", device_fw_rev="3.10.0", timestamp_freq=TICK_HZ,
+            device_pn="Nq1", device_fw_rev=FIRMWARE, timestamp_freq=TICK_HZ,
             analog_in_port_num=INPUTS, digital_port_num=LINES,
         ).SerializeToString()
         assert len(info) < 128  # so its length fits into the one byte before it
