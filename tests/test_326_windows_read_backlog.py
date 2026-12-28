@@ -217,11 +217,11 @@ _JSON = (b'{"meta":{"tick_hz":1000}}\n'
 
 
 @pytest.mark.parametrize("fmt, data, site", [
-    (1, _JSON, "_read_sample_json"),
-    (2, _CSV_HEAD + b"1000,2048\n1100,2049\n", "_read_sample_csv"),
+    (1, _JSON, "_port_bytes"),
+    (2, _CSV_HEAD + b"1000,2048\n1100,2049\n", "_port_bytes"),
     (0, _st._frame(msg_time_stamp=1000, analog_in_data=[2048])
         + _st._frame(msg_time_stamp=1100, analog_in_data=[2049]),
-     "_read_sample_protobuf"),
+     "_port_bytes"),
 ], ids=["json", "csv", "protobuf"])
 def test_legacy_stream_reads_large_on_windows(windows, fmt, data, site):
     # Delivered after START's own read window (start_delay_s), so the
@@ -243,13 +243,13 @@ def test_legacy_stream_reads_large_on_windows(windows, fmt, data, site):
 @pytest.mark.parametrize("fmt, data, site", [
     (1, b'{"meta":{"tick_hz":1000}}\n' + b"".join(
         b'{"ts":%d,"ai":[{"ch":0,"val":2048}]}\n' % (1000 + 100 * i)
-        for i in range(20)), "_read_sample_json"),
+        for i in range(20)), "_port_bytes"),
     (2, _CSV_HEAD + b"".join(b"%d,2048\n" % (1000 + 100 * i) for i in range(20)),
-     "_read_sample_csv"),
+     "_port_bytes"),
     # A guard, not a must-fail: the protobuf reader already decoded every
     # buffered frame at once and read only with its queue empty.
     (0, b"".join(_st._frame(msg_time_stamp=1000 + 100 * i, analog_in_data=[2048])
-                 for i in range(20)), "_read_sample_protobuf"),
+                 for i in range(20)), "_port_bytes"),
 ], ids=["json", "csv", "protobuf"])
 def test_legacy_stream_parses_buffered_records_without_a_read_each(
         windows, fmt, data, site):
@@ -351,7 +351,7 @@ def test_newer_transport_sets_the_read_timeout_once_at_open(monkeypatch, platfor
 # ------------------------------------------- pc#328: stop() keeps what was read
 
 _N = 60
-_SITES = {1: "_read_sample_json", 2: "_read_sample_csv", 0: "_read_sample_protobuf"}
+_SITES = {1: "_port_bytes", 2: "_port_bytes", 0: "_port_bytes"}
 _FMTS = pytest.mark.parametrize("fmt", [1, 2, 0], ids=["json", "csv", "protobuf"])
 
 
@@ -400,11 +400,10 @@ def test_stop_delivers_the_records_already_read(windows, fmt, caplog):
 
     sm.start(callback=cb)
     assert first.wait(5.0)
-    reads = len(fake.site_reads(_SITES[fmt]))
     sm.stop()
     assert len(seen) == _N
     assert [s.timestamp for s in seen] == sorted(s.timestamp for s in seen)
-    assert len(fake.site_reads(_SITES[fmt])) == reads   # parsed, not read
+    assert not fake.site_reads(_SITES[fmt])   # the parser never reads the port
     assert sm._thread is None and not _drop_logs(caplog)
     # Where the rest sat when stop() was asked for: protobuf decodes a
     # read's frames at once into the sample queue; text stays as text.
@@ -437,6 +436,7 @@ def test_a_stop_from_the_callback_delivers_nothing_more(windows, fmt, caplog):
     time.sleep(0.1)
     assert len(seen) == 1
     assert not _drop_logs(caplog)
+    assert not sm._reader.is_alive()      # the reader ended with it
 
 
 def test_a_slow_callback_cannot_hold_stop_and_the_drop_is_logged(
@@ -511,4 +511,222 @@ def test_the_drain_parses_what_is_buffered_and_never_reads(windows, fmt):
     assert len(seen) == _N
     assert not fake.site_reads(_SITES[fmt])
     assert sm._drain_only is False
+
+
+# ------------------------------------- pc#328 r3: the port reader (design B)
+
+def _json_rec(ts, val=2048):
+    return b'{"ts":%d,"ai":[{"ch":0,"val":%d}]}\n' % (ts, val)
+
+
+class _QueuedWinPort(_WinFakeSerial):
+    """A Windows port whose driver queue holds QUEUE bytes, fed by the
+    "device" at ``rate`` bytes/s from START until ``total`` bytes were sent
+    or STOP arrives. What does not fit is counted in ``overflow`` (the
+    board would drop it). Every read records (thread name, STOP seen)."""
+
+    __module__ = "serial.serialwin32"   # a subclass gets its own module
+    QUEUE = 16 * 1024
+
+    def __init__(self, total_records, rate=400_000, **kw):
+        super().__init__(**kw)
+        self.overflow = 0
+        self.sent = 0
+        self.stopped = threading.Event()
+        self.read_log = []
+        self._recs = [_json_rec(1000 + i) for i in range(total_records)]
+        self._rate = rate
+
+    def write(self, data):
+        command = data.decode().strip()
+        if "STREAM:STOP" in command.upper():
+            self.stopped.set()
+        if "STREAM:START" in command.upper():
+            self.writes.append(command)
+            with self.lock:
+                self.rx += b'{"meta":{"tick_hz":1000}}\n'
+            threading.Thread(target=self._feed, daemon=True).start()
+            return len(data)
+        return super().write(data)
+
+    def _feed(self):
+        time.sleep(_AFTER_START_S)
+        batch, i = [], 0
+        step = 0.005
+        per_step = int(self._rate * step)
+        while i < len(self._recs) and not self.stopped.is_set():
+            chunk = bytearray()
+            while i < len(self._recs) and len(chunk) < per_step:
+                chunk += self._recs[i]
+                i += 1
+            with self.lock:
+                room = self.QUEUE - len(self.rx)
+                if len(chunk) > room:
+                    self.overflow += len(chunk) - max(room, 0)
+                    chunk = chunk[:max(room, 0)]
+                self.rx += chunk
+                self.sent = i
+            time.sleep(step)
+
+    def read(self, n):
+        self.read_log.append((threading.current_thread().name,
+                              self.stopped.is_set()))
+        return super().read(n)
+
+
+@pytest.mark.parametrize("platform", ["windows", "posix"])
+def test_the_port_is_read_while_the_callback_works(request, platform):
+    """r3, measured on the board: with the worker reading the port only
+    between callbacks, one long callback let the driver queue overflow and
+    the device dropped samples. Now a separate reader keeps reading: a
+    100 ms callback while 40 KB arrive (the queue holds 16 KB) loses
+    nothing, and every record is delivered. Both read paths: the Windows
+    one large read, and POSIX read(in_waiting)."""
+    request.getfixturevalue(platform)
+    n = 4000
+    fake = _QueuedWinPort(total_records=n)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=1)
+    seen = []
+
+    def cb(sample):
+        seen.append(sample)
+        if len(seen) == 10:
+            time.sleep(0.1)
+
+    sm.start(callback=cb)
+    try:
+        assert _until(lambda: len(seen) == n, timeout=10.0), len(seen)
+    finally:
+        sm.stop()
+    assert fake.overflow == 0, fake.overflow
+    assert len(seen) == n and sm.dropped_bytes == 0
+
+
+def test_stop_ends_the_reader_before_stop_reads_and_sends_stop_before_the_drain(windows):
+    """Exactly one reader of the port: none of the reader thread's reads
+    happens after STOP was written (STOP's reply is read by stop() alone).
+    And STOP goes out before the drain, so the board does not stream into
+    nobody's read while slow callbacks run: the second callback, the first
+    drained one, already sees STOP written."""
+    fake = _QueuedWinPort(total_records=200, rate=100_000)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=1)
+    seen, first, stop_seen = [], threading.Event(), []
+
+    def cb(sample):
+        seen.append(sample)
+        if len(seen) == 1:
+            first.set()
+            assert _until(sm._stop_event.is_set)
+        elif len(seen) == 2:
+            stop_seen.append(fake.stopped.is_set())
+
+    sm.start(callback=cb)
+    assert first.wait(5.0)
+    time.sleep(0.3)                 # the reader queues records meanwhile
+    sm.stop()
+    assert stop_seen == [True], stop_seen
+    after_stop = [name for name, stopped in fake.read_log if stopped]
+    assert "daqifi-port-reader" not in after_stop, after_stop
+    assert not any(t.name == "daqifi-port-reader" and t.is_alive()
+                   for t in threading.enumerate())
+
+
+class _ScriptedReader:
+    """Stands in for _PortReader: take() serves (gap, data) items."""
+
+    def __init__(self, items):
+        self.items = list(items)
+        self.dropped_bytes = 0
+        self.queued_bytes = 0
+
+    def take(self, limit=None):
+        return self.items.pop(0) if self.items else (False, b"")
+
+    def raise_if_failed(self):
+        pass
+
+    def stop(self, timeout):
+        pass
+
+    def is_alive(self):
+        return False
+
+
+@pytest.mark.parametrize("fmt, before, after", [
+    (1, b'{"meta":{"tick_hz":1000}}\n' + _json_rec(1000, 2048)
+        + b'{"ts":1001,"ai":[{"ch":0,"val":20',
+     b'49}]}\n' + _json_rec(1002, 2050)),
+    (2, _CSV_HEAD + b"1000,2048\n1001,20", b"49\n1002,2050\n"),
+], ids=["json", "csv"])
+def test_a_host_queue_gap_never_joins_the_halves_of_a_record(fmt, before, after):
+    """A drop cut record 1001 in the middle of its value. Joined, the two
+    halves read 2049, a plausible wrong value. After the gap mark the
+    partial record is discarded and parsing resumes at the next line."""
+    fake = _WinFakeSerial()
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=fmt,
+                      integer_units="raw")
+    sm._reader = _ScriptedReader([(False, before), (True, after)])
+    got = []
+    for _ in range(20):
+        sample = sm._read_sample()
+        if sample is not None:
+            got.append((round(sample.timestamp * 1000), sample.channels[0]))
+    assert got == [(1000, 2048.0), (1002, 2050.0)], got
+
+
+def test_a_host_queue_gap_ends_a_protobuf_stream():
+    """Length-prefixed protobuf frames have no sync mark: after a cut the
+    stream ends with an error instead of guessing where a frame starts."""
+    fake = _WinFakeSerial()
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=0)
+    whole = _st._frame(msg_time_stamp=1000, analog_in_data=[2048])
+    cut = _st._frame(msg_time_stamp=1001, analog_in_data=[2049])
+    sm._reader = _ScriptedReader([(False, whole + cut[:3]), (True, cut[3:] + whole)])
+    first = sm._read_sample()
+    assert first is not None and first.channels[0] == 2048
+    with pytest.raises(streaming.CommandError, match="resynchronised"):
+        for _ in range(5):
+            sm._read_sample()
+
+
+def test_the_host_queue_is_capped_and_a_drop_is_logged_once_per_episode(caplog):
+    reader = streaming._PortReader(port=None, cap=100)
+    reader._put(b"a" * 60)
+    reader._put(b"b" * 60)          # does not fit: dropped, gap marked
+    reader._put(b"c" * 60)          # still full: same gap, same episode
+    assert reader.dropped_bytes == 120 and reader.queued_bytes == 60
+    starts = [r for r in caplog.records if "queue full" in r.getMessage()]
+    assert len(starts) == 1
+    assert reader.take() == (False, b"a" * 60)     # below half: episode ends
+    ends = [r.getMessage() for r in caplog.records if "room again" in r.getMessage()]
+    assert len(ends) == 1 and "120 bytes" in ends[0], ends
+    reader._put(b"d" * 10)
+    assert reader.take() == (True, b"d" * 10)      # the gap comes first
+
+
+def test_a_read_error_ends_the_stream_and_no_thread_outlives_stop(windows):
+    class Failing(_WinFakeSerial):
+        __module__ = "serial.serialwin32"   # a subclass gets its own module
+
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.fail = threading.Event()
+
+        def read(self, n):
+            if self.fail.is_set():
+                raise OSError("device unplugged")
+            return super().read(n)
+
+    fake = Failing(on_start=_records(1), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=1)
+    seen = []
+    sm.start(callback=seen.append)
+    assert _until(lambda: len(seen) == _N)
+    fake.fail.set()
+    assert _until(lambda: sm._state == streaming.StreamState.ERROR), sm._state
+    assert _until(lambda: not sm._thread.is_alive())
+    sm.stop()
+    assert not sm._reader.is_alive()
+    assert not any(t.name == "daqifi-port-reader" and t.is_alive()
+                   for t in threading.enumerate())
 

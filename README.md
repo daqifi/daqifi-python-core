@@ -282,7 +282,17 @@ stream = device.create_stream(channels=[0], sample_rate=100, format=1)
 stream.start(callback=on_sample)
 time.sleep(10)
 stream.stop()
+print(stream.dropped_bytes)  # 0 unless the callback fell far behind
 ```
+
+In callback mode a separate thread reads the port, so a slow callback does
+not stop the device's data from being read; what has not been delivered yet
+waits in host memory. If the callback falls so far behind that 64 MiB are
+waiting, newer data is dropped until it catches up: `stream.dropped_bytes`
+counts it and a warning is logged. A JSON or CSV stream then skips to the
+next whole record; a protobuf stream ends with an error, because its frames
+cannot be resynchronised reliably. `stop()` sends STOP first, then delivers
+the whole records that had already arrived (for up to 1 s).
 
 ### CSV Export
 

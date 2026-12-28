@@ -43,12 +43,19 @@ aims to follow [Semantic Versioning](https://semver.org/).
   a measured python-core fix. Not covered: after a pause of 5 s or more without
   any read, a 512-byte packet can still be lost with the large read too
   (daqifi-nyquist-firmware#1771). Other platforms and TCP read as before.
-  Because one read now brings in many records at once, `stop()` from another
-  thread first delivers the whole records already received (at most 1 s;
-  anything left then is dropped and logged). Without that, a callback stream
-  lost the last 50-70 ms of samples at every stop: on a Nyquist NQ1, 54-215
-  records per stream that had reached the host, against 2-9 before. A `stop()`
-  from inside the callback delivers nothing more, as before.
+  In callback mode the port is now read by a thread of its own and the
+  callback runs beside it, so a slow callback no longer leaves the port unread:
+  with the reading done between callbacks, a 0.3 ms callback at 2.6 kHz CSV
+  made the device drop 1,350 samples on a Nyquist NQ1. Undelivered data waits
+  in host memory, up to 64 MiB; past that, newer data is dropped, counted in
+  the new `StreamManager.dropped_bytes` and logged as a warning, and a JSON or
+  CSV stream skips to the next whole record (a protobuf stream ends with an
+  error: its frames cannot be resynchronised reliably). `stop()` now ends the
+  reader, sends STOP, then delivers the whole records that had already reached
+  the host (at most 1 s; anything left then is dropped and logged). Before,
+  a callback stream lost the last 50-70 ms of samples at every stop: on a
+  Nyquist NQ1, 54-215 records per stream, against 2-9 before. A `stop()` from
+  inside the callback delivers nothing more, as before.
 - **`apply_network_configuration()` sends `SYSTem:COMMunicate:LAN:ENAbled 1`
   right before `LAN:APPLY` (#321)**, as `update_network_configuration()` and
   daqifi-core already do. Over USB an SD operation sends `ENAbled 0` and
