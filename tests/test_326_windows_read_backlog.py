@@ -877,3 +877,213 @@ def test_the_context_managers_drain_except_when_leaving_on_an_exception(monkeypa
     asyncio.run(run())
     want = 0 if raised else None
     assert calls == [want, want, 1.5], calls
+
+
+# ------------------------------------- pc#328 r6: the reader's settle window
+
+class _TimedWinPort:
+    """A Windows pyserial-like port for the reader alone. A read returns the
+    bytes released by then; with none it waits ``block_s`` (the port's read
+    timeout) and returns b"". Every read's start time is recorded and
+    signalled. ``fail`` makes every read from then on raise."""
+    __module__ = "serial.serialwin32"
+    timeout = WIN_PORT_READ_TIMEOUT_S
+
+    def __init__(self, block_s=0.005):
+        self.block_s = block_s
+        self.lock = threading.Lock()
+        self.pending = []           # (release perf_counter, bytes)
+        self.starts = []
+        self.started = threading.Event()
+        self.fail = False
+
+    def release(self, at, data):
+        with self.lock:
+            self.pending.append((at, data))
+
+    def _due(self):
+        now = time.perf_counter()
+        with self.lock:
+            out = b"".join(d for t, d in self.pending if t <= now)
+            self.pending = [(t, d) for t, d in self.pending if t > now]
+        return out
+
+    def read(self, n):
+        self.starts.append(time.perf_counter())
+        self.started.set()
+        if self.fail:
+            raise OSError("the port went away")
+        data = self._due()
+        if not data:
+            time.sleep(self.block_s)
+        return data
+
+
+def _reader(port):
+    r = streaming._PortReader(port)
+    r.start()
+    assert port.started.wait(5.0)
+    return r
+
+
+def _queued(reader):
+    out = b""
+    while True:
+        gap, data = reader.take()
+        assert not gap
+        if not data:
+            return out
+        out += bytes(data)
+
+
+def test_the_reader_reads_what_reached_the_port_just_after_stop(windows):
+    """r6: a stop() that lands just after a read no longer leaves in the port
+    what reaches the PC a moment later: what arrives 10 ms after the call is
+    read within a 30 ms settle (at ee7ed49f the reader ended at once)."""
+    port = _TimedWinPort()
+    reader = _reader(port)
+    burst = b"1000,2048\n" * 50
+    called = time.perf_counter()
+    port.release(called + 0.010, burst)
+    reader.stop(0.5, settle_s=0.030)
+    assert not reader.is_alive()
+    assert _queued(reader) == burst
+    assert port.starts[-1] >= called + 0.030   # the last read started late
+
+
+def test_without_a_settle_the_reader_ends_at_once(windows):
+    """settle_s=0 (drain_timeout=0, the error paths): no read starts after
+    the call beyond the one in flight, so a later burst stays unread."""
+    port = _TimedWinPort()
+    reader = _reader(port)
+    called = time.perf_counter()
+    port.release(called + 0.010, b"1000,2048\n")
+    reader.stop(0.5)
+    assert not reader.is_alive()
+    assert _queued(reader) == b""
+    assert len([t for t in port.starts if t >= called + 0.002]) <= 1
+
+
+def test_the_settle_counts_from_the_call_by_read_start(windows):
+    """The window is measured from the stop() call and judged by when a read
+    STARTED: exactly one read starts after call + settle_s. With reads that
+    each wait 40 ms, a window counted from when the reader saw the flag
+    reads twice past it, and one judged by when a read ENDED reads not at
+    all past it."""
+    port = _TimedWinPort(block_s=0.040)
+    reader = streaming._PortReader(port)
+    reader.start()
+    assert port.started.wait(5.0)
+    port.started.clear()
+    assert port.started.wait(5.0)       # a read has just started
+    called = time.perf_counter()
+    reader.stop(0.5, settle_s=0.020)
+    assert not reader.is_alive()
+    late = [t for t in port.starts if t >= called + 0.020]
+    assert len(late) == 1, [round((t - called) * 1000, 1) for t in port.starts]
+
+
+def test_a_port_failing_in_the_settle_window_ends_it_at_once(windows):
+    """A read error inside the window ends the reader at once (well before
+    a 0.5 s window), and the error is kept for the worker and stop()."""
+    port = _TimedWinPort()
+    reader = _reader(port)
+    port.fail = True
+    t0 = time.monotonic()
+    reader.stop(0.5, settle_s=0.5)
+    assert time.monotonic() - t0 < 0.25
+    assert not reader.is_alive()
+    assert isinstance(reader.error, OSError)
+
+
+@pytest.mark.parametrize("how, want", [
+    ("default", streaming._STOP_SETTLE_S),
+    ("short", 0.005),
+    ("zero", 0.0),
+    ("from-callback", 0.0),
+])
+def test_stop_gives_the_reader_its_settle_within_drain_timeout(
+        windows, monkeypatch, how, want):
+    """stop() asks for _STOP_SETTLE_S of reading, never more than
+    drain_timeout, and none when there is no drain (drain_timeout=0, or a
+    stop() from the callback)."""
+    asked = []
+    real = streaming._PortReader.stop
+
+    def spy(self, timeout, settle_s=0.0):
+        asked.append(settle_s)
+        return real(self, timeout, settle_s)
+
+    monkeypatch.setattr(streaming._PortReader, "stop", spy)
+    fake = _WinFakeSerial(on_start=_records(2), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+    first, done = threading.Event(), threading.Event()
+
+    def cb(sample):
+        if not first.is_set():
+            first.set()
+            if how == "from-callback":
+                sm.stop()
+                done.set()
+
+    sm.start(callback=cb)
+    assert first.wait(5.0)
+    if how == "from-callback":
+        assert done.wait(5.0)
+    else:
+        sm.stop(**{"default": {}, "short": {"drain_timeout": 0.005},
+                   "zero": {"drain_timeout": 0}}[how])
+    assert asked and asked[0] == want, asked
+
+
+def test_the_settle_is_taken_out_of_the_drain(windows, caplog):
+    """The reader's settle counts within drain_timeout: with drain_timeout
+    equal to it, nothing is left for the drain after STOP, so the backlog is
+    discarded and counted (with the settle on top, the drain would still
+    deliver)."""
+    fake = _WinFakeSerial(on_start=_records(2), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+    seen, first = [], threading.Event()
+
+    def cb(sample):
+        seen.append(sample)
+        if len(seen) == 1:
+            first.set()
+            assert _until(sm._stop_event.is_set)
+
+    sm.start(callback=cb)
+    assert first.wait(5.0)
+    sm.stop(drain_timeout=streaming._STOP_SETTLE_S)
+    assert len(seen) == 1
+    assert sm.stop_discarded_records == _N - 1
+    logs = _drop_logs(caplog)
+    assert len(logs) == 1 and "delivered 0 buffered samples" in logs[0], logs
+    assert "drain_timeout (%g s) ran out" % streaming._STOP_SETTLE_S in logs[0]
+
+
+def test_stop_reports_the_port_error_its_reader_ended_on(windows, caplog):
+    """A port that failed by the time stop() has read the last records is
+    reported by stop() itself: a worker that is busy or draining would not
+    raise it."""
+    class _Failing(_WinFakeSerial):
+        __module__ = "serial.serialwin32"   # the Windows read path
+        fail = False
+
+        def read(self, n):
+            if self.fail:
+                raise OSError("the port went away")
+            return _WinFakeSerial.read(self, n)
+
+    fake = _Failing(on_start=_records(2), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+    first = threading.Event()
+    sm.start(callback=lambda s: first.set())
+    assert first.wait(5.0)
+    fake.fail = True
+    try:
+        sm.stop()
+    except Exception:       # STOP itself may fail on the same port
+        pass
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("failed while stop() was reading the last records" in m
+               and "the port went away" in m for m in msgs), msgs

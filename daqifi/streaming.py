@@ -76,6 +76,15 @@ _STOP_DRAIN_DEFAULT_S = 5.0
 #: (it parses them without delivering); past it the record count is unknown
 #: and only the bytes are reported.
 _DISCARD_COUNT_BUDGET_S = 0.5
+#: How long the port reader keeps reading after stop() is called, when the
+#: callback gets a drain (pc#328 r6): a stop() that landed just after a read
+#: no longer leaves in the port what reached the PC a moment later. Its last
+#: read starts at least this long after the call, so what reached the PC
+#: within it is delivered; nothing is promised for records still on the
+#: board. Counted within drain_timeout (never longer than it). For scale:
+#: on one PC with one Nyquist board and an idle callback, records reached
+#: the host 2.0 to 3.6 ms after they were made.
+_STOP_SETTLE_S = 0.02
 
 
 #: How long stop() waits for the port reader (pc#328) to end: several of its
@@ -120,19 +129,29 @@ class _PortReader:
         self.dropped_bytes = 0
         #: time.perf_counter() when its latest read returned (stop() timing).
         self.last_read_end: Optional[float] = None
+        # perf_counter() a read must have STARTED at or after before the
+        # reader ends on a stop; None ends it at its next check (stop()).
+        self._settle_until: Optional[float] = None
         self._thread = threading.Thread(
             target=self._run, name="daqifi-port-reader", daemon=True)
 
     def start(self) -> None:
         self._thread.start()
 
-    def stop(self, timeout: float) -> None:
-        """Ask the reader to end and wait up to ``timeout`` for it."""
+    def stop(self, timeout: float, settle_s: float = 0.0) -> None:
+        """Ask the reader to end and wait up to ``timeout`` (plus
+        ``settle_s``) for it. With ``settle_s`` > 0 it first goes on reading
+        until a read that started at least ``settle_s`` after this call has
+        returned, so what reached the port in that time is queued too
+        (pc#328 r6). A read error still ends it at once."""
+        if settle_s > 0:
+            # Published before the flag: the reader reads it after seeing it.
+            self._settle_until = time.perf_counter() + settle_s
         self._stop.set()
         thread = self._thread
         if thread is not threading.current_thread() and thread.ident is not None:
             try:
-                thread.join(timeout)
+                thread.join(timeout + max(settle_s, 0.0))
             except RuntimeError:
                 # ident is set before CPython marks the thread started, and
                 # join() refuses it then. Its stop flag is already set, so
@@ -147,8 +166,19 @@ class _PortReader:
         with self._lock:
             return self._size
 
+    @property
+    def error(self) -> Optional[BaseException]:
+        """The read error that ended the reader, if one did."""
+        return self._error
+
     def _run(self) -> None:
-        while not self._stop.is_set():
+        started: Optional[float] = None   # when the latest read started
+        while True:
+            if self._stop.is_set():
+                until = self._settle_until
+                if until is None or (started is not None and started >= until):
+                    return
+            started = time.perf_counter()
             try:
                 data = read_backlog(self._port)
             except Exception as e:                    # noqa: BLE001
@@ -227,7 +257,10 @@ class _SessionStop(threading.Event):
     records already buffered before it ends: True when stop() came from
     another thread, False when the callback itself called stop() (the
     caller stopped after the sample it had; as before, nothing more
-    follows). ``drain_timeout`` is how long that delivery may take.
+    follows). ``drain_timeout`` is the caller's drain_timeout and
+    ``settle_s`` the part of it the port reader already spent reading after
+    the call (pc#328 r6); the delivery may take the rest, counted from when
+    the worker sees this event set.
     ``returned`` is set when stop() stops waiting for the worker, and no
     callback starts after it."""
 
@@ -235,6 +268,7 @@ class _SessionStop(threading.Event):
         super().__init__()
         self.drain = True
         self.drain_timeout = _STOP_DRAIN_DEFAULT_S
+        self.settle_s = 0.0
         self.returned = threading.Event()
 
 # The device's timestamp tick counter is an unsigned 32-bit value.
@@ -731,8 +765,8 @@ class StreamManager:
     @property
     def stop_discarded_records(self) -> Optional[int]:
         """Whole records (samples) among :attr:`stop_discarded_bytes`;
-        ``None`` when counting them took too long and only the bytes are
-        known. A partial record left at the end counts in the bytes only."""
+        ``None`` when counting them took longer than 0.5 s
+        (``_DISCARD_COUNT_BUDGET_S``) and only the bytes are known. A partial record left at the end counts in the bytes only."""
         return self._stop_discarded_records
 
     def start(self, callback: Optional[Callable[[Sample], None]] = None):
@@ -1073,12 +1107,16 @@ class StreamManager:
         """
         Stop streaming.
 
-        With a callback, the port reader ends and STOP is sent first; then
-        the callback keeps receiving the whole records that had already
-        reached the host, for up to ``drain_timeout`` seconds. **The
-        callback can therefore still be called for up to ``drain_timeout``
-        seconds after stop() is called** (on the streaming thread, while
-        stop() waits). What is left after that is discarded, counted in
+        With a callback, the port reader goes on reading for 20 ms
+        (``_STOP_SETTLE_S``, never longer than ``drain_timeout``), so the
+        records that reached the PC within 20 ms of the call are delivered
+        too; nothing is promised for records still on the board then. The
+        reader then ends and STOP is sent; the callback keeps receiving
+        samples meanwhile, and once STOP is answered it receives the whole
+        records that had reached the host for the rest of ``drain_timeout``.
+        **The callback can therefore still be called for up to
+        ``drain_timeout`` seconds plus STOP's round trip after stop() is
+        called** (on the streaming thread, while stop() waits). What is left after that is discarded, counted in
         :attr:`stop_discarded_bytes` and :attr:`stop_discarded_records`, and
         logged once as a WARNING. No callback starts after stop() returns.
         A stop() called from inside the callback delivers nothing more
@@ -1086,8 +1124,9 @@ class StreamManager:
 
         Args:
             drain_timeout: Seconds the callback may spend on what had
-                arrived, default 5 (``_STOP_DRAIN_DEFAULT_S``); 0 delivers
-                nothing more. stop() waits up to this plus 2 s for the
+                arrived, default 5 (``_STOP_DRAIN_DEFAULT_S``); the
+                reader's 20 ms count within it, STOP's round trip does not.
+                0 delivers nothing more and reads no more. stop() waits up to this plus 2 s for the
                 callback worker. Ignored without a callback.
 
         Raises:
@@ -1128,14 +1167,26 @@ class StreamManager:
         thread = self._thread
         reader = self._reader
         session.drain = thread is None or thread is not threading.current_thread()
+        # With a drain, the reader goes on reading for _STOP_SETTLE_S (at
+        # most drain_timeout): what reached the PC by then is delivered,
+        # wherever this call landed between two reads. That time counts
+        # within drain_timeout: the drain after STOP gets the rest.
+        settle_s = (min(_STOP_SETTLE_S, float(drain_timeout))
+                    if session.drain and reader is not None else 0.0)
         session.drain_timeout = float(drain_timeout)
+        session.settle_s = settle_s
         if reader is not None:
-            reader.stop(_READER_JOIN_TIMEOUT_S)
+            reader.stop(_READER_JOIN_TIMEOUT_S, settle_s)
             timing["reader_joined"] = time.perf_counter()
             timing["reader_last_read"] = reader.last_read_end
             if reader.is_alive():
                 _LOGGER.warning("The stream's port reader did not end within "
-                                "%.1f s", _READER_JOIN_TIMEOUT_S)
+                                "%.1f s", _READER_JOIN_TIMEOUT_S + settle_s)
+            elif reader.error is not None:
+                # The worker may never ask for it now (it drains, and only
+                # an idle worker raises a reader error): say it here.
+                _LOGGER.warning("The stream's port failed while stop() was "
+                                "reading the last records: %r", reader.error)
 
         stop_error: Optional[Exception] = None
         try:
@@ -1871,7 +1922,9 @@ class StreamManager:
         ``stop_discarded_records`` and logged once."""
         drain = getattr(stop_event, "drain", False)
         budget = getattr(stop_event, "drain_timeout", _STOP_DRAIN_DEFAULT_S)
-        deadline = time.monotonic() + (budget if drain else 0.0)
+        # The reader's settling time after the call counts within it.
+        left = max(budget - getattr(stop_event, "settle_s", 0.0), 0.0)
+        deadline = time.monotonic() + (left if drain else 0.0)
         returned = getattr(stop_event, "returned", None)
         delivered = 0
         why = None
@@ -1885,7 +1938,7 @@ class StreamManager:
                     break
                 if time.monotonic() >= deadline:
                     why = ("drain_timeout was 0" if budget <= 0 else
-                           "drain_timeout (%.1f s) ran out" % budget)
+                           "drain_timeout (%g s) ran out" % budget)
                     break
                 sample = self._poll_sample()
                 if sample is _SKIPPED:

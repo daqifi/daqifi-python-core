@@ -293,10 +293,14 @@ counts it and a warning is logged. A JSON or CSV stream then skips to the
 next whole record; a protobuf stream ends with an error, because its frames
 cannot be resynchronised reliably.
 
-`stop()` sends STOP first, then keeps delivering the whole records that had
-already arrived, for up to `drain_timeout` seconds (default 5;
-`stream.stop(drain_timeout=0)` discards them at once). **Your callback can
-still be called for up to `drain_timeout` seconds after `stop()` is called**;
+`stop()` first keeps reading the port for 20 ms, so the records that reached
+the PC within 20 ms of the call are delivered too (nothing is promised for
+records still on the board then). It then sends STOP and, once STOP is answered,
+keeps delivering the whole records that had arrived for the rest of
+`drain_timeout` seconds (default 5; the 20 ms count within it;
+`stream.stop(drain_timeout=0)` reads no more and discards them at once). **Your callback can
+still be called for up to `drain_timeout` seconds plus STOP's round trip after
+`stop()` is called**;
 none is called after `stop()` returns. Whatever is left is counted in
 `stream.stop_discarded_records` and `stream.stop_discarded_bytes` and logged
 once as a warning. The byte count leaves out whitespace at the start and end

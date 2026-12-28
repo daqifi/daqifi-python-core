@@ -50,10 +50,12 @@ aims to follow [Semantic Versioning](https://semver.org/).
   in host memory, up to 64 MiB; past that, newer data is dropped, counted in
   the new `StreamManager.dropped_bytes` and logged as a warning, and a JSON or
   CSV stream skips to the next whole record (a protobuf stream ends with an
-  error: its frames cannot be resynchronised reliably). `stop()` now ends the
-  reader, sends STOP, then delivers the whole records that had already reached
-  the host, for up to the new `drain_timeout` argument (default 5 s; 0
-  discards them at once). What is left is counted in the new
+  error: its frames cannot be resynchronised reliably). `stop()` now reads the
+  port for 20 ms more (records that reached the PC within 20 ms of the call
+  are delivered; nothing is promised for records still on the board), ends the
+  reader, sends STOP, then delivers the whole records that had reached the
+  host for the rest of the new `drain_timeout` argument (default 5 s, the
+  20 ms included; 0 reads no more and discards them at once). What is left is counted in the new
   `StreamManager.stop_discarded_records` and `stop_discarded_bytes` and logged
   once as a warning. Before, a callback stream lost the last 50-70 ms of
   samples at every stop (on a Nyquist NQ1, 54-215 records per stream, against
