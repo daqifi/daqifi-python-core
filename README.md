@@ -295,9 +295,13 @@ cannot be resynchronised reliably.
 
 `stop()` sends STOP first, then keeps delivering the whole records that had
 already arrived, for up to `drain_timeout` seconds (default 5;
-`stream.stop(drain_timeout=0)` discards them at once). Whatever is left is
-counted in `stream.stop_discarded_records` and `stream.stop_discarded_bytes`
-and logged once as a warning.
+`stream.stop(drain_timeout=0)` discards them at once). **Your callback can
+still be called for up to `drain_timeout` seconds after `stop()` is called**;
+none is called after `stop()` returns. Whatever is left is counted in
+`stream.stop_discarded_records` and `stream.stop_discarded_bytes` and logged
+once as a warning. The byte count leaves out whitespace at the start and end
+of the buffered text (such as the last record's line end), and a lone partial
+record at the end is counted in bytes without a warning.
 
 ### CSV Export
 

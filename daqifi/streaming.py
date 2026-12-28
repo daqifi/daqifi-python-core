@@ -720,8 +720,12 @@ class StreamManager:
         """Bytes that had reached the host but were discarded at the last
         stop() of a callback session, because its ``drain_timeout`` ran out
         or was 0, or because the callback itself called stop() (pc#328).
-        Logged once as a WARNING when above 0. Set by the worker as it ends,
-        so read it after stop() returns; reset by start()."""
+        Whitespace at the start and end of the buffered text, such as the
+        line end after the last record, is not counted; line ends between
+        discarded records are. Logged once as a WARNING when whole records
+        were discarded; a lone partial record at the end (the record STOP
+        cut short) counts here but is not warned. Set by the worker as it
+        ends, so read it after stop() returns; reset by start()."""
         return self._stop_discarded_bytes
 
     @property
@@ -1071,11 +1075,14 @@ class StreamManager:
 
         With a callback, the port reader ends and STOP is sent first; then
         the callback keeps receiving the whole records that had already
-        reached the host, for up to ``drain_timeout`` seconds. What is left
-        after that is discarded, counted in :attr:`stop_discarded_bytes` and
-        :attr:`stop_discarded_records`, and logged once as a WARNING. No
-        callback starts after stop() returns. A stop() called from inside
-        the callback delivers nothing more (what was buffered is counted).
+        reached the host, for up to ``drain_timeout`` seconds. **The
+        callback can therefore still be called for up to ``drain_timeout``
+        seconds after stop() is called** (on the streaming thread, while
+        stop() waits). What is left after that is discarded, counted in
+        :attr:`stop_discarded_bytes` and :attr:`stop_discarded_records`, and
+        logged once as a WARNING. No callback starts after stop() returns.
+        A stop() called from inside the callback delivers nothing more
+        (what was buffered is counted).
 
         Args:
             drain_timeout: Seconds the callback may spend on what had
