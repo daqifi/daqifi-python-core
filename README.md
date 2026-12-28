@@ -302,12 +302,12 @@ keeps delivering the whole records that had arrived for the rest of
 still be called for up to `drain_timeout` seconds plus STOP's round trip after
 `stop()` is called** (that round trip measured 150-400 ms on one PC with one
 board; the command waits at most 5 s for its write, 0.1 s, then the
-connection's 1 s read timeout);
-none is called after `stop()` returns. Whatever is left is counted in
-`stream.stop_discarded_records` and `stream.stop_discarded_bytes` and logged
-once as a warning. The byte count leaves out whitespace at the start and end
-of the buffered text (such as the last record's line end), and a lone partial
-record at the end is counted in bytes without a warning.
+connection's 1 s read timeout).
+After `stop()` returns no new call starts; a call that blocks longer than
+`stop()` waits can still finish afterwards. Whatever is left is counted in
+`stream.stop_discarded_records` and `stream.stop_discarded_bytes` (every
+buffered byte, line ends included) and logged once as a warning; a lone
+partial record at the end is counted in bytes without a warning.
 
 ### CSV Export
 

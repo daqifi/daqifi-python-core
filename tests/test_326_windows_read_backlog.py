@@ -537,6 +537,7 @@ def test_the_drain_parses_what_is_buffered_and_never_reads(windows, fmt):
     seen = []
     sm._callback = seen.append
     session = streaming._SessionStop()
+    session.deadline = time.monotonic() + 5.0     # STOP answered
     session.set()
     sm._drain_after_stop(session)
     assert len(seen) == _N
@@ -796,7 +797,8 @@ def test_the_default_drain_delivers_a_backlog_longer_than_the_old_join(windows, 
     took = time.monotonic() - t0
     assert len(seen) == n, (len(seen), took)
     assert 2.2 < took < 5.0, took
-    assert sm.stop_discarded_bytes == 0 and sm.stop_discarded_records == 0
+    # only the last record's line end was left (every buffered byte counts)
+    assert sm.stop_discarded_bytes == 1 and sm.stop_discarded_records == 0
     assert not _drop_logs(caplog)
 
 
@@ -808,9 +810,9 @@ def test_drain_timeout_0_delivers_nothing_more_and_counts_it(windows, caplog):
     time.sleep(0.2)
     assert len(seen) == 1 and took < 1.0, (len(seen), took)
     assert sm.stop_discarded_records == _N - 1
-    # exactly records 1001..1059, the last line end aside
-    assert sm.stop_discarded_bytes == len("\n".join(
-        "%d,2048" % (1000 + i) for i in range(1, _N)))
+    # exactly records 1001..1059 with their line ends
+    assert sm.stop_discarded_bytes == len("".join(
+        "%d,2048\n" % (1000 + i) for i in range(1, _N)))
     logs = _drop_logs(caplog)
     assert len(logs) == 1 and "drain_timeout was 0" in logs[0], logs
 
@@ -886,6 +888,7 @@ def test_a_partial_record_alone_is_counted_but_not_warned(caplog):
     sm = _st._manager(fake, channels=[0], sample_rate=10, format=1)
     sm._read_buffer = '{"ts":1001,"ai":[{"ch":0,"val":20'
     session = streaming._SessionStop()
+    session.deadline = time.monotonic() + 5.0     # STOP answered
     session.set()
     sm._drain_after_stop(session)
     assert sm.stop_discarded_bytes == len('{"ts":1001,"ai":[{"ch":0,"val":20')

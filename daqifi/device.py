@@ -1515,6 +1515,8 @@ class NyquistDevice:
         overlap = len(END_OF_FILE_MARKER) - 1
         while time.monotonic() < deadline:
             chunk = read_backlog(serial)    # #326: see serial_read
+            if not idle_reset and time.monotonic() >= deadline:
+                break   # pc#328 r5: a (Windows: 50 ms) read ended past the deadline
             pending = len(chunk)
             if pending:
                 out.extend(chunk)
