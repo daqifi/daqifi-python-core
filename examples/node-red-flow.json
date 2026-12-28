@@ -1,0 +1,97 @@
+[
+  {
+    "id": "daqifi-tab",
+    "type": "tab",
+    "label": "DAQiFi",
+    "info": "The guide is docs/mqtt.md in daqifi-python-core."
+  },
+  {
+    "id": "daqifi-broker",
+    "type": "mqtt-broker",
+    "name": "MQTT broker",
+    "broker": "localhost",
+    "port": "1883",
+    "protocolVersion": "5",
+    "keepalive": "60",
+    "cleansession": true
+  },
+  {
+    "id": "daqifi-all",
+    "type": "mqtt in",
+    "z": "daqifi-tab",
+    "name": "All values",
+    "topic": "daqifi/+/+",
+    "qos": "0",
+    "datatype": "utf8",
+    "broker": "daqifi-broker",
+    "rh": 0,
+    "inputs": 0,
+    "x": 120,
+    "y": 80,
+    "wires": [
+      [
+        "daqifi-show"
+      ]
+    ]
+  },
+  {
+    "id": "daqifi-show",
+    "type": "debug",
+    "z": "daqifi-tab",
+    "name": "Show",
+    "active": true,
+    "tosidebar": true,
+    "complete": "true",
+    "targetType": "full",
+    "x": 330,
+    "y": 80,
+    "wires": []
+  },
+  {
+    "id": "daqifi-ai0",
+    "type": "mqtt in",
+    "z": "daqifi-tab",
+    "name": "AI0",
+    "topic": "daqifi/+/ai0",
+    "qos": "0",
+    "datatype": "utf8",
+    "broker": "daqifi-broker",
+    "rh": 0,
+    "inputs": 0,
+    "x": 110,
+    "y": 160,
+    "wires": [
+      [
+        "daqifi-limit"
+      ]
+    ]
+  },
+  {
+    "id": "daqifi-limit",
+    "type": "function",
+    "z": "daqifi-tab",
+    "name": "Too warm?",
+    "func": "// On above 28, off below 27. In between, nothing changes.\nconst value = Number(msg.payload);\nif (value > 28) { msg.payload = \"ON\"; }\nelse if (value < 27) { msg.payload = \"OFF\"; }\nelse { return null; }\nmsg.topic = msg.topic.replace(/ai0$/, \"dio5/set\");\nreturn msg;",
+    "outputs": 1,
+    "x": 290,
+    "y": 160,
+    "wires": [
+      [
+        "daqifi-fan"
+      ]
+    ]
+  },
+  {
+    "id": "daqifi-fan",
+    "type": "mqtt out",
+    "z": "daqifi-tab",
+    "name": "DIO5",
+    "topic": "",
+    "qos": "1",
+    "retain": "false",
+    "broker": "daqifi-broker",
+    "x": 460,
+    "y": 160,
+    "wires": []
+  }
+]

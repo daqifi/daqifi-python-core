@@ -16,6 +16,7 @@ in ``_internal/comm.py``).
 
 from __future__ import annotations
 
+import errno
 import io
 import logging
 import selectors
@@ -732,8 +733,14 @@ class SerialStreamTransport:
                     exclusive=True,
                 )
                 # pyserial 3.5 supports setting these after open().
-                self._serial.dtr = self._enable_dtr
-                self._serial.rts = self._enable_rts
+                try:
+                    self._serial.dtr = self._enable_dtr
+                    self._serial.rts = self._enable_rts
+                except OSError as exc:
+                    # A virtual port (a pty, socat) has no such lines. pyserial
+                    # ignores the same two errors when it opens a port.
+                    if exc.errno not in (errno.ENOTTY, errno.EINVAL):
+                        raise
 
                 # Bump the OS-level USB CDC driver buffers (Windows
                 # SetupComm, no-op on Linux/macOS where the kernel

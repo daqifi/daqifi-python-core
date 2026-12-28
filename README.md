@@ -123,6 +123,13 @@ pip install jupyterlab pandas matplotlib
 DAQIFI_PORT=/dev/pts/3 jupyter lab examples/notebooks
 ```
 
+### Home Assistant and Node-RED
+
+`daqifi-mqtt` sends the values of a board on USB to an MQTT broker. The inputs
+appear in Home Assistant by themselves, with their names and units, and an output
+is a switch there. Node-RED and other MQTT programs read the same topics. The guide
+is [docs/mqtt.md](docs/mqtt.md).
+
 ## Usage Examples
 
 ### Device Discovery

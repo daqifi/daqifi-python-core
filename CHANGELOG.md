@@ -7,6 +7,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `daqifi-mqtt` sends the values of a board on USB to an MQTT broker, for Home
+  Assistant, Node-RED and other programs ([docs/mqtt.md](docs/mqtt.md)). It needs
+  `pip install "daqifi[mqtt]"`.
 - Three notebooks in `examples/notebooks` (read a voltage, record to a CSV
   file, plot a signal), and `examples/simulated_board.py`, a simulated
   Nyquist 1 to try them without a board on Linux and macOS.
@@ -31,6 +34,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
   as `samples` is iterated (#308).
 
 ### Fixed
+- `DaqifiDeviceFactory.connect_serial` opens a virtual serial port (a pty, socat),
+  which has no DTR and RTS lines.
 - **`apply_network_configuration()` sends `SYSTem:COMMunicate:LAN:ENAbled 1`
   right before `LAN:APPLY` (#321)**, as `update_network_configuration()` and
   daqifi-core already do. Over USB an SD operation sends `ENAbled 0` and
