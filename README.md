@@ -300,7 +300,9 @@ keeps delivering the whole records that had arrived for the rest of
 `drain_timeout` seconds (default 5; the 20 ms count within it;
 `stream.stop(drain_timeout=0)` reads no more and discards them at once). **Your callback can
 still be called for up to `drain_timeout` seconds plus STOP's round trip after
-`stop()` is called**;
+`stop()` is called** (that round trip measured 150-400 ms on one PC with one
+board; the command waits at most 5 s for its write, 0.1 s, then the
+connection's 1 s read timeout);
 none is called after `stop()` returns. Whatever is left is counted in
 `stream.stop_discarded_records` and `stream.stop_discarded_bytes` and logged
 once as a warning. The byte count leaves out whitespace at the start and end

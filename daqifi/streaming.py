@@ -1118,7 +1118,11 @@ class StreamManager:
         records that had reached the host for the rest of ``drain_timeout``.
         **The callback can therefore still be called for up to
         ``drain_timeout`` seconds plus STOP's round trip after stop() is
-        called** (on the streaming thread, while stop() waits). What is left after that is discarded, counted in
+        called** (on the streaming thread, while stop() waits). That round
+        trip measured 150 to 400 ms on one PC with one Nyquist board; what
+        bounds it is the command's own wait: at most the write's
+        ``send_drain_timeout`` (5 s), then 0.1 s, then the connection's
+        read ``timeout`` (1 s by default) for the reply. What is left after that is discarded, counted in
         :attr:`stop_discarded_bytes` and :attr:`stop_discarded_records`, and
         logged once as a WARNING. No callback starts after stop() returns.
         A stop() called from inside the callback delivers nothing more
