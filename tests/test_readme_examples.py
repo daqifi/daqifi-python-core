@@ -135,6 +135,10 @@ class _FakeStream:
     def stop(self):
         pass
 
+    @property
+    def dropped_bytes(self):
+        return 0  # StreamManager.dropped_bytes (pc#328)
+
     def __enter__(self):
         self.start()
         return self

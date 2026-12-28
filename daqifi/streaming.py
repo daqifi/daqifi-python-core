@@ -125,7 +125,13 @@ class _PortReader:
         self._stop.set()
         thread = self._thread
         if thread is not threading.current_thread() and thread.ident is not None:
-            thread.join(timeout)
+            try:
+                thread.join(timeout)
+            except RuntimeError:
+                # ident is set before CPython marks the thread started, and
+                # join() refuses it then. Its stop flag is already set, so
+                # it ends at its first check without reading.
+                pass
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()
@@ -824,21 +830,33 @@ class StreamManager:
 
             # Start background thread if callback provided
             if callback is not None:
-                # The reader first: from here on only it reads the port.
+                # From here on only the reader reads the port. Both threads
+                # are published before either starts, so stop() can reach
+                # whichever of them an interrupt left running.
                 reader = _PortReader(self._comm._serial)
-                self._reader = reader
-                reader.start()
                 worker = threading.Thread(
                     target=self._streaming_thread, args=(self._stop_event,), daemon=True
                 )
-                # Published before it runs, and kept even if start() raises:
+                self._reader = reader
+                self._thread = worker
+                try:
+                    reader.start()
+                except BaseException:
+                    # The worker never started. An interrupt can land after
+                    # the reader launched natively; stopping it sets its flag
+                    # first, so even a late bootstrap ends without reading.
+                    # The session failed, as on any other start error; a
+                    # later stop() still sends STOP.
+                    reader.stop(_READER_JOIN_TIMEOUT_S)
+                    self._state = StreamState.ERROR
+                    raise
+                # The worker is kept even if its start() raises:
                 # its first callback may call stop() and start(), which must
                 # see it, and an interrupt can land inside start() after the
                 # native thread launched (before it is visibly alive), so
                 # "did it start" can't be judged here. A thread that really
                 # never started is not alive: start() admits a new worker
                 # and stop() drops it without joining.
-                self._thread = worker
                 worker.start()
 
         except Exception as e:
