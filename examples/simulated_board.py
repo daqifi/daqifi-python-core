@@ -92,9 +92,9 @@ class SimulatedBoard:
         name, _, value = line.partition(" ")
         name = name.upper()
         if name == "*IDN?":
-            self._send("DAQiFi,Nq1,0000000000000000,3.10.0")
+            self._send("DAQiFi,Nq1,1234567890123456,3.10.0")
         elif name == "*IDN?;:STATUS:OPERATION:CONDITION?":
-            self._send(f"DAQiFi,Nq1,0000000000000000,3.10.0;{16 if self._rate else 0}")
+            self._send(f"DAQiFi,Nq1,1234567890123456,3.10.0;{16 if self._rate else 0}")
         elif name == "SYSTEM:STREAM:STOP":
             self._rate = 0
         elif name == "SYSTEM:STREAM:INTERFACE?":
