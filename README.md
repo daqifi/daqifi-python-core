@@ -291,8 +291,13 @@ waits in host memory. If the callback falls so far behind that 64 MiB are
 waiting, newer data is dropped until it catches up: `stream.dropped_bytes`
 counts it and a warning is logged. A JSON or CSV stream then skips to the
 next whole record; a protobuf stream ends with an error, because its frames
-cannot be resynchronised reliably. `stop()` sends STOP first, then delivers
-the whole records that had already arrived (for up to 1 s).
+cannot be resynchronised reliably.
+
+`stop()` sends STOP first, then keeps delivering the whole records that had
+already arrived, for up to `drain_timeout` seconds (default 5;
+`stream.stop(drain_timeout=0)` discards them at once). Whatever is left is
+counted in `stream.stop_discarded_records` and `stream.stop_discarded_bytes`
+and logged once as a warning.
 
 ### CSV Export
 

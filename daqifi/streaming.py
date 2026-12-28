@@ -65,13 +65,17 @@ class StreamState(Enum):
 # samples are waiting (#192).
 _IDLE_POLL_SECONDS = 0.001
 
-#: How long stop() waits for the callback worker to end.
+#: How long stop() waits for the callback worker beyond its drain: the
+#: callback running when stop() came may still have to return.
 _STOP_JOIN_TIMEOUT_S = 2.0
-#: How long the callback worker may spend, once stop() has asked it to end,
-#: delivering whole records that already reached the host (pc#328). Kept
-#: well under _STOP_JOIN_TIMEOUT_S so a slow callback cannot make stop()
-#: wait out the join; what is still buffered then is dropped and logged.
-_STOP_DRAIN_BUDGET_S = 1.0
+#: stop()'s default ``drain_timeout`` (pc#328): how long the callback keeps
+#: receiving the whole records that already reached the host. Measured on a
+#: Nyquist NQ1: a callback at ~80 % duty was 2.4 s behind at stop().
+_STOP_DRAIN_DEFAULT_S = 5.0
+#: How long the worker may spend counting the records it discards at stop()
+#: (it parses them without delivering); past it the record count is unknown
+#: and only the bytes are reported.
+_DISCARD_COUNT_BUDGET_S = 0.5
 
 
 #: How long stop() waits for the port reader (pc#328) to end: several of its
@@ -114,6 +118,8 @@ class _PortReader:
         self._stop = threading.Event()
         self._error: Optional[BaseException] = None
         self.dropped_bytes = 0
+        #: time.perf_counter() when its latest read returned (stop() timing).
+        self.last_read_end: Optional[float] = None
         self._thread = threading.Thread(
             target=self._run, name="daqifi-port-reader", daemon=True)
 
@@ -148,6 +154,7 @@ class _PortReader:
             except Exception as e:                    # noqa: BLE001
                 self._error = e      # raised to the worker by raise_if_failed
                 return
+            self.last_read_end = time.perf_counter()
             if data:
                 self._put(bytes(data))
             else:
@@ -220,12 +227,14 @@ class _SessionStop(threading.Event):
     records already buffered before it ends: True when stop() came from
     another thread, False when the callback itself called stop() (the
     caller stopped after the sample it had; as before, nothing more
-    follows). ``returned`` is set when stop() stops waiting for the worker,
-    and no callback starts after it."""
+    follows). ``drain_timeout`` is how long that delivery may take.
+    ``returned`` is set when stop() stops waiting for the worker, and no
+    callback starts after it."""
 
     def __init__(self):
         super().__init__()
         self.drain = True
+        self.drain_timeout = _STOP_DRAIN_DEFAULT_S
         self.returned = threading.Event()
 
 # The device's timestamp tick counter is an unsigned 32-bit value.
@@ -600,6 +609,13 @@ class StreamManager:
         # Set by the callback worker while it delivers what is buffered after
         # stop(): the readers then parse only, never read the port.
         self._drain_only = False
+        # What the last stop() discarded (pc#328): see the properties.
+        self._stop_discarded_bytes = 0
+        self._stop_discarded_records: Optional[int] = 0
+        # time.perf_counter() marks of the last stop(), for diagnosing what
+        # a stop() costs: called, reader_last_read, reader_joined,
+        # stop_sent, stop_replied, worker_joined. Not a public interface.
+        self._stop_timing: Dict[str, Optional[float]] = {}
         # Whether the device has been sent START and not yet STOP: stop()
         # must still send STOP after a callback error moved the state to
         # ERROR, or the board keeps streaming.
@@ -699,6 +715,22 @@ class StreamManager:
         reader = self._reader
         return reader.dropped_bytes if reader is not None else 0
 
+    @property
+    def stop_discarded_bytes(self) -> int:
+        """Bytes that had reached the host but were discarded at the last
+        stop() of a callback session, because its ``drain_timeout`` ran out
+        or was 0, or because the callback itself called stop() (pc#328).
+        Logged once as a WARNING when above 0. Set by the worker as it ends,
+        so read it after stop() returns; reset by start()."""
+        return self._stop_discarded_bytes
+
+    @property
+    def stop_discarded_records(self) -> Optional[int]:
+        """Whole records (samples) among :attr:`stop_discarded_bytes`;
+        ``None`` when counting them took too long and only the bytes are
+        known. A partial record left at the end counts in the bytes only."""
+        return self._stop_discarded_records
+
     def start(self, callback: Optional[Callable[[Sample], None]] = None):
         """
         Start streaming.
@@ -744,6 +776,9 @@ class StreamManager:
         # now) keeps its own, already-set event and never reads again.
         self._stop_event = _SessionStop()
         self._drain_only = False
+        self._stop_discarded_bytes = 0
+        self._stop_discarded_records = 0
+        self._stop_timing = {}
         self._reader = None
         self._text_resync = False
         self._buffer.clear()
@@ -1030,22 +1065,41 @@ class StreamManager:
                 return True
         return False
 
-    def stop(self):
+    def stop(self, drain_timeout: Optional[float] = None):
         """
         Stop streaming.
 
         With a callback, the port reader ends and STOP is sent first; then
-        a stop() from another thread lets the callback receive the whole
-        records that had reached the host (for at most
-        ``_STOP_DRAIN_BUDGET_S``; what is left is dropped and logged). No
+        the callback keeps receiving the whole records that had already
+        reached the host, for up to ``drain_timeout`` seconds. What is left
+        after that is discarded, counted in :attr:`stop_discarded_bytes` and
+        :attr:`stop_discarded_records`, and logged once as a WARNING. No
         callback starts after stop() returns. A stop() called from inside
-        the callback delivers nothing more.
+        the callback delivers nothing more (what was buffered is counted).
+
+        Args:
+            drain_timeout: Seconds the callback may spend on what had
+                arrived, default 5 (``_STOP_DRAIN_DEFAULT_S``); 0 delivers
+                nothing more. stop() waits up to this plus 2 s for the
+                callback worker. Ignored without a callback.
+
+        Raises:
+            ValueError: If ``drain_timeout`` is negative or not a number.
 
         Example:
-            stream.start()
+            stream.start(callback=on_sample)
             time.sleep(10)
-            stream.stop()
+            stream.stop()                    # up to 5 s for the backlog
+            stream.stop(drain_timeout=0)     # or: discard it at once
         """
+        if drain_timeout is None:
+            drain_timeout = _STOP_DRAIN_DEFAULT_S
+        if (isinstance(drain_timeout, bool)
+                or not isinstance(drain_timeout, (int, float))
+                or not drain_timeout >= 0 or math.isinf(drain_timeout)):
+            raise ValueError(
+                f"drain_timeout must be a finite number of seconds >= 0, "
+                f"got {drain_timeout!r}")
         # The device may be recording to the SD card, which changes what is
         # on it, so a cached listing length is stale. Fired before the state
         # check below, so a redundant call still invalidates.
@@ -1061,12 +1115,17 @@ class StreamManager:
         # then delivers what was read (host memory only) and ends. A stop()
         # from the callback (this is the worker) asks for no drain: that
         # caller stopped after the sample in hand, and gets no more.
+        timing = {"called": time.perf_counter()}
+        self._stop_timing = timing
         session = self._stop_event
         thread = self._thread
         reader = self._reader
         session.drain = thread is None or thread is not threading.current_thread()
+        session.drain_timeout = float(drain_timeout)
         if reader is not None:
             reader.stop(_READER_JOIN_TIMEOUT_S)
+            timing["reader_joined"] = time.perf_counter()
+            timing["reader_last_read"] = reader.last_read_end
             if reader.is_alive():
                 _LOGGER.warning("The stream's port reader did not end within "
                                 "%.1f s", _READER_JOIN_TIMEOUT_S)
@@ -1074,7 +1133,9 @@ class StreamManager:
         stop_error: Optional[Exception] = None
         try:
             # Send SCPI command to stop streaming
+            timing["stop_sent"] = time.perf_counter()
             self._comm.send_command(scpi.Streaming.STOP)
+            timing["stop_replied"] = time.perf_counter()
             self._device_streaming = False
             self._state = StreamState.STOPPED
         except Exception as e:
@@ -1087,8 +1148,12 @@ class StreamManager:
         # still alive after the join keeps its reference, so start() can
         # refuse to run a second one beside it.
         if thread is not None and thread is not threading.current_thread():
+            # The drain plus time for the callback in hand to return: the
+            # join must not cut the drain short.
+            join_s = _STOP_JOIN_TIMEOUT_S + (
+                session.drain_timeout if session.drain else 0.0)
             try:
-                thread.join(timeout=_STOP_JOIN_TIMEOUT_S)
+                thread.join(timeout=join_s)
             except RuntimeError:
                 # Not started, or still bootstrapping after an interrupted
                 # start(): nothing to wait for, and it won't read (its
@@ -1097,6 +1162,7 @@ class StreamManager:
         # From here no callback starts, even from a worker the join gave up
         # on (it may still be inside a slow callback).
         session.returned.set()
+        timing["worker_joined"] = time.perf_counter()
         if thread is not None and not thread.is_alive():
             self._thread = None
 
@@ -1777,7 +1843,7 @@ class StreamManager:
                 if reader is not None:
                     reader.stop(0)   # nobody parses any more; signal only
                 return  # no drain either: no callback after an error
-        if stop_event.is_set() and getattr(stop_event, "drain", False):
+        if stop_event.is_set():
             self._drain_after_stop(stop_event)
 
     def _deliver(self, sample: Sample) -> None:
@@ -1792,44 +1858,93 @@ class StreamManager:
         """Deliver what had reached the host when stop() asked the worker
         to end, without reading the port again (pc#328): the port reader's
         queue, decoded protobuf samples, whole text records and whole
-        protobuf frames. Without this, a stop() dropped them -- about 50-70
-        ms of samples on Windows, where one read brings in up to 64 KiB. A
-        partial record is dropped, as before. Bounded by
-        _STOP_DRAIN_BUDGET_S and by stop() returning; whatever is left then
-        is dropped and logged."""
-        deadline = time.monotonic() + _STOP_DRAIN_BUDGET_S
+        protobuf frames. Bounded by the session's ``drain_timeout`` (0 when
+        the callback itself called stop()) and by stop() returning. Whatever
+        is left then is discarded: counted in ``stop_discarded_bytes`` /
+        ``stop_discarded_records`` and logged once."""
+        drain = getattr(stop_event, "drain", False)
+        budget = getattr(stop_event, "drain_timeout", _STOP_DRAIN_DEFAULT_S)
+        deadline = time.monotonic() + (budget if drain else 0.0)
         returned = getattr(stop_event, "returned", None)
         delivered = 0
         why = None
         self._drain_only = True
         try:
-            while True:
+            if not drain:
+                why = "the callback called stop()"
+            while why is None:
                 if returned is not None and returned.is_set():
                     why = "stop() had returned"
                     break
                 if time.monotonic() >= deadline:
-                    why = "the %.1f s drain budget ran out" % _STOP_DRAIN_BUDGET_S
+                    why = ("drain_timeout was 0" if budget <= 0 else
+                           "drain_timeout (%.1f s) ran out" % budget)
                     break
                 sample = self._poll_sample()
                 if sample is _SKIPPED:
                     continue
                 if sample is None:
-                    return  # every whole buffered record was delivered
+                    break  # every whole buffered record was delivered
                 self._deliver(sample)
                 delivered += 1
         except Exception:
             _LOGGER.exception("Streaming error while delivering the samples "
                               "buffered at stop()")
             why = "of that error"
+        try:
+            self._count_discarded(delivered, why)
         finally:
             self._drain_only = False
+
+    def _count_discarded(self, delivered: int, why: Optional[str]) -> None:
+        """Count, then drop, everything still buffered at the end of a
+        session: bytes as they sit (the port reader's queue, the text and
+        protobuf buffers), records by parsing them without delivering, for
+        at most _DISCARD_COUNT_BUDGET_S. Logs once when anything is left."""
+        reader = self._reader
+        nbytes = ((reader.queued_bytes if reader is not None else 0)
+                  # (a record's trailing line end is not data)
+                  + len(self._read_buffer.strip().encode("utf-8", "ignore"))
+                  + len(self._pb_buffer))
+        pending = len(self._pending_pb_samples)
+        if nbytes == 0 and pending == 0:
+            return
+        records: Optional[int] = 0
+        deadline = time.monotonic() + _DISCARD_COUNT_BUDGET_S
+        try:
+            while True:
+                if time.monotonic() >= deadline:
+                    records = None
+                    break
+                sample = self._poll_sample()
+                if sample is _SKIPPED:
+                    continue
+                if sample is None:
+                    break
+                records += 1
+        except Exception:                             # noqa: BLE001
+            records = None   # unparseable leftovers: the bytes still count
+        while reader is not None and reader.queued_bytes:
+            reader.take()                             # release the rest
+        self._read_buffer = ""
+        self._pb_buffer.clear()
+        self._pending_pb_samples.clear()
+        self._stop_discarded_bytes = nbytes
+        self._stop_discarded_records = records
+        if why is None:
+            # Only a partial record was left (the drain delivered every
+            # whole one): the rest of it never arrived. Not worth a warning.
+            if not records:
+                _LOGGER.debug("stop(): %d bytes of a partial record were "
+                              "left", nbytes)
+                return
+            why = "of an unknown reason"
         _LOGGER.warning(
-            "stop(): delivered %d buffered samples, then dropped the rest "
-            "because %s: %d decoded samples, %d bytes of text, %d bytes of "
-            "protobuf, %d bytes queued from the port", delivered, why,
-            len(self._pending_pb_samples), len(self._read_buffer),
-            len(self._pb_buffer),
-            self._reader.queued_bytes if self._reader is not None else 0)
+            "stop(): delivered %d buffered samples, then discarded %s "
+            "samples (%d bytes) because %s; see "
+            "StreamManager.stop_discarded_bytes / stop_discarded_records",
+            delivered, "an unknown number of" if records is None else records,
+            nbytes, why)
 
     def _dispatch_per_channel(self, sample: Sample) -> None:
         """Fan a multi-channel :class:`Sample` out to per-channel handlers
@@ -1894,8 +2009,10 @@ class StreamManager:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """Context manager exit"""
-        self.stop()
+        """Context manager exit. Leaving on an exception (KeyboardInterrupt
+        included) discards the backlog at once instead of delivering it for
+        up to 5 s; it is still counted and logged."""
+        self.stop(drain_timeout=0 if exc_type is not None else None)
 
     def __repr__(self) -> str:
         return (f"StreamManager(channels={self._channels}, "
@@ -1955,15 +2072,33 @@ class AsyncStreamManager:
         be told (#308)."""
         return self._stream.short_frames_dropped
 
+    @property
+    def dropped_bytes(self) -> int:
+        """See :attr:`StreamManager.dropped_bytes`."""
+        return self._stream.dropped_bytes
+
+    @property
+    def stop_discarded_bytes(self) -> int:
+        """See :attr:`StreamManager.stop_discarded_bytes`."""
+        return self._stream.stop_discarded_bytes
+
+    @property
+    def stop_discarded_records(self) -> Optional[int]:
+        """See :attr:`StreamManager.stop_discarded_records`."""
+        return self._stream.stop_discarded_records
+
     async def start(self):
         """Start streaming (async)"""
         import asyncio
         await asyncio.get_event_loop().run_in_executor(None, self._stream.start)
 
-    async def stop(self):
-        """Stop streaming (async)"""
+    async def stop(self, drain_timeout: Optional[float] = None):
+        """Stop streaming (async); ``drain_timeout`` as in
+        :meth:`StreamManager.stop`."""
         import asyncio
-        await asyncio.get_event_loop().run_in_executor(None, self._stream.stop)
+        import functools
+        await asyncio.get_event_loop().run_in_executor(
+            None, functools.partial(self._stream.stop, drain_timeout))
 
     async def read(self, num_samples: int = 1, timeout: Optional[float] = None) -> List[Sample]:
         """
@@ -1994,8 +2129,9 @@ class AsyncStreamManager:
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """Async context manager exit"""
-        await self.stop()
+        """Async context manager exit; on an exception the backlog is
+        discarded at once, as in :meth:`StreamManager.__exit__`."""
+        await self.stop(drain_timeout=0 if exc_type is not None else None)
 
     def __aiter__(self):
         """Async iterator"""

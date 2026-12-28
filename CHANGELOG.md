@@ -52,10 +52,16 @@ aims to follow [Semantic Versioning](https://semver.org/).
   CSV stream skips to the next whole record (a protobuf stream ends with an
   error: its frames cannot be resynchronised reliably). `stop()` now ends the
   reader, sends STOP, then delivers the whole records that had already reached
-  the host (at most 1 s; anything left then is dropped and logged). Before,
-  a callback stream lost the last 50-70 ms of samples at every stop: on a
-  Nyquist NQ1, 54-215 records per stream, against 2-9 before. A `stop()` from
-  inside the callback delivers nothing more, as before.
+  the host, for up to the new `drain_timeout` argument (default 5 s; 0
+  discards them at once). What is left is counted in the new
+  `StreamManager.stop_discarded_records` and `stop_discarded_bytes` and logged
+  once as a warning. Before, a callback stream lost the last 50-70 ms of
+  samples at every stop (on a Nyquist NQ1, 54-215 records per stream, against
+  2-9 before), and a callback slower than the stream lost its whole backlog
+  (up to 2.4 s at ~80 % callback duty) without a count. A `stop()` from inside
+  the callback delivers nothing more, as before; what was buffered is now
+  counted and logged. Leaving a `with` block on an exception discards the
+  backlog at once instead of waiting for it.
 - **`apply_network_configuration()` sends `SYSTem:COMMunicate:LAN:ENAbled 1`
   right before `LAN:APPLY` (#321)**, as `update_network_configuration()` and
   daqifi-core already do. Over USB an SD operation sends `ENAbled 0` and

@@ -377,7 +377,7 @@ def _until(cond, timeout=5.0):
 
 def _drop_logs(caplog):
     return [r.getMessage() for r in caplog.records
-            if "dropped the rest" in r.getMessage()]
+            if "then discarded" in r.getMessage()]
 
 
 @_FMTS
@@ -415,8 +415,9 @@ def test_stop_delivers_the_records_already_read(windows, fmt, caplog):
 
 @_FMTS
 def test_a_stop_from_the_callback_delivers_nothing_more(windows, fmt, caplog):
-    """A callback that stops after a sample gets no more, as before pc#328,
-    and nothing is logged as dropped: that caller asked for no more."""
+    """A callback that stops after a sample gets no more, as before pc#328.
+    What was already buffered is discarded, and since r5 counted and logged
+    once like any discard at stop() (it used to vanish silently)."""
     fake = _WinFakeSerial(on_start=_records(fmt), start_delay_s=_AFTER_START_S)
     sm = _st._manager(fake, channels=[0], sample_rate=10, format=fmt)
     seen, done = [], threading.Event()
@@ -435,16 +436,19 @@ def test_a_stop_from_the_callback_delivers_nothing_more(windows, fmt, caplog):
         assert not worker.is_alive()
     time.sleep(0.1)
     assert len(seen) == 1
-    assert not _drop_logs(caplog)
+    assert sm.stop_discarded_records == _N - 1
+    # protobuf decodes a whole read at once: the rest waits as samples
+    assert (sm.stop_discarded_bytes == 0) if fmt == 0 else (sm.stop_discarded_bytes > 0)
+    logs = _drop_logs(caplog)
+    assert len(logs) == 1 and "the callback called stop()" in logs[0], logs
     assert not sm._reader.is_alive()      # the reader ended with it
 
 
 def test_a_slow_callback_cannot_hold_stop_and_the_drop_is_logged(
-        windows, monkeypatch, caplog):
-    """The drain is bounded: with a callback slower than the budget allows,
-    stop() returns after about the budget, not the 2 s join; no callback
-    starts after it returns; and what was left is logged with its size."""
-    monkeypatch.setattr(streaming, "_STOP_DRAIN_BUDGET_S", 0.3)
+        windows, caplog):
+    """The drain is bounded by drain_timeout: with a callback slower than
+    it allows, stop() returns after about drain_timeout; no callback starts
+    after it returns; and what was left is counted exactly and logged."""
     fake = _WinFakeSerial(on_start=_records(1), start_delay_s=_AFTER_START_S)
     sm = _st._manager(fake, channels=[0], sample_rate=10, format=1)
     seen, first = [], threading.Event()
@@ -460,7 +464,7 @@ def test_a_slow_callback_cannot_hold_stop_and_the_drop_is_logged(
     sm.start(callback=cb)
     assert first.wait(5.0)
     t0 = time.monotonic()
-    sm.stop()
+    sm.stop(drain_timeout=0.3)
     took = time.monotonic() - t0
     at_return = len(seen)
     time.sleep(0.4)
@@ -469,8 +473,11 @@ def test_a_slow_callback_cannot_hold_stop_and_the_drop_is_logged(
     assert 2 <= at_return < _N
     assert sm._thread is None
     logs = _drop_logs(caplog)
-    assert len(logs) == 1 and "drain budget" in logs[0], logs
+    assert len(logs) == 1 and "drain_timeout (0.3 s) ran out" in logs[0], logs
     assert "%d buffered samples" % (at_return - 1) in logs[0], logs
+    # Exact: every record was either delivered or counted as discarded.
+    assert at_return + sm.stop_discarded_records == _N
+    assert ("discarded %d samples" % sm.stop_discarded_records) in logs[0]
 
 
 def test_no_callback_after_the_callback_raised(windows):
@@ -730,3 +737,143 @@ def test_a_read_error_ends_the_stream_and_no_thread_outlives_stop(windows):
     assert not any(t.name == "daqifi-port-reader" and t.is_alive()
                    for t in threading.enumerate())
 
+
+
+# ------------------------------- pc#328 r5: stop(drain_timeout) and counting
+
+def _slow_stream(fmt, n, per_callback_s):
+    """A stream whose callback is slower than the data: after the first
+    record it takes ``per_callback_s`` each, so a backlog builds at once."""
+    fake = _WinFakeSerial(on_start=_records(fmt, n=n), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=fmt)
+    seen, first = [], threading.Event()
+
+    def cb(sample):
+        seen.append(sample)
+        if len(seen) == 1:
+            first.set()
+            assert _until(sm._stop_event.is_set)
+        else:
+            time.sleep(per_callback_s)
+
+    sm.start(callback=cb)
+    assert first.wait(5.0)
+    return sm, seen
+
+
+def test_the_default_drain_delivers_a_backlog_longer_than_the_old_join(windows, caplog):
+    """r4 on the board: up to 2.4 s of samples had reached the PC and were
+    dropped at stop(). By default (5 s) a 2.5 s backlog is delivered whole,
+    and the join is not the old 2 s that would cut it short."""
+    n = 250
+    sm, seen = _slow_stream(1, n, 0.01)
+    t0 = time.monotonic()
+    sm.stop()
+    took = time.monotonic() - t0
+    assert len(seen) == n, (len(seen), took)
+    assert 2.2 < took < 5.0, took
+    assert sm.stop_discarded_bytes == 0 and sm.stop_discarded_records == 0
+    assert not _drop_logs(caplog)
+
+
+def test_drain_timeout_0_delivers_nothing_more_and_counts_it(windows, caplog):
+    sm, seen = _slow_stream(2, _N, 0.01)
+    t0 = time.monotonic()
+    sm.stop(drain_timeout=0)
+    took = time.monotonic() - t0
+    time.sleep(0.2)
+    assert len(seen) == 1 and took < 1.0, (len(seen), took)
+    assert sm.stop_discarded_records == _N - 1
+    # exactly records 1001..1059, the last line end aside
+    assert sm.stop_discarded_bytes == len("\n".join(
+        "%d,2048" % (1000 + i) for i in range(1, _N)))
+    logs = _drop_logs(caplog)
+    assert len(logs) == 1 and "drain_timeout was 0" in logs[0], logs
+
+
+@pytest.mark.parametrize("bad", [-1, -0.001, float("nan"), float("inf"), "1", True, None.__class__])
+def test_drain_timeout_must_be_a_finite_non_negative_number(bad):
+    fake = _WinFakeSerial()
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=1)
+    with pytest.raises(ValueError, match="drain_timeout"):
+        sm.stop(drain_timeout=bad)
+    assert not any("STOP" in w.upper() for w in fake.writes)   # refused first
+
+
+def test_the_record_count_is_unknown_when_counting_takes_too_long(windows, monkeypatch, caplog):
+    monkeypatch.setattr(streaming, "_DISCARD_COUNT_BUDGET_S", 0.0)
+    sm, seen = _slow_stream(1, _N, 0.01)
+    sm.stop(drain_timeout=0)
+    assert sm.stop_discarded_records is None and sm.stop_discarded_bytes > 0
+    logs = _drop_logs(caplog)
+    assert len(logs) == 1 and "an unknown number of samples" in logs[0], logs
+
+
+def test_a_partial_record_alone_is_counted_but_not_warned(caplog):
+    fake = _WinFakeSerial()
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=1)
+    sm._read_buffer = '{"ts":1001,"ai":[{"ch":0,"val":20'
+    session = streaming._SessionStop()
+    session.set()
+    sm._drain_after_stop(session)
+    assert sm.stop_discarded_bytes == len('{"ts":1001,"ai":[{"ch":0,"val":20')
+    assert sm.stop_discarded_records == 0
+    assert sm._read_buffer == "" and not _drop_logs(caplog)
+
+
+def test_start_resets_the_discard_counters(windows):
+    sm, seen = _slow_stream(1, _N, 0.0)
+    sm.stop(drain_timeout=0)
+    assert sm.stop_discarded_records == _N - 1
+    sm.start(callback=lambda s: None)
+    assert sm.stop_discarded_bytes == 0 and sm.stop_discarded_records == 0
+    assert sm._stop_timing == {}
+    sm.stop()
+
+
+def test_stop_records_when_each_of_its_steps_happened(windows):
+    """For the board script (pc#328 r5): when stop() was called, when the
+    reader's last read returned, when it was joined, when STOP went out and
+    when its reply was read, when the worker was joined -- in that order."""
+    sm, seen = _slow_stream(1, _N, 0.0)
+    sm.stop()
+    t = sm._stop_timing
+    order = ["called", "reader_joined", "stop_sent", "stop_replied", "worker_joined"]
+    assert all(t.get(k) is not None for k in order), t
+    assert [t[k] for k in order] == sorted(t[k] for k in order), t
+    assert t["reader_last_read"] is not None and t["reader_last_read"] <= t["reader_joined"]
+
+
+@pytest.mark.parametrize("raised", [False, True], ids=["normal", "exception"])
+def test_the_context_managers_drain_except_when_leaving_on_an_exception(monkeypatch, raised):
+    """Internal callers: leaving a with block on an exception (Ctrl-C
+    included) must not wait up to 5 s for a backlog; a normal exit keeps the
+    default. Same for the async manager, which also passes drain_timeout."""
+    import asyncio
+    calls = []
+    monkeypatch.setattr(streaming.StreamManager, "start", lambda self, callback=None: None)
+    monkeypatch.setattr(streaming.StreamManager, "stop",
+                        lambda self, drain_timeout=None: calls.append(drain_timeout))
+    fake = _WinFakeSerial()
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=1)
+    try:
+        with sm:
+            if raised:
+                raise KeyboardInterrupt
+    except KeyboardInterrupt:
+        pass
+    am = streaming.AsyncStreamManager.__new__(streaming.AsyncStreamManager)
+    am._stream = sm
+
+    async def run():
+        try:
+            async with am:
+                if raised:
+                    raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        await am.stop(drain_timeout=1.5)
+
+    asyncio.run(run())
+    want = 0 if raised else None
+    assert calls == [want, want, 1.5], calls
