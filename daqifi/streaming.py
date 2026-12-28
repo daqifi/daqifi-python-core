@@ -147,10 +147,8 @@ class _PortReader:
         until a read that started at least ``settle_s`` after this call has
         returned, so what reached the port in that time is queued too
         (pc#328 r6). A read error still ends it at once."""
-        if settle_s > 0 and not self._stop.is_set():
+        if settle_s > 0:
             # Published before the flag: the reader reads it after seeing it.
-            # Only on the first request: a reader already told to stop (an
-            # interrupted start's) never reads again (pc#328 r5).
             self._settle_until = time.perf_counter() + settle_s
         self._stop.set()
         thread = self._thread
@@ -181,7 +179,10 @@ class _PortReader:
         while True:
             if self._stop.is_set():
                 until = self._settle_until
-                if until is None or (started is not None and started >= until):
+                # A reader that never read (an interrupted start's, bootstrapping
+                # late) does not start now: it could take a later session's
+                # bytes (pc#328 r5).
+                if until is None or started is None or started >= until:
                     return
             started = time.perf_counter()
             try:
@@ -1319,7 +1320,9 @@ class StreamManager:
         Read every sample that arrives during ``duration`` seconds.
 
         Returns after ``duration`` seconds whether or not the device sent
-        anything (a stalled stream gives an empty buffer, never a hang).
+        anything (a stalled stream gives an empty buffer, never a hang). A
+        sample that a read ending after the window brought in (on Windows a
+        read can end up to 50 ms late) goes to the stream's buffer only.
 
         Args:
             duration: Duration in seconds
@@ -1341,7 +1344,8 @@ class StreamManager:
             if sample is _SKIPPED:
                 continue
             if sample is not None:
-                collected.add_sample(sample)
+                if time.monotonic() < deadline:  # a read ending late (Windows: 50 ms) is not in it
+                    collected.add_sample(sample)
                 self._buffer.add_sample(sample)
                 self._dispatch_per_channel(sample)
             else:

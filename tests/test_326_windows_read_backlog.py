@@ -1162,3 +1162,297 @@ def test_stop_reports_the_port_error_its_reader_ended_on(windows, caplog):
     msgs = [r.getMessage() for r in caplog.records]
     assert any("failed while stop() was reading the last records" in m
                and "the port went away" in m for m in msgs), msgs
+
+
+# ------------------------------------------ pc#328 r6: one test per r5 finding
+# Each was red at 82acd875 (r5's head); r5's finding number is in the name.
+
+class _BlockingWinPort(_Recording):
+    """A Windows pyserial port: read(n) waits up to its timeout (50 ms) for n
+    bytes and returns what arrived by then, as the driver does."""
+    __module__ = "serial.serialwin32"
+
+    def __init__(self, data=b""):
+        self._init_recording()
+        self.data = bytearray(data)
+        self.lock = threading.Lock()
+
+    def feed_later(self, delay_s, data):
+        def add():
+            with self.lock:
+                self.data += data
+        threading.Timer(delay_s, add).start()
+
+    @property
+    def in_waiting(self):
+        with self.lock:
+            return len(self.data)
+
+    def read(self, n=1):
+        self._record(n, len(self.data))
+        end = time.monotonic() + self._timeout
+        while time.monotonic() < end and len(self.data) < n:
+            time.sleep(0.002)
+        with self.lock:
+            out = bytes(self.data[:n])
+            del self.data[:n]
+        return out
+
+
+class _QueuedScripted:
+    """_ScriptedReader whose queued_bytes is what take() has yet to serve."""
+
+    def __init__(self, items):
+        self.items = list(items)
+        self.dropped_bytes = 0
+
+    @property
+    def queued_bytes(self):
+        return sum(len(d) for _g, d in self.items)
+
+    def take(self, limit=None):
+        return self.items.pop(0) if self.items else (False, b"")
+
+    def raise_if_failed(self):
+        pass
+
+    def stop(self, timeout, settle_s=0.0):
+        pass
+
+
+def _ts(samples):
+    return [round(s.timestamp * 1000) for s in samples]
+
+
+def test_r5_0_a_late_worker_of_a_stopped_session_leaves_the_next_one_alone(windows):
+    """A worker whose bootstrap resumes only after its session was stopped
+    and a new one started must not drain or discard the new session's
+    records (r5 #0: the new session lost all five)."""
+    fake = _WinFakeSerial()
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+    old = sm._stop_event
+    old.set()                                   # stop() signalled it
+    fake.on_start = _records(2, n=5)
+    sm.start()                                  # blocking; START seeds 5 records
+    late = threading.Thread(target=sm._streaming_thread, args=(old,))
+    late.start()
+    late.join(5.0)
+    assert _ts(sm.read(5, timeout=1.0)) == [1000, 1001, 1002, 1003, 1004]
+    assert sm.stop_discarded_records == 0
+    sm.stop()
+
+
+def test_r5_1_a_reader_stopped_before_it_ever_read_never_reads(windows):
+    """r5 #1: stop() with a settle time before the reader's thread ran: a
+    late bootstrap then read the port (taking a later session's bytes)."""
+    port = _Port(b"1000,2048\n")
+    reader = streaming._PortReader(port)
+    reader.stop(0.5, settle_s=0.02)
+    time.sleep(0.05)                            # the settle time has passed
+    reader.start()
+    reader._thread.join(2.0)
+    assert not reader.is_alive() and port.reads == [] and reader.queued_bytes == 0
+
+
+def test_r5_2_drain_timeout_0_ends_delivery_when_stop_is_called(windows, monkeypatch):
+    """r5 #2: with drain_timeout=0 the callback went on for STOP's whole
+    round trip. Now at most the one sample already being handed over."""
+    fake = _WinFakeSerial(on_start=_records(2, n=3000), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+    starts, first = [], threading.Event()
+
+    def cb(sample):
+        starts.append(time.monotonic())
+        first.set()
+        time.sleep(0.001)
+
+    sm.start(callback=cb)
+    assert first.wait(5.0)
+    real = sm._comm.send_command
+
+    def slow_stop(cmd, *a, **k):
+        time.sleep(0.3)
+        return real(cmd, *a, **k)
+
+    monkeypatch.setattr(sm._comm, "send_command", slow_stop)
+    called = time.monotonic()
+    sm.stop(drain_timeout=0)
+    assert len([t for t in starts if t > called]) <= 1, len(starts)
+
+
+def test_r5_3_a_stop_from_the_callback_during_the_drain_ends_it(windows, caplog):
+    """r5 #3: the drain went on after the callback itself called stop()."""
+    fake = _WinFakeSerial(on_start=_records(2, n=_N), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+    seen, first = [], threading.Event()
+
+    def cb(sample):
+        seen.append(sample)
+        if len(seen) == 1:
+            first.set()
+            assert _until(sm._stop_event.is_set)
+        elif len(seen) == 5:
+            sm.stop()
+
+    sm.start(callback=cb)
+    assert first.wait(5.0)
+    sm.stop()
+    assert len(seen) == 5
+    assert sm.stop_discarded_records == _N - 5
+    logs = _drop_logs(caplog)
+    assert len(logs) == 1 and "the callback called stop()" in logs[0], logs
+
+
+def test_r5_5_the_drain_deadline_counts_from_stops_reply(windows):
+    """r5 #5: a callback still running when STOP was answered pushed the
+    drain's deadline back by its own duration."""
+    fake = _WinFakeSerial(on_start=_records(2, n=200), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+    seen, first = [], threading.Event()
+
+    def cb(sample):
+        seen.append(sample)
+        if len(seen) == 1:
+            first.set()
+            assert _until(sm._stop_event.is_set)   # set once STOP is answered
+            time.sleep(0.8)                         # longer than drain_timeout
+        else:
+            time.sleep(0.005)
+
+    sm.start(callback=cb)
+    assert first.wait(5.0)
+    sm.stop(drain_timeout=0.5)
+    assert len(seen) == 1, len(seen)
+
+
+def test_r5_6_an_interrupt_while_the_reader_ends_still_ends_the_worker(windows, monkeypatch):
+    """r5 #6: an interrupt inside the reader's join left the worker's event
+    unset, so the worker polled an unread port forever."""
+    fake = _WinFakeSerial(on_start=_records(2), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+    first = threading.Event()
+    sm.start(callback=lambda s: first.set())
+    assert first.wait(5.0)
+    worker, reader = sm._thread, sm._reader
+    real, calls = reader.stop, []
+
+    def interrupted(*a, **k):
+        calls.append(a)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real(*a, **k)
+
+    monkeypatch.setattr(reader, "stop", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        sm.stop()
+    assert sm._stop_event.is_set()
+    assert _until(lambda: not worker.is_alive())
+    sm.stop()
+    assert sm._state == streaming.StreamState.STOPPED
+
+
+def test_r5_7_read_takes_what_one_windows_read_brought_before_timing_out(windows):
+    """r5 #7: one 50 ms read brought both records, and read() raised
+    TimeoutError with the second already buffered."""
+    port = _BlockingWinPort(_CSV_HEAD + b"1000,2048\n1001,2049\n")
+    sm = _st._manager(port, channels=[0], sample_rate=10, format=2)
+    sm._state = streaming.StreamState.RUNNING
+    assert _ts(sm.read(2, timeout=0.01)) == [1000, 1001]
+
+
+def test_r5_7_read_all_leaves_out_a_sample_read_after_its_window(windows):
+    """r5 #7: read_all(0.01) returned a record that arrived 30 ms after the
+    call. It is kept in the stream's buffer, not in the window's result."""
+    port = _BlockingWinPort()
+    port.feed_later(0.03, b"1000,2048\n")
+    sm = _st._manager(port, channels=[0], sample_rate=10, format=2)
+    sm._state = streaming.StreamState.RUNNING
+    sm._read_buffer = _CSV_HEAD.decode()        # the header came earlier
+    assert len(sm.read_all(0.01)) == 0
+    assert _ts(sm._buffer) == [1000]
+
+
+def test_r5_8_the_binary_sd_read_refuses_data_after_its_deadline(windows):
+    """r5 #8: with timeout=0.01 a marker arriving 30 ms later was accepted
+    (the 50 ms read returned it and the deadline was not checked again)."""
+    port = _BlockingWinPort()
+    port.feed_later(0.03, b"abc" + END_OF_FILE_MARKER)
+    dev = object.__new__(NyquistDevice)
+    dev._comm = types.SimpleNamespace(_serial=port)
+    assert END_OF_FILE_MARKER not in dev._read_sd_response(0.01, False, echo=b"")
+
+
+def test_r5_9_a_partial_record_before_a_gap_does_not_end_the_drain():
+    """r5 #9: the drain took a partial chunk, found no whole record, and
+    ended with whole records still queued behind the gap."""
+    fake = _WinFakeSerial()
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2,
+                      integer_units="raw")
+    reader = _QueuedScripted([(False, _CSV_HEAD + b"1000,2048\n"),
+                              (False, b"1001,20"),
+                              (True, b"49\n1002,2050\n1003,2051\n")])
+    sm._reader = reader
+    seen = []
+    sm._callback = seen.append
+    session = streaming._SessionStop()
+    session.deadline = time.monotonic() + 5.0
+    session.set()
+    sm._drain_after_stop(session, reader)
+    assert _ts(seen) == [1000, 1002, 1003]
+
+
+def test_r5_10_a_record_aligned_drop_skips_no_intact_record():
+    """r5 #10: a drop of exactly one whole record made the parser skip to
+    the next line end, discarding the intact record after it too."""
+    fake = _WinFakeSerial()
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2,
+                      integer_units="raw")
+    sm._read_buffer = _CSV_HEAD.decode()
+    reader = streaming._PortReader(port=None, cap=20)
+    sm._reader = reader
+    for rec in (b"1000,2048\n", b"1001,2048\n", b"1002,2048\n"):   # 1002 dropped
+        reader._put(rec)
+    got = []
+
+    def drain_parser():
+        for _ in range(10):
+            s = sm._read_sample()
+            if s is not None:
+                got.append(s)
+    drain_parser()
+    reader._put(b"1003,2048\n1004,2048\n")
+    drain_parser()
+    assert _ts(got) == [1000, 1001, 1003, 1004] and reader.dropped_bytes == 10
+
+
+@pytest.mark.parametrize("where", ["queue", "parser"])
+def test_r5_11_every_discarded_byte_counts_wherever_it_waits(where):
+    """r5 #11: the same two records counted 20 bytes in the reader's queue
+    and 19 in the parser's buffer (its trailing line end was stripped)."""
+    fake = _WinFakeSerial()
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+    data = b"1005,2048\n1006,2048\n"
+    reader = streaming._PortReader(port=None)
+    if where == "queue":
+        reader._put(data)
+    else:
+        sm._read_buffer = data.decode()
+    sm._reader = reader
+    sm._count_discarded(0, "a test", reader)
+    assert sm.stop_discarded_bytes == 20
+
+
+def test_r5_12_a_callback_raising_systemexit_does_not_leave_the_reader_running(windows):
+    """r5 #12: a BaseException that is not an Exception ended the worker
+    without stopping the port reader, which went on reading."""
+    fake = _WinFakeSerial(on_start=_records(2), start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=2)
+
+    def cb(sample):
+        raise SystemExit
+
+    sm.start(callback=cb)
+    worker, reader = sm._thread, sm._reader
+    assert _until(lambda: not worker.is_alive())
+    assert _until(lambda: not reader.is_alive())
+    sm.stop()
