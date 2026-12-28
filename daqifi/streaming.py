@@ -759,7 +759,9 @@ class StreamManager:
         discarded records are. Logged once as a WARNING when whole records
         were discarded; a lone partial record at the end (the record STOP
         cut short) counts here but is not warned. Set by the worker as it
-        ends, so read it after stop() returns; reset by start()."""
+        ends: read it after stop() returns (if stop() gave up waiting for a
+        worker stuck in a callback, it is set when that callback returns);
+        reset by start()."""
         return self._stop_discarded_bytes
 
     @property
@@ -1130,7 +1132,7 @@ class StreamManager:
                 callback worker. Ignored without a callback.
 
         Raises:
-            ValueError: If ``drain_timeout`` is negative or not a number.
+            ValueError: If ``drain_timeout`` is not a finite number >= 0.
 
         Example:
             stream.start(callback=on_sample)

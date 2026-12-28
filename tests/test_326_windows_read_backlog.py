@@ -558,7 +558,7 @@ class _QueuedWinPort(_WinFakeSerial):
 
     def _feed(self):
         time.sleep(_AFTER_START_S)
-        batch, i = [], 0
+        i = 0
         step = 0.005
         per_step = int(self._rate * step)
         while i < len(self._recs) and not self.stopped.is_set():
@@ -791,7 +791,7 @@ def test_drain_timeout_0_delivers_nothing_more_and_counts_it(windows, caplog):
     assert len(logs) == 1 and "drain_timeout was 0" in logs[0], logs
 
 
-@pytest.mark.parametrize("bad", [-1, -0.001, float("nan"), float("inf"), "1", True, None.__class__])
+@pytest.mark.parametrize("bad", [-1, -0.001, float("nan"), float("inf"), "1", True, object()])
 def test_drain_timeout_must_be_a_finite_non_negative_number(bad):
     fake = _WinFakeSerial()
     sm = _st._manager(fake, channels=[0], sample_rate=10, format=1)
