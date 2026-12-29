@@ -804,7 +804,9 @@ class NyquistDevice:
             raise DAQiFiConnectionError(
                 f"Cannot refresh metadata: {e}"
             ) from e
-        parser = ProtobufMessageParser(message_factory=DaqifiOutMessage.FromString)
+        parser = ProtobufMessageParser(
+            message_factory=DaqifiOutMessage.FromString, line_end_is_noise=True
+        )
         try:
             messages, _consumed = parser.parse_messages(raw)
         except Exception as e:
