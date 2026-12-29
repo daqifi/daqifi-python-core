@@ -366,9 +366,9 @@ v3.8.0 or later, and `overwrite=True` needs v3.10.0
   after the stop. The refresh can fail, the board error that reply carries
   is not recorded, and the reply stays owed, so later `stop_session()` calls
   raise until the device is connected again (#337).
-- A `SYSTem:ERRor?` reply more than about 6 s late, after the wait for it
-  was given up, is read as a later command's reply, or ends up in an SD
-  download's file (#320).
+- A `SYSTem:ERRor?` reply 7.5 s or more late, arriving after the one wait
+  for it was given up, is read as a later command's reply, or ends up in an
+  SD download's file (#320).
 - Accepted timing limits of the #299 connect, each needing a reply later
   than the firmware normally sends one, or a caller's own query shaped like
   the state read:
