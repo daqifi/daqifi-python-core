@@ -1,27 +1,12 @@
-"""Reading a serial backlog without losing USB packets on Windows (#326).
+"""One large read for the bulk serial paths on Windows (#326).
 
-On Windows, reading a busy USB CDC port as ``n = port.in_waiting;
-port.read(n)`` has been measured to lose whole 512-byte USB packets: the
-device's wire-confirmed byte counter exceeded the bytes the host received by
-exactly 512*k, with no error anywhere, while one large blocking read lost
-none (daqifi-nyquist-firmware#1470, measured in the test suite's reader). The
-mechanism below pyserial is not established; keeping a large read pending is
-what the measurement supports.
-
-:func:`read_backlog` is that read for the paths that carry bulk data. On a
-real pyserial port on Windows it makes one ``read`` of up to
-:data:`WIN_READ_SIZE` bytes, which returns when that many have arrived or the
-port's own read timeout has passed. Everywhere else (POSIX, TCP streams,
-fakes) it reads what is waiting, as before.
-
-It never changes the port's timeout: on Windows pyserial's ``timeout`` setter
-re-runs the whole port configuration (SetCommState included), which failed
-on the bench when done per read (daqifi-python-test-suite#918). Instead
-python-core opens its serial ports on Windows with the read timeout
-:func:`port_read_timeout` gives, :data:`WIN_PORT_READ_TIMEOUT_S`: one read
-then returns within about that long however slowly data arrives (a
-streaming display sees data within ~50 ms at 10 Hz as at 3 kHz), and it is
-the timeout the lossless measurement used.
+The test suite's reader lost whole 512-byte USB packets on Windows when it
+read a busy port as ``n = port.in_waiting; port.read(n)``, and none with one
+large blocking read (daqifi-nyquist-firmware#1470; python-core itself was not
+seen to lose data). :func:`read_backlog` is that read. The port's timeout is
+set once at open (:func:`port_read_timeout`), never per read: on Windows
+pyserial's setter re-runs the port configuration, which failed on the bench
+(daqifi-python-test-suite#918).
 """
 
 import sys

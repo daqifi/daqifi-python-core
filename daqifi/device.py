@@ -1321,6 +1321,8 @@ class NyquistDevice:
                 bytes -- a file whose content is exactly the echoed command's
                 prefix AND whose name begins with ``__END_OF_FILE__``. See
                 ``_read_sd_response`` and python-core #260.
+                On Windows the port is read in reads of up to 50 ms, so a
+                timeout is honoured to within about 50 ms (#326).
 
         Returns:
             File contents as string
@@ -1515,8 +1517,6 @@ class NyquistDevice:
         overlap = len(END_OF_FILE_MARKER) - 1
         while time.monotonic() < deadline:
             chunk = read_backlog(serial)    # #326: see serial_read
-            if not idle_reset and time.monotonic() >= deadline:
-                break   # pc#328 r5: a (Windows: 50 ms) read ended past the deadline
             pending = len(chunk)
             if pending:
                 out.extend(chunk)

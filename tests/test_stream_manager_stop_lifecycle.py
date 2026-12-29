@@ -175,24 +175,19 @@ def test_a_restart_from_the_first_callback_cannot_add_a_second_worker() -> None:
 
 
 def test_the_worker_reference_is_published_before_the_worker_runs(monkeypatch) -> None:
-    # pc#328: callback mode starts two threads, the port reader and the
-    # worker. Each is identified by its role; neither may start unpublished.
     stream, fake = _manager()
     seen = []
     real_start = threading.Thread.start
 
     def checking_start(thread):
-        reader = stream._reader
-        seen.append("worker" if thread is stream._thread else
-                    "reader" if reader is not None and thread is reader._thread
-                    else "unpublished")
+        seen.append(stream._thread is thread)
         return real_start(thread)
 
     monkeypatch.setattr(threading.Thread, "start", checking_start)
     stream.start(callback=lambda sample: None)
     monkeypatch.undo()
     stream.stop()
-    assert sorted(seen) == ["reader", "worker"], seen
+    assert seen and seen[0] is True
 
 
 def test_an_interrupt_inside_thread_start_keeps_a_live_worker(monkeypatch) -> None:
@@ -206,8 +201,6 @@ def test_an_interrupt_inside_thread_start_keeps_a_live_worker(monkeypatch) -> No
 
     def interrupted_start(thread):
         real_start(thread)  # the worker is running...
-        if thread is not stream._thread:
-            return None  # (pc#328: the port reader starts first)
         raise KeyboardInterrupt  # ...when the interrupt lands
 
     def blocking(sample):
@@ -240,8 +233,6 @@ def test_an_interrupt_before_the_worker_is_visibly_alive_keeps_it(monkeypatch) -
     real_start = threading.Thread.start
 
     def late_start(thread):
-        if thread is not stream._thread:
-            return real_start(thread)  # (pc#328: the port reader)
         timer = threading.Timer(0.1, lambda: real_start(thread))
         real_start(timer)  # (start() itself is patched)
         raise KeyboardInterrupt
@@ -274,8 +265,6 @@ def test_a_worker_whose_bootstrap_resumes_after_a_restart_never_reads(monkeypatc
     stale_calls = []
 
     def gated_start(thread):
-        if thread is not stream._thread:
-            return real_start(thread)  # (pc#328: the port reader)
         timer = threading.Timer(0, lambda: (gate.wait(10), real_start(thread)))
         real_start(timer)
         raise KeyboardInterrupt
@@ -314,60 +303,3 @@ def test_stop_sends_stop_when_join_refuses_a_bootstrapping_thread(monkeypatch) -
     stream.stop()
     monkeypatch.undo()
     assert _stops(fake) == 1 and not fake.streaming
-
-
-@pytest.mark.parametrize("late", [False, True], ids=["launched", "late-bootstrap"])
-def test_an_interrupt_inside_the_readers_start_leaves_no_reader(monkeypatch, late) -> None:
-    # pc#328 r4: the port reader starts before the worker. An interrupt
-    # inside its start() (after the native launch, or before its bootstrap
-    # resumes) must leave no thread reading the port and no session that
-    # looks alive: the worker never starts, the state is ERROR, stop()
-    # still sends STOP, and a new session starts normally.
-    stream, fake = _manager()
-    real_start = threading.Thread.start
-    reader_reads = []
-    real_read = fake.read
-
-    def counting_read(n=1):
-        if threading.current_thread().name == "daqifi-port-reader":
-            reader_reads.append(n)
-        return real_read(n)
-
-    gate = threading.Event()
-
-    def interrupted_start(thread):
-        if thread is stream._thread:
-            return real_start(thread)
-        if late:
-            timer = threading.Timer(0, lambda: (gate.wait(10), real_start(thread)))
-            real_start(timer)
-        else:
-            real_start(thread)
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(fake, "read", counting_read)
-    monkeypatch.setattr(threading.Thread, "start", interrupted_start)
-    with pytest.raises(KeyboardInterrupt):
-        stream.start(callback=lambda sample: None)
-    monkeypatch.setattr(threading.Thread, "start", real_start)
-    # A reader that launched may have read inside the interrupt window,
-    # before start() stopped it; from the caller's side on, nothing reads.
-    reads_at_interrupt = len(reader_reads)
-    reader = stream._reader
-    gate.set()                      # a late bootstrap resumes now
-    time.sleep(0.2)
-    assert not reader.is_alive()
-    assert len(reader_reads) == reads_at_interrupt
-    if late:
-        assert reader_reads == []   # it came up with its flag already set
-    assert not stream._thread.is_alive()
-    assert stream._state == StreamState.ERROR
-    stream.stop()
-    assert _stops(fake) == 1 and not fake.streaming
-    got = []
-    stream.start(callback=got.append)
-    threads = (stream._reader, stream._thread)
-    _wait(lambda: got)
-    stream.stop()
-    assert not any(t.is_alive() for t in threads)
-

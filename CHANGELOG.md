@@ -27,43 +27,6 @@ aims to follow [Semantic Versioning](https://semver.org/).
   as `samples` is iterated (#308).
 
 ### Fixed
-- **On Windows the newer API's stream arrives promptly again (#326).** Its
-  reader makes one 64 KiB read, and the port's 0.5 s read timeout bounded that
-  read, so a slow stream arrived in lumps: on a Nyquist NQ1, samples reached the
-  program a median 234-254 ms (worst 516 ms) after the device sent them, at
-  10 Hz and at 1 kHz. With the port opened at a 50 ms read timeout the median is
-  31-34 ms (worst 69 ms). The legacy `NyquistDevice` stream was already prompt
-  and is unchanged.
-- **On Windows the SD downloads and the `NyquistDevice` stream read the port
-  with one 64 KiB read instead of `read(in_waiting)` (#326).** In the test
-  suite, the `in_waiting` form was measured to lose whole 512-byte USB packets
-  silently on Windows (daqifi-nyquist-firmware#1470); the large read is the form
-  that lost none there. python-core itself showed no loss with either form in
-  24 runs per version, so this is a precaution taken from that measurement, not
-  a measured python-core fix. Not covered: after a pause of 5 s or more without
-  any read, a 512-byte packet can still be lost with the large read too
-  (daqifi-nyquist-firmware#1771). Other platforms and TCP read as before.
-  In callback mode the port is now read by a thread of its own and the
-  callback runs beside it, so a slow callback no longer leaves the port unread:
-  with the reading done between callbacks, a 0.3 ms callback at 2.6 kHz CSV
-  made the device drop 1,350 samples on a Nyquist NQ1. Undelivered data waits
-  in host memory, up to 64 MiB; past that, newer data is dropped, counted in
-  the new `StreamManager.dropped_bytes` and logged as a warning, and a JSON or
-  CSV stream skips to the next whole record (a protobuf stream ends with an
-  error: its frames cannot be resynchronised reliably). `stop()` now reads the
-  port for 20 ms more (records that reached the PC within 20 ms of the call
-  are delivered; nothing is promised for records still on the board), ends the
-  reader, sends STOP, then delivers the whole records that had reached the
-  host for the rest of the new `drain_timeout` argument (default 5 s, the
-  20 ms included; 0 reads no more and discards them at once). What is left is counted in the new
-  `StreamManager.stop_discarded_records` and `stop_discarded_bytes` and logged
-  once as a warning. Before, a callback stream lost the last 50-70 ms of
-  samples at every stop (on a Nyquist NQ1, 54-215 records per stream, against
-  2-9 before), and a callback slower than the stream lost its whole backlog
-  (up to 2.4 s at ~80 % callback duty) without a count. A `stop()` from inside
-  the callback delivers nothing more, as before; what was buffered is now
-  counted and logged. Leaving a `with` block on an exception discards the
-  backlog at once instead of waiting for it.
 - **`apply_network_configuration()` sends `SYSTem:COMMunicate:LAN:ENAbled 1`
   right before `LAN:APPLY` (#321)**, as `update_network_configuration()` and
   daqifi-core already do. Over USB an SD operation sends `ENAbled 0` and
@@ -140,17 +103,23 @@ aims to follow [Semantic Versioning](https://semver.org/).
   query lets the START go ahead as before.
 
 ### Behaviour changes
-- **On Windows, python-core opens its serial ports with a 50 ms read timeout
-  (#326),** set once at open, never during a session. It was 1.0 s
-  (`NyquistDevice`, or the `timeout` you passed) and 0.5 s
-  (`DaqifiStreamingDevice`). If your program reads the port itself
-  (`device._comm._serial` or `transport.stream`), a `read(n)` now returns after
-  at most 50 ms with whatever has arrived, which may be fewer bytes than asked
-  for, or none: read in a loop until you have them or your own deadline passes.
-  python-core's own command replies do not depend on the longer value: they
-  are read against their own deadlines. `NyquistDevice`'s `timeout` still sets
-  the write timeout and how long `send_command` waits for a reply. Linux and
-  macOS are unchanged.
+- **Windows: serial ports open with a 50 ms read timeout, and the bulk paths
+  read in one large read** (#326). The newer API's stream
+  (`DaqifiStreamingDevice`) arrives promptly instead of in half-second
+  lumps. Measured on a Nyquist NQ1, protobuf, 10 Hz / 1 kHz: median delay
+  234 / 254 ms on main, 34 / 31 ms here; worst 502 / 516 ms, 69 / 65 ms.
+  `sd_get_file`, `sd_get_file_binary`, `download_sd_card_file` and
+  `NyquistDevice` streams read with `read()` also make one 64 KiB read
+  instead of `read(in_waiting)`. **A `NyquistDevice` stream started with a
+  callback reads as before**, because `stop()` would drop the rest of a
+  large read there (that change comes later). python-core lost no data in
+  24 board runs (protobuf streams and SD downloads), on main and on this
+  change alike; the large read is
+  a precaution, taken from a test-suite reader that lost whole 512-byte USB
+  packets with `read(in_waiting)` (daqifi-nyquist-firmware#1470). If your
+  code reads the port itself, a `read(n)` there now returns after at most
+  50 ms with what has arrived, possibly fewer bytes or none. SD timeouts
+  hold to within about 50 ms. Other platforms and TCP are unchanged.
 - **`NyquistDevice.connect()` never stops a session on its own** (#299).
   This reverses the default of an earlier, never-released revision of this
   change, where `stop_running=None` stopped a stream left pouring into the

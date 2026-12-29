@@ -4529,7 +4529,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 )
             # #326: one large read on a Windows serial port (an in_waiting
             # read there loses whole USB packets); serial and TCP streams
-            # elsewhere read what is waiting, as before.
+            # elsewhere read what is waiting, as before. A Windows read can
+            # wait 50 ms, so the deadlines here hold to within about that.
             chunk = read_backlog(raw_stream, self._SD_DOWNLOAD_BUFFER_BYTES)
             if not chunk:
                 quiet = now - last_data >= settle_s or now >= idle_deadline

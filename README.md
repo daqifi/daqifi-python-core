@@ -282,32 +282,7 @@ stream = device.create_stream(channels=[0], sample_rate=100, format=1)
 stream.start(callback=on_sample)
 time.sleep(10)
 stream.stop()
-print(stream.dropped_bytes)  # 0 unless the callback fell far behind
 ```
-
-In callback mode a separate thread reads the port, so a slow callback does
-not stop the device's data from being read; what has not been delivered yet
-waits in host memory. If the callback falls so far behind that 64 MiB are
-waiting, newer data is dropped until it catches up: `stream.dropped_bytes`
-counts it and a warning is logged. A JSON or CSV stream then skips to the
-next whole record; a protobuf stream ends with an error, because its frames
-cannot be resynchronised reliably.
-
-`stop()` first keeps reading the port for 20 ms, so the records that reached
-the PC within 20 ms of the call are delivered too (nothing is promised for
-records still on the board then). It then sends STOP and, once STOP is answered,
-keeps delivering the whole records that had arrived for the rest of
-`drain_timeout` seconds (default 5; the 20 ms count within it;
-`stream.stop(drain_timeout=0)` reads no more and discards them at once). **Your callback can
-still be called for up to `drain_timeout` seconds plus STOP's round trip after
-`stop()` is called** (that round trip measured 150-400 ms on one PC with one
-board; the command waits at most 5 s for its write, 0.1 s, then the
-connection's 1 s read timeout).
-After `stop()` returns no new call starts; a call that blocks longer than
-`stop()` waits can still finish afterwards. Whatever is left is counted in
-`stream.stop_discarded_records` and `stream.stop_discarded_bytes` (every
-buffered byte, line ends included) and logged once as a warning; a lone
-partial record at the end is counted in bytes without a warning.
 
 ### CSV Export
 
