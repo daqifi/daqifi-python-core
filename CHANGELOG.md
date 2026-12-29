@@ -6,7 +6,7 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.3.0] - TBD
+## [0.3.0] - 2026-12-30
 
 Upgrade before Nyquist firmware v3.10.0. With 0.2.0, a device that refuses an
 SD log start still looks as if it is recording, and `format_sd_card` leaves SD
