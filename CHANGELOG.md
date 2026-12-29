@@ -35,8 +35,9 @@ reply's line end (#335), and a network apply can no longer switch WiFi off
   either, but it did not look: it wrote its setup commands into the
   stream.) Now, with the default (`None`) or `False`, a stream pouring
   into the port makes `connect()` raise the new `StreamRunningError` ("a
-  stream is running on this port; pass stop_running=True to stop it")
-  before it writes a single byte; the port is released and the stream left
+  stream is running on <port>; pass stop_running=True to stop it (this
+  library wrote nothing to the port)") before it writes a single byte; the
+  port is released and the stream left
   running. A quiet port connects and reports what runs: an SD-only
   recording or a stream to another transport gives `session_active`
   `True`, and `stop_session()` ends it when the caller decides to. Only
@@ -79,10 +80,10 @@ reply's line end (#335), and a network apply can no longer switch WiFi off
   `*IDN?` (matched late, or its reply lost entirely, also when the session
   defers the setup), bytes heard unasked or a `verify` callback's own
   query (whether or not the callback read the reply) may have queued is
-  popped before `connect()` returns. An older error the pop clears with it (one no
-  probe caused) is kept, oldest first, in the new
-  `NyquistDevice.probe_errors_cleared` and logged at WARNING, except in the
-  cases named above. A `stop_session()` that cannot confirm its stop, or
+  popped before `connect()` returns. Any error the pop clears is kept,
+  oldest first, in the new `NyquistDevice.probe_errors_cleared` and logged
+  at WARNING, except in the cases listed under Added. A `stop_session()`
+  that cannot confirm its stop, or
   fails or is interrupted while sending it, leaves `session_active`
   `None`; it forgets the cached SD file sizes on every exit, a raise
   included. The identity is always a whole
@@ -186,15 +187,15 @@ reply's line end (#335), and a network apply can no longer switch WiFi off
 - `SdCardLogSession.rows_skipped`: the protobuf samples whose analog values
   the SD log reader left out because their channels cannot be told, counted
   as `samples` is iterated (#308).
-- `NyquistDevice.probe_errors_cleared`: the board errors this connection's
-  own probes popped from the error queue, oldest first, as
+- `NyquistDevice.probe_errors_cleared` (#311): the board errors this
+  connection's own probes popped from the error queue, oldest first, as
   `SYSTem:ERRor?` replies (each also logged at WARNING). `connect()` clears
   the queue after a probe or a `verify` callback that may have queued an
   error; an older error it clears with it is reported here. That covers
   the pops `connect()` makes (the probe's own, a late-matched probe reply,
   and its final queue-clear), except a pop whose reply arrives with an
   unexpected line ahead of it, so it cannot be told apart, one in the final
-  queue-clear (which does not wait) whose reply is more than about 1 s
+  queue-clear (which does not wait) whose reply is more than about 1.1 s
   late, and one whose reply arrives only after `connect()` has returned.
   Such an error is not recorded or logged: it goes unseen, as before. Each pop is
   recorded where its reply is recognised, so a stray byte after it, or a
@@ -202,13 +203,15 @@ reply's line end (#335), and a network apply can no longer switch WiFi off
   queue-clear's replies are recorded in the same shape as the probe's. A
   probe pop whose reply misses its 1 s window and then lands while the echo
   setter runs is recorded whole, not discarded, even when it arrives in two
-  pieces either side of the window or the setter's read, so it no longer stays owed and
-  stalls every later command; one that lands after that is read and
+  pieces either side of the window or the setter's read, so it no longer
+  stays owed and stalls every later command. The exception is a reply landing
+  in the about 20 ms between the setter's last read and its input reset: it
+  is discarded unrecorded and stays owed. One that lands after that is read and
   recorded by the next plain command's or SD download's wait for it (up
   to about 6 s). A metadata refresh does not wait for it: from about
-  1.3 s late, the reply can land in the refresh, which fails; the error is
-  then not recorded and the reply stays owed (see Known issues, #337). Before, a
-  late reply could land inside a file `sd_get_file()` or
+  1.3 s late, the reply can land in the refresh, which can fail; the error
+  is then not recorded and the reply stays owed (see Known issues, #337).
+  Before, a late reply could land inside a file `sd_get_file()` or
   `sd_get_file_binary()` downloaded, for example right after a
   `stop_session()` that could not confirm its stop. A plain write waits for an owed
   pop reply only once: after one 6 s wait has timed out, later writes
@@ -226,8 +229,9 @@ reply's line end (#335), and a network apply can no longer switch WiFi off
   a leftover prompt (before: about 16 s, and every later command about
   14 s). A reply that comes 7.5 s or more late and arrives while a later
   command is already reading its own reply is consumed unrecorded by that
-  command, and inside an SD download it ends up in the file. After that,
-  or when a reply never comes, `stop_session()` raises
+  command, and inside an SD download it ends up in the file (#320). After
+  that, after a reply discarded in the echo setter's input reset, or when a
+  reply never comes, `stop_session()` raises
   after about 14.5 s although the board stopped, until the device is
   disconnected and connected again. A port that never answers at all (a wrong port) fails after
   about 33 s (before: about 27 s), because the identity read's own pop
@@ -237,7 +241,10 @@ reply's line end (#335), and a network apply can no longer switch WiFi off
   and `NyquistDevice.sd_set_logging`. `True` sends
   `SYSTem:STORage:SD:FILE "<name>",1`, the overwrite grant that firmware #1124
   requires before a log may replace a file already on the card. Firmware
-  without #1124 answers the grant with -108, which raises at `SD:FILE`.
+  without #1124 answers the grant with -108, which `start_sd_card_logging`
+  and `NyquistDevice.sd_set_logging` raise at `SD:FILE`;
+  `set_sd_logging_file_name` only sends it, so the -108 stays in the error
+  queue.
   The .NET counterpart is daqifi/daqifi-core#1086 (#286).
 - `SdCardLoggingRefusedException` (a `SdCardOperationException`), with `step`
   (`"SD:FILE"`, `"configuration"` or `"START"`) (#286).
@@ -265,7 +272,7 @@ reply's line end (#335), and a network apply can no longer switch WiFi off
   daqifi-core already do. Over USB an SD operation sends `ENAbled 0` and
   restores it only afterwards (not at all if the connection drops first),
   and a recording leaves it at 0 until `stop_sd_card_logging()`. On firmware
-  that honours the flag (daqifi-nyquist-firmware#945), an apply at
+  after v3.10.0 that honours the flag (daqifi-nyquist-firmware#945), an apply at
   `ENAbled 0` would switch the WiFi radio off instead of applying the
   settings. The setter is accepted by every firmware since v3.0.0b0. A
   `LAN:ENAbled 0` staged by hand is therefore overridden: to apply one,
@@ -354,14 +361,17 @@ v3.8.0 or later, and `overwrite=True` needs v3.10.0
 - `start_streaming()` over WiFi does not yet detect a START the firmware
   refuses for a reason other than SD storage being on (that case raises now,
   see Fixed): the call returns and `is_streaming` reads `True` (#300).
-- After `stop_session()`, a `SYSTem:ERRor?` reply from about 1.3 s late can
-  land in the metadata refresh that follows the stop. The refresh fails, the
-  board error that reply carries is not recorded, and the reply stays owed,
-  so later `stop_session()` calls raise until the device is connected again
-  (#337).
-- Accepted timing limits of the #299 connect, each needing a reply far later
-  than the firmware sends one, or a caller's own query shaped like the state
-  read:
+- During `stop_session()`, the reply to its own `SYSTem:ERRor?` pop, if it
+  comes from about 1.3 s late, can land in the metadata refresh it runs
+  after the stop. The refresh can fail, the board error that reply carries
+  is not recorded, and the reply stays owed, so later `stop_session()` calls
+  raise until the device is connected again (#337).
+- A `SYSTem:ERRor?` reply more than about 6 s late, after the wait for it
+  was given up, is read as a later command's reply, or ends up in an SD
+  download's file (#320).
+- Accepted timing limits of the #299 connect, each needing a reply later
+  than the firmware normally sends one, or a caller's own query shaped like
+  the state read:
   - A `verify` callback that sends a compound query shaped like the state
     read can make an SD recording read as idle.
   - A caller's own `send_query` of such a query, answered more than about
