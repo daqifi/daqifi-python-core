@@ -1,0 +1,135 @@
+# Upload a release to PyPI when its GitHub release is published.
+#
+# Publishing the GitHub release is the operator's step, and it is the only
+# trigger. A draft release, a tag push or a merge to main uploads nothing.
+#
+# ⛔ NO STORED TOKEN. The upload uses PyPI trusted publishing (OIDC). PyPI
+# accepts it only from this repository, this file (release.yml) and the
+# GitHub environment `pypi`, as configured on PyPI. Give the `pypi`
+# environment a required reviewer (repository settings), and an upload also
+# waits for that approval.
+# id-token: write is granted to the publish job alone, and that job runs
+# nothing from this repository: it downloads the files the build job made and
+# hands them to the publish action.
+#
+# ⛔ THE WORKFLOW RUNS AS IT IS IN THE TAGGED COMMIT. On a release event GitHub
+# takes this file from the commit the release's tag points at. A tag on a
+# commit from before this file existed uploads nothing.
+#
+# Actions are pinned by commit SHA (with the tag beside it), because the
+# publish job holds an OIDC token that PyPI trusts.
+
+name: release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install the build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "build==1.6.1" "twine==7.0.0" "packaging==26.4"
+
+      # The tag must name the version that gets uploaded, in one spelling only.
+      # - A release tagged v0.3.0 on a commit that still says 0.2.0 would
+      #   upload 0.2.0.
+      # - setuptools rewrites a non-canonical version on the way (PEP 440 turns
+      #   "0.3.0-1" into "0.3.0.post1", a final release), so the version must
+      #   already be canonical, and the tag must be "v" + it.
+      # - PEP 440 and PyPI treat "0.3" and "0.3.0" as one version, so two
+      #   releases could put different wheels under it. The release part must
+      #   be exactly X.Y.Z, with no epoch and no local label.
+      # - A GitHub prerelease must carry a PEP 440 prerelease version (a, b,
+      #   rc, dev), and a full release must not, or pip would install a
+      #   prerelease as stable.
+      - name: Check the tag against daqifi/version.py
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          GITHUB_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          python - <<'PY'
+          import os
+          import runpy
+          import sys
+
+          from packaging.version import InvalidVersion, Version
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          tag = os.environ["TAG"]
+          github_prerelease = os.environ["GITHUB_PRERELEASE"] == "true"
+          raw = runpy.run_path("daqifi/version.py")["__version__"]
+          try:
+              version = Version(raw)
+          except InvalidVersion:
+              fail(f"daqifi/version.py has {raw!r}, which is not a PEP 440 version")
+          if str(version) != raw:
+              fail(f"daqifi/version.py has {raw!r}; PEP 440 makes it {str(version)!r}, so write that")
+          if len(version.release) != 3 or version.epoch != 0 or version.local is not None:
+              fail(f"daqifi/version.py has {raw!r}; the release must be X.Y.Z, with no epoch and no local label")
+          if tag != f"v{raw}":
+              fail(f"release tag {tag!r} does not match daqifi/version.py {raw!r}; expected 'v{raw}'")
+          if version.is_prerelease != github_prerelease:
+              kind = "a prerelease" if github_prerelease else "a full release"
+              fail(f"the GitHub release is {kind}, but {raw!r} is "
+                   f"{'not ' if github_prerelease else ''}a PEP 440 prerelease")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"VERSION={raw}\n")
+          print(f"tag {tag} matches version {raw}")
+          PY
+
+      # Exactly the two files named for that version, and nothing else.
+      - name: Build the sdist and wheel
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+          ls -l dist
+          expected=$(printf '%s\n' "daqifi-${VERSION}-py3-none-any.whl" "daqifi-${VERSION}.tar.gz")
+          actual=$(ls dist | LC_ALL=C sort)
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::dist/ holds '${actual}', expected '${expected}'"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/daqifi/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

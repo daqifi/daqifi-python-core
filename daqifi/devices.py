@@ -51,6 +51,7 @@ from .communication import (
 )
 from .enums import SdCardLogFormat, WifiMode, WifiSecurityType
 from .exceptions import (
+    ConfigurationError,
     DeliveryFaultError,
     ExchangeTimeoutError,
     DeviceNotConnectedError,
@@ -309,6 +310,12 @@ _SD_ENABLED_REPLY = re.compile(r"^\s*(?:DAQIFI>\s*)?([01])\s*$", re.IGNORECASE)
 _SD_LIST_MARKER_SINCE = FirmwareVersion(3, 8, 0)
 # SD file operations over WiFi/TCP (firmware #598/#599).
 _SD_OVER_WIFI_SINCE = FirmwareVersion(3, 7, 0)
+# First firmware that refuses a stream START over WiFi while SD storage is on
+# (-221, firmware #1529 / PR #1543). The refusal is only queued, so a START
+# sent anyway "succeeds" and no frames arrive (#300).
+_WIFI_START_REFUSED_WITH_SD_SINCE = FirmwareVersion(3, 10, 0)
+# The wait for the answer to SD:ENAble? before such a START.
+_WIFI_START_SD_CHECK_TIMEOUT_MS = 2_000
 # First firmware that takes a file's path as SD:LISt? prints it (firmware #747).
 # Before, the device puts the SD directory in front of every name.
 _SD_LISTED_PATH_SINCE = FirmwareVersion(3, 8, 0)
@@ -720,6 +727,9 @@ class DaqifiDevice:
                     # for another. Logged with the device's name so it is
                     # attributable.
                     console_error_sink=self._on_console_error,
+                    # The DEVICE's wire format, whatever object the factory
+                    # builds from it, so a custom factory keeps this (#335).
+                    line_end_is_noise=True,
                 ),
                 health_sink=self._transport_health_sink(session),
             )
@@ -2854,9 +2864,17 @@ class DaqifiDevice:
         deliberately outside it -- see :meth:`initialize`.
         """
         # Standard SCPI init sequence (mirrors upstream).
-        self.send(scpi_commands.disable_device_echo())
-        time.sleep(0.1)
+        #
+        # #299: STOP FIRST. Firmware v3.10.0 (daqifi-nyquist-firmware#1353)
+        # refuses every command not tagged stream-safe with -221 while a
+        # session runs, and SYSTem:ECHO is not stream-safe; the stop is. So
+        # on a board a previous client left streaming, an ECHO sent first is
+        # refused, the session keeps the previous echo level and a -221
+        # waits in the error queue. daqifi-core sends the stop first since
+        # v2.1.0 (daqifi-core#1096).
         self.send(scpi_commands.stop_streaming())
+        time.sleep(0.1)
+        self.send(scpi_commands.disable_device_echo())
         time.sleep(0.1)
         self.send(scpi_commands.turn_device_on())
         time.sleep(0.1)
@@ -2960,6 +2978,8 @@ class DaqifiStreamingDevice(DaqifiDevice):
             send_exchange_wait_s=send_exchange_wait_s,
         )
         self._is_streaming = False
+        # The _connect_generation the last START went out on (#300).
+        self._streaming_generation: Optional[int] = None
         self._is_logging_to_sd = False
         self._streaming_frequency = 100
         # Tracks the most recently fetched SD-card file listing as
@@ -3011,8 +3031,14 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 that, and reporting it anyway is the #238 residual: the
                 call returned True and no frames ever arrived. Reconnect
                 to clear it.
+            ConfigurationError: over WiFi, on firmware v3.10.0 or later,
+                when SD storage is on. That firmware refuses the START
+                (-221), so it would not stream (#300). Nothing is sent.
+                Only this known cause is checked: other START refusals
+                over WiFi are not detected yet.
         """
         self._raise_if_delivery_faulted("start_streaming")
+        self._refuse_wifi_start_with_sd_enabled()
 
         # State moves after the command is on the wire, which is what
         # send() returning now means. An earlier revision parked the
@@ -3023,7 +3049,53 @@ class DaqifiStreamingDevice(DaqifiDevice):
         # correct again.
         self.send(scpi_commands.start_streaming(self._streaming_frequency))
         self._is_streaming = True
+        # The connection this START went out on: the flag outlives a
+        # reconnect, and a stale one must not skip the #300 check.
+        self._streaming_generation = self._connect_generation
         self._set_state(DeviceState.Streaming)
+
+    def _initialize_send_sequence(self) -> None:
+        super()._initialize_send_sequence()
+        # Its first command is SYSTem:STReam:STOP, so no stream runs now, as
+        # after stop_streaming() (#322 r4).
+        self._is_streaming = False
+
+    def _refuse_wifi_start_with_sd_enabled(self) -> None:
+        """Raise ConfigurationError before a WiFi START that the firmware
+        would refuse because SD storage is on (#300).
+
+        Firmware v3.10.0 and later refuse a START over WiFi while SD
+        storage is on: they answer -221 and only queue it, so without this
+        check start_streaming() reported streaming and no frames came. The
+        state is read on the idle connection, before the START, because a
+        reply read after a START that succeeded would share the link with
+        the stream. Skipped over USB, on older or unknown firmware, and
+        while a START already went out on this same connection. A flag left
+        from an earlier connection does not skip it: the board may have
+        stopped or rebooted since. An unreadable answer lets the START go
+        ahead as before.
+        """
+        if not self.is_connected or self.is_usb_connection:
+            return
+        if (self._is_streaming
+                and self._streaming_generation == self._connect_generation):
+            return
+        version = FirmwareVersion.parse(self.metadata.firmware_version)
+        if version is None or version < _WIFI_START_REFUSED_WITH_SD_SINCE:
+            return
+        answer = self.execute_text_command(
+            lambda: self.send(scpi_commands.get_storage_sd_enabled()),
+            response_timeout_ms=_WIFI_START_SD_CHECK_TIMEOUT_MS,
+            until=lambda lines: any(_SD_ENABLED_REPLY.match(line) for line in lines),
+        )
+        states = [m.group(1) for m in map(_SD_ENABLED_REPLY.match, answer) if m]
+        if states and states[-1] == "1":
+            raise ConfigurationError(
+                "SD storage is on, and firmware "
+                f"{self.metadata.firmware_version} refuses to stream over "
+                "WiFi while it is. Turn SD storage off "
+                "(SYSTem:STORage:SD:ENAble 0) or stream over USB."
+            )
 
     def stop_streaming(self) -> None:
         # State moves after the command is out -- see start_streaming.
@@ -3352,6 +3424,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
                 # and a STOP then could end another client's session.
                 try:
                     self.send(scpi_commands.stop_streaming())
+                    self._is_streaming = False
                 except Exception:
                     pass
             if self.is_connected:
@@ -4758,7 +4831,31 @@ class DaqifiStreamingDevice(DaqifiDevice):
             self._apply_network_configuration_locked, "apply_network_configuration"
         )
 
+    def _refuse_apply_while_usb_streaming(self) -> None:
+        """Refuse, before anything is sent, while a stream runs over USB
+        (#321), an SD recording included: firmware before v3.10.0 (no
+        mid-stream gate) would restart the WiFi module mid-stream, and
+        v3.10.0 and later refuse ENAbled and APPLY mid-stream anyway.
+        _is_streaming outlives a reconnect, as the stream does; only a stop
+        clears it (stop_streaming(), stop_sd_card_logging(), or initialize(),
+        whose first command is STOP), so a stream the board refused or ended
+        needs one stop_streaming() (harmless on an idle board). A device that is not
+        connected is left to the caller's own DeviceNotConnectedError."""
+        if self.is_connected and self.is_usb_connection and self._is_streaming:
+            raise RuntimeError(
+                "Cannot apply the network configuration while streaming over "
+                "USB; call stop_streaming(), or stop_sd_card_logging() for an "
+                "SD recording, first.")
+
     def _apply_network_configuration_locked(self) -> None:
+        self._refuse_apply_while_usb_streaming()
+        # LAN:ENAbled 1 right before the apply, as update_network_configuration
+        # (through prepare_lan_interface) and daqifi-core both do (#321). Over
+        # USB an SD operation sends ENAbled 0 and restores it afterwards; an
+        # apply at ENAbled 0 switches the radio off on firmware that honours
+        # it (daqifi-nyquist-firmware#945). The setter is accepted by every
+        # firmware since v3.0.0b0; a USB stream is refused above.
+        self.send(scpi_commands.enable_network_lan())
         self.send(scpi_commands.apply_network_lan())
         time.sleep(self._WIFI_MODULE_RESTART_DELAY_S)
 

@@ -39,7 +39,11 @@ jobs:
     # the 3.9 leg failed at setup-python -- measured on this PR's first run.
     # 24.04 carries 3.9 through 3.13. Revisit when the 3.9 floor goes.
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # 45, not 20: the #299 connect tests (tests/test_connect_running_session_299.py)
+    # run on real time, about 18-20 min of a job on these runners, so a 20 min
+    # limit cancelled every run before the suite finished. Lower it again once
+    # those tests run on a scaled clock.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

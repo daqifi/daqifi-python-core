@@ -36,6 +36,9 @@ from tests.test_connect_verify_and_bounded_close_259 import _iface, _Port
 
 ECHO_OFF = b"SYSTem:ECHO -1\r\n"
 ECHO_ON = b"SYSTem:ECHO 1\r\n"
+#: #299: connect() asks *IDN?;:STATus:OPERation:CONDition? before the echo setter
+#: (a quiet port, so no STOP). What open() writes on an idle board.
+OPEN_WRITES = [b"*IDN?;:STATus:OPERation:CONDition?\r\n", ECHO_OFF]
 
 
 class _RaisingPort(_Port):
@@ -81,15 +84,15 @@ def test_an_interrupt_on_idn_releases_the_port_and_propagates(
     """⛔ FAILS before #289: the interrupt passes `except Exception`, so
     close() is never called and the port stays open."""
     exc = exc_type()
-    port = _RaisingPort(b"*IDN?", exc)
+    port = _RaisingPort(b"*IDN?\r", exc)   # not the state query (#299)
     with pytest.raises(exc_type) as info:
         _connect(monkeypatch, port)
     assert info.value is exc, "the exception was replaced, not re-raised"
     assert port.closed == 1, "close() calls %d, want 1" % port.closed
     assert port.is_open is False
     # Nothing is written after the interrupt -- no SYSTem:ECHO 1.
-    assert port.written[0] == ECHO_OFF
-    assert port.written[-1].startswith(b"*IDN?")
+    assert port.written[:2] == OPEN_WRITES
+    assert port.written[-1].startswith(b"*IDN?\r")
     assert ECHO_ON not in port.written
 
 
@@ -97,7 +100,7 @@ def test_an_ordinary_exception_on_idn_keeps_its_existing_path(monkeypatch):
     """The behaviour from before #289, pinned so it does not drift. An
     ordinary exception is translated to DAQiFiConnectionError, and the port
     is CLOSED -- through close(), so SYSTem:ECHO 1 is written -- once."""
-    port = _RaisingPort(b"*IDN?", ValueError("boom"))
+    port = _RaisingPort(b"*IDN?\r", ValueError("boom"))
     with pytest.raises(DAQiFiConnectionError) as info:
         _connect(monkeypatch, port)
     assert "boom" in str(info.value)
@@ -124,7 +127,7 @@ def test_an_interrupt_in_channel_setup_releases_the_port(
         _connect(monkeypatch, port)
     assert info.value is exc
     assert port.closed == 1
-    assert port.written == [ECHO_OFF]
+    assert port.written == OPEN_WRITES
 
 
 @pytest.mark.parametrize("exc_type", INTERRUPTS)
@@ -143,7 +146,7 @@ def test_an_interrupt_in_the_metadata_query_releases_the_port(
         _connect(monkeypatch, port)
     assert info.value is exc
     assert port.closed == 1
-    assert port.written == [ECHO_OFF]
+    assert port.written == OPEN_WRITES
 
 
 # ===================================================================== 3
