@@ -249,6 +249,10 @@ class ProtobufMessageParser:
     #: complete line at a frame boundary -- see _take_console_noise.
     _CONSOLE_PROMPT = b"DAQIFI> "
     _CONSOLE_ERROR_PREFIX = b"**ERROR: "
+    #: The line end the firmware puts after a BINARY reply (#335): the
+    #: SYSInfoPB? status frame is followed by CRLF. No real frame starts
+    #: with these two bytes -- see _take_console_noise.
+    _BARE_LINE_END = b"\r\n"
     #: Unmatched echoes past which something is wrong and a log says so.
     #: NOT a cap: evicting an unconsumed echo stalls its reply.
     _ECHO_BACKLOG_WARN_AT = 16
@@ -565,7 +569,26 @@ class ProtobufMessageParser:
         ``test_no_real_frame_body_can_begin_with_the_prompts_second_byte``
         derives the emittable tags from the compiled descriptor and fails
         on the day that happens. Do not delete it without reopening #231.
+
+        ⛔ A BARE CRLF IS NOISE IN EVERY MODE (#335). The firmware ends a
+        binary reply with CRLF, so the SYSInfoPB? status reply that
+        connect() reads leaves ``0d 0a`` in this buffer. It reads as a
+        plausible partial frame (length 13, tag ``0x0a``), so it waited
+        until START's first frame arrived. That 13-byte reading then
+        failed to decode, the parser stepped one byte, and ``0a`` plus the
+        first 10 bytes of the real frame sometimes decoded as a message
+        with timestamp 0, which the protocol handler drops: the stream's
+        first sample was lost. Taking the CRLF here is safe for the same
+        kind of reason as above: a real frame starting ``0d 0a`` needs
+        length 13 and a first tag ``0x0a``, which is field 1 with wire
+        type 2, and field 1 is ``msg_time_stamp``, a varint, encoded as
+        ``0x08``.
+        ``test_no_real_frame_body_can_begin_with_a_line_feed`` pins that.
+        A bare ``\\n`` is NOT taken: ``0x0a`` alone is a length of 10, and
+        a real 10-byte frame can begin with it.
         """
+        if remaining.startswith(self._BARE_LINE_END):
+            return len(self._BARE_LINE_END)
         if self._console_is_quiet():
             # Known-off: the device emits neither, so skip neither. An
             # error line can still arrive and is still handled below.

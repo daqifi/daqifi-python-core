@@ -27,6 +27,14 @@ aims to follow [Semantic Versioning](https://semver.org/).
   as `samples` is iterated (#308).
 
 ### Fixed
+- **A stream's first sample is no longer lost to the line end after the
+  status reply (#335).** The firmware ends the `SYSInfoPB?` reply with CRLF,
+  and that CRLF stayed in the protobuf parser's buffer after connect. When
+  the stream started, the parser could read the CRLF plus the first 10
+  bytes of the first frame as a timestamp-0 message, which is dropped: on a
+  board, about 1 stream in 10 lost its first sample. The parser now treats
+  a CRLF at a frame boundary as console noise. No real frame can start with
+  those two bytes; a test derived from the message schema pins that.
 - **`apply_network_configuration()` sends `SYSTem:COMMunicate:LAN:ENAbled 1`
   right before `LAN:APPLY` (#321)**, as `update_network_configuration()` and
   daqifi-core already do. Over USB an SD operation sends `ENAbled 0` and
