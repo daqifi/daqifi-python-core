@@ -72,6 +72,20 @@ aims to follow [Semantic Versioning](https://semver.org/).
   waits for its reply first.
 
 ### Fixed
+- **A stream's first sample is no longer lost to the line end after the
+  status reply (#335).** The firmware ends the `SYSInfoPB?` reply with CRLF,
+  and that CRLF stayed in the protobuf parser's buffer after connect. When
+  the stream started, the parser could read the CRLF plus the start of the
+  first frame as a timestamp-0 message, which is dropped: on a board, about
+  1 stream in 10 lost its first sample. A CRLF at a frame boundary is now
+  noise, taken before the frame length is read, so it makes no difference
+  whether it arrives alone or in the same read as the first frame. No real
+  DAQiFi frame can start with those two bytes; a test derived from the
+  message schema pins that.
+- **`ProtobufMessageParser` takes `line_end_is_noise` (default `False`)**,
+  the option behind the fix above. Every parser the library builds turns it
+  on. It is off by default because it depends on the DAQiFi message schema:
+  a parser built for another schema behaves exactly as before.
 - **`apply_network_configuration()` sends `SYSTem:COMMunicate:LAN:ENAbled 1`
   right before `LAN:APPLY` (#321)**, as `update_network_configuration()` and
   daqifi-core already do. Over USB an SD operation sends `ENAbled 0` and
