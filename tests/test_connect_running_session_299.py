@@ -3286,8 +3286,92 @@ def test_fu_e7_a_pop_reply_after_the_wait_was_given_up_is_still_recorded(
                       verify=_verify_reads_its_refusal(IDN))
     dev.power_up()
     assert dev._comm._outstanding == comm_mod.REPLY_ERRQ
-    assert time.monotonic() - t0 < 11.0    # the reply is not here yet
+    # The reply is not here yet: still scheduled in the fake. (A wall-clock
+    # bound here had 31 ms of margin and broke on the r11 fix's extra polls.)
+    assert any(b'-200,"Undefined header"' in data
+               for _, data in board._timed)
     time.sleep(max(0.0, t0 + 12.0 - time.monotonic()))
     dev.stop_session()
     assert '-200,"Undefined header"' in dev.probe_errors_cleared
     assert dev._comm._outstanding is None
+
+
+_LATE_POP = b'-200,"Undefined header"\r\n'
+
+
+def _deliver_late_pop(board, shape):
+    """The owed pop's reply reaches the host after a settle wait gave up:
+    'whole' is already buffered; 'split' has its start buffered and its rest
+    0.1 s later (the firmware writes an error reply in pieces)."""
+    if shape == "whole":
+        board._rx += _LATE_POP
+    else:
+        board._rx += _LATE_POP[:9]
+        board._timed.append([time.monotonic() + 0.1, _LATE_POP[9:]])
+
+
+@pytest.mark.parametrize("shape", ["whole", "split"])
+@pytest.mark.parametrize("method, expected", [
+    ("sd_get_file_binary", b"A" * 64 + b"B" * 64),
+    ("sd_get_file", "A" * 64 + "B" * 64)])
+def test_fu_e8_a_pop_reply_after_a_given_up_wait_is_not_spliced_into_a_file(
+        monkeypatch, shape, method, expected):
+    """#311 final gate r11 #0: stop_session() could not confirm its stop, so
+    its pop's reply is owed; power_up()'s settle waits once and gives up.
+    The reply then arrives before the SD download. The download must still
+    read (and record) it rather than return it as the start of the file; it
+    used to skip even that read once a wait had given up."""
+    board = _BoardWithFile(sd_logging=True, stop_works=False,
+                           packet_after={STOP.strip(): CHUNK},
+                           timed={ERRQ.strip(): [0, 0, 999.0]})
+    dev, _ = _connect(monkeypatch, board)
+    board.errq.append(-200)
+    with pytest.raises(CommandError):
+        dev.stop_session()
+    dev.power_up()
+    assert dev._comm._settle_gave_up
+    _deliver_late_pop(board, shape)
+    assert getattr(dev, method)("log.bin", timeout=10.0) == expected
+    assert '-200,"Undefined header"' in dev.probe_errors_cleared
+    assert dev._comm._outstanding is None
+
+
+@pytest.mark.parametrize("shape", ["whole", "split"])
+def test_fu_e9_a_pop_reply_after_a_given_up_wait_is_read_before_a_command(
+        monkeypatch, shape):
+    """#311 final gate r11 #0, plain-command half: after one settle wait gave
+    up, the pop's reply arrives before the next command. That command must
+    read and record it first, not take it as its own reply."""
+    board = _CondButNoInterface(timed={b"SYSTem:ERRor?": [999.0]})
+    board.errq.append(-200)
+    dev, _ = _connect(monkeypatch, board,
+                      verify=_verify_reads_its_refusal(IDN))
+    dev.power_up()
+    assert dev._comm._settle_gave_up
+    _deliver_late_pop(board, shape)
+    assert dev._comm.send_command("*IDN?") == IDN_LINE
+    assert '-200,"Undefined header"' in dev.probe_errors_cleared
+    assert dev._comm._outstanding is None
+
+
+@pytest.mark.parametrize("method", ["sd_get_file_binary", "sd_get_file"])
+def test_fu_e10_a_port_failure_during_a_downloads_settle_is_a_runtime_error(
+        monkeypatch, method):
+    """#311 final gate r11 #1: a pop reply is owed and the port fails while
+    the SD download waits for it. The caller gets RuntimeError, as from
+    send_command(), never the private _ReceiveFailed."""
+    board = _BoardWithFile(sd_logging=True, stop_works=False,
+                           packet_after={STOP.strip(): CHUNK},
+                           timed={ERRQ.strip(): [0, 0, 999.0]})
+    dev, _ = _connect(monkeypatch, board)
+    board.errq.append(-200)
+    with pytest.raises(CommandError):
+        dev.stop_session()
+    assert dev._comm._outstanding == comm_mod.REPLY_ERRQ
+
+    def dead(_self):
+        raise comm_mod.serial.SerialException("device reports readiness "
+                                              "to read but returned no data")
+    monkeypatch.setattr(type(board), "in_waiting", property(dead))
+    with pytest.raises(RuntimeError, match="Serial communication error"):
+        getattr(dev, method)("log.bin", timeout=10.0)

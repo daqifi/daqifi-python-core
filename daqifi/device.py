@@ -1425,7 +1425,7 @@ class NyquistDevice:
         cmd_bytes = (cmd + "\r").encode('ascii')
         # A probe pop's reply still owed would land inside the file: read
         # (and record) it first, as every send_command() does (#311).
-        self._comm._settle_owed_before_plain_write()
+        self._comm.settle_owed_for_download()
         self._comm._serial.write(cmd_bytes)
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
         drain_output_bounded(
@@ -1496,7 +1496,7 @@ class NyquistDevice:
         cmd_bytes = (cmd + "\r").encode('ascii')
         # A probe pop's reply still owed would land inside the file: read
         # (and record) it first, as every send_command() does (#311).
-        self._comm._settle_owed_before_plain_write()
+        self._comm.settle_owed_for_download()
         self._comm._serial.write(cmd_bytes)
         # #263: bounded, no flush(); a stall raises SerialTimeoutException.
         drain_output_bounded(

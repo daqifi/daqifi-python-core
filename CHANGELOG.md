@@ -51,13 +51,21 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `stop_session()` that could not confirm its stop. A plain write waits for an owed
   pop reply only once: after one 6 s wait has timed out, later writes
   don't wait for the same reply again, and it stays owed so a later reader
-  that sees it (such as `stop_session()`) still records it. A pop whose
+  that sees it (such as `stop_session()`) still records it. Each later
+  write, and each SD download, still reads once what has already arrived
+  (and up to 0.25 s more while the start of a reply waits for its line
+  end), so a reply that came in the meantime is recorded there, not read
+  into that command's reply or the downloaded file. A port that fails
+  during an SD download's wait raises `RuntimeError`, as `send_command()`
+  does. A pop whose
   reply never comes therefore costs, measured on a test double, about 9 s
   in `connect()` after a `verify` callback (before: about 2 s, with no pop,
   and the next setter's error check read the refusal) and about 10 s after
   a leftover prompt (before: about 16 s, and every later command about
-  14 s). A reply that never comes, or comes 7.5 s or more late, can be
-  consumed unrecorded by a later command; `stop_session()` then raises
+  14 s). A reply that comes 7.5 s or more late and arrives while a later
+  command is already reading its own reply is consumed unrecorded by that
+  command, and inside an SD download it ends up in the file. After that,
+  or when a reply never comes, `stop_session()` raises
   after about 14.5 s although the board stopped, until the device is
   disconnected and connected again. A port that never answers at all (a wrong port) fails after
   about 33 s (before: about 27 s), because the identity read's own pop

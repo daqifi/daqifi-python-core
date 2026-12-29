@@ -2921,16 +2921,51 @@ class SerialInterface:
         except (serial.SerialException, OSError, _ReceiveFailed) as e:
             raise RuntimeError(f"Serial communication error: {e}")
 
+    #: How long a plain write keeps reading while the start of an owed reply
+    #: waits for its line end, so the reply is matched whole instead of being
+    #: split between this wait and the command's own read (#311 r11 #0).
+    SETTLE_PARTIAL_S = 0.25
+
     def _settle_owed_before_plain_write(self) -> None:
         """Wait, bounded by SESSION_READ_BUDGET_S, for a probe reply still
         owed (#299 r8 #5), so this read cannot swallow it. One that never
-        comes stays owed, and the probe's next read is UNKNOWN."""
-        end = time.monotonic() + self.SESSION_READ_BUDGET_S
-        while (self._outstanding is not None and not self._owed_lost
-               and not self._settle_gave_up and time.monotonic() < end):
+        comes stays owed, and the probe's next read is UNKNOWN.
+
+        Once one wait has given up, later writes do not wait for the same
+        reply again, but each still polls once for what has already
+        arrived, and reads on for up to SETTLE_PARTIAL_S while the start of
+        a reply waits for its line end (#311 r11 #0). Without that poll a
+        reply that came in the meantime was read into the command's own
+        reply, or into a downloaded file."""
+        def owed():
+            return self._outstanding is not None and not self._owed_lost
+
+        budget = 0.0 if self._settle_gave_up else self.SESSION_READ_BUDGET_S
+        end = time.monotonic() + budget
+        while owed():
+            self._read_more()                  # at least one poll
+            if time.monotonic() >= end:
+                break
+        end = time.monotonic() + self.SETTLE_PARTIAL_S
+        while owed() and self._reply_started() and time.monotonic() < end:
             self._read_more()
-        self._settle_gave_up = (self._outstanding is not None
-                                and not self._owed_lost)
+        self._settle_gave_up = owed()
+
+    def _reply_started(self) -> bool:
+        """Whether the kept unterminated rest is the start of a reply (not
+        empty, and not a prompt or the start of one)."""
+        rest = _strip_prompt(self._rxbuf.decode("ascii", "ignore"))
+        return bool(rest) and not _PROMPT.startswith(rest.upper())
+
+    def settle_owed_for_download(self) -> None:
+        """_settle_owed_before_plain_write() for a write outside
+        send_command(), such as an SD download's GET. A port that fails
+        during it raises RuntimeError, as send_command() does, never the
+        private _ReceiveFailed (#311 r11 #1)."""
+        try:
+            self._settle_owed_before_plain_write()
+        except _ReceiveFailed as e:
+            raise RuntimeError(f"Serial communication error: {e}") from e
 
     def send_query(self, query: str, delay: float = 0.1) -> str:
         """
