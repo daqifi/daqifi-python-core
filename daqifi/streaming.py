@@ -1294,7 +1294,8 @@ class StreamManager:
                 self._pb_parser = ProtobufMessageParser(
                     message_factory=lambda payload: DaqifiOutMessage.FromString(
                         bytes(payload)
-                    )
+                    ),
+                    line_end_is_noise=True,
                 )
 
             # Pass the bytearray directly — the parser uses index

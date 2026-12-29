@@ -1999,7 +1999,9 @@ def _read_all_messages(
     # DISAGREEMENT between them that let a broken install path ship.
     from daqifi._internal.proto.DaqifiOutMessage_pb2 import DaqifiOutMessage
 
-    parser = ProtobufMessageParser(message_factory=DaqifiOutMessage.FromString)
+    parser = ProtobufMessageParser(
+        message_factory=DaqifiOutMessage.FromString, line_end_is_noise=True
+    )
     messages: List[Any] = []
     carry = b""
     total_bytes_read = 0

@@ -14,6 +14,10 @@ the CRLF in front, these exact bytes reproduce the loss.
 """
 from __future__ import annotations
 
+import ast
+import random
+from pathlib import Path
+
 import pytest
 from google.protobuf.descriptor import FieldDescriptor as FD
 
@@ -45,7 +49,9 @@ def _frame_with_body_length(n: int) -> bytes:
 
 
 def _parser(quiet: bool) -> ProtobufMessageParser:
-    parser = ProtobufMessageParser(message_factory=DaqifiOutMessage.FromString)
+    parser = ProtobufMessageParser(
+        message_factory=DaqifiOutMessage.FromString, line_end_is_noise=True
+    )
     if quiet:
         # The state connect() leaves: echo disabled and its echo drained.
         parser.expect_console_echo(b"SYSTem:ECHO -1\r\n")
@@ -161,3 +167,77 @@ def test_no_real_frame_body_can_begin_with_a_line_feed() -> None:
     assert not repeated
     # The encoder agrees: field 1's tag byte is 0x08, not 0x0a.
     assert DaqifiOutMessage(msg_time_stamp=1).SerializeToString()[0] == 0x08
+
+
+# ---- round 2 (audit of the first version) ----------------------------------
+
+
+@pytest.mark.parametrize("quiet", [False, True], ids=["echo-unknown", "echo-off"])
+def test_crlf_in_the_same_read_as_an_11_byte_first_frame_does_not_cost_it(
+        quiet) -> None:
+    # The first version took the CRLF only once the frame reading had
+    # failed. Here it does not fail: 0d = 13, and "0a 0b + 11 bytes" is all
+    # buffered and decodes (field 1 as an unknown length-delimited field,
+    # timestamp 0). Two real 3-channel frames, body 11, from the audit.
+    first = bytes.fromhex("0b08f8acd191011203000000")
+    second = bytes.fromhex("0b08b8e5d391011203000000")
+    assert first[0] == 11 and len(first) == 12
+    assert _stream_ts(_feed(_parser(quiet), CRLF + first + second)[0]) == [
+        _ts(first), _ts(second)]
+
+
+@pytest.mark.parametrize("quiet", [False, True], ids=["echo-unknown", "echo-off"])
+def test_coalesced_crlf_costs_no_first_frame_for_any_channel_count(quiet) -> None:
+    # Which frames the coalesced case used to lose depends on the frame's
+    # SIZE, so sweep 1-16 channels across value magnitudes (zeros, small,
+    # up to the 24-bit range) and random timestamps.
+    rng = random.Random(335)
+    losses = []
+    for channels in range(1, 17):
+        for top in (1, 1 << 7, 1 << 14, 1 << 24):
+            for _ in range(40):
+                frame = _frame(DaqifiOutMessage(
+                    msg_time_stamp=rng.randrange(1, 1 << 32),
+                    analog_in_data=[rng.randrange(top) for _ in range(channels)]))
+                got = _stream_ts(_feed(_parser(quiet), CRLF + frame)[0])
+                if got != [_ts(frame)]:
+                    losses.append((channels, top, frame.hex(), got))
+    assert losses == []
+
+
+def test_without_the_option_a_custom_schema_frame_starting_crlf_survives_a_split(
+        ) -> None:
+    # The CRLF rule is a property of the DAQiFi schema, so it is opt-in. A
+    # schema whose real frame starts 0d 0a -- this BytesValue does -- must
+    # behave as before the rule existed, also when the read splits after
+    # those two bytes.
+    from google.protobuf.wrappers_pb2 import BytesValue
+    frame = bytes.fromhex("0d0a0b0a09616263646566676869")
+    assert BytesValue.FromString(frame[1:]).value == b"\n\tabcdefghi"
+    parser = ProtobufMessageParser(message_factory=BytesValue.FromString)
+    parser.expect_console_echo(b"SYSTem:ECHO -1\r\n")
+    parser.parse_messages(b"SYSTem:ECHO -1\r\n")
+    msgs, leftover = _feed(parser, frame[:2], frame[2:])
+    assert [m.value for m in msgs] == [b"\n\tabcdefghi"] and leftover == b""
+
+
+def test_every_parser_this_library_builds_declares_the_daqifi_wire_format(
+        ) -> None:
+    # The fix only reaches a stream whose parser has the option on. Every
+    # ProtobufMessageParser(...) built in the package must pass
+    # line_end_is_noise=True; a new one without it fails here.
+    root = Path(__file__).resolve().parents[1] / "daqifi"
+    sites, missing = [], []
+    for path in sorted(root.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call)
+                    and getattr(node.func, "id", getattr(node.func, "attr", None))
+                    == "ProtobufMessageParser"):
+                where = f"{path.relative_to(root.parent)}:{node.lineno}"
+                sites.append(where)
+                if not any(k.arg == "line_end_is_noise"
+                           and isinstance(k.value, ast.Constant)
+                           and k.value.value is True for k in node.keywords):
+                    missing.append(where)
+    assert len(sites) >= 4, sites
+    assert missing == []

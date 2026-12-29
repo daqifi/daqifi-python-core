@@ -243,6 +243,13 @@ class ProtobufMessageParser:
     again at the next offset (mirrors upstream resilience). The loop
     is bounded by ``current_index < len(data)``; the caller can re-invoke
     once more bytes arrive.
+
+    ``line_end_is_noise=True`` declares that the stream is the DAQiFi wire
+    format (``DaqifiOutMessage`` frames from a Nyquist), and makes a CRLF
+    at a frame boundary noise (#335). Every parser this library builds
+    passes it. It is off by default because it is a property of that
+    schema: a custom schema whose real frames can begin ``0d 0a`` would
+    lose them -- see ``_BARE_LINE_END``.
     """
 
     #: Console lines that are noise to a frame parser. Matched ONLY as a
@@ -250,8 +257,22 @@ class ProtobufMessageParser:
     _CONSOLE_PROMPT = b"DAQIFI> "
     _CONSOLE_ERROR_PREFIX = b"**ERROR: "
     #: The line end the firmware puts after a BINARY reply (#335): the
-    #: SYSInfoPB? status frame is followed by CRLF. No real frame starts
-    #: with these two bytes -- see _take_console_noise.
+    #: SYSInfoPB? status reply is followed by CRLF, which connect() leaves
+    #: in the buffer as a plausible partial frame (length 13, tag 0x0a).
+    #: Read as one, it made START's first frame decode wrongly and the
+    #: stream lost its first sample. With ``line_end_is_noise`` it is
+    #: taken at a frame boundary BEFORE the length is read, so it does not
+    #: matter whether it arrives alone or in the same read as that frame.
+    #:
+    #: ⛔ That runs ahead of FRAME FIRST (see parse_messages) and is safe
+    #: ONLY because of the DAQiFi schema: a real frame starting ``0d 0a``
+    #: needs length 13 and a first tag ``0x0a``, which is field 1 with
+    #: wire type 2, and field 1 is ``msg_time_stamp``, a varint, encoded
+    #: as ``0x08``. ``test_no_real_frame_body_can_begin_with_a_line_feed``
+    #: derives that from the compiled descriptor. Other schemas make no
+    #: such promise, which is why the option is off unless asked for.
+    #: A bare ``\n`` is never taken: ``0x0a`` alone is a length of 10, and
+    #: a real 10-byte frame can begin with it.
     _BARE_LINE_END = b"\r\n"
     #: Unmatched echoes past which something is wrong and a log says so.
     #: NOT a cap: evicting an unconsumed echo stalls its reply.
@@ -283,8 +304,11 @@ class ProtobufMessageParser:
         self,
         message_factory: Callable[[bytes], object],
         console_error_sink: Optional[Callable[[str], None]] = None,
+        line_end_is_noise: bool = False,
     ) -> None:
         self._message_factory = message_factory
+        # See _BARE_LINE_END and the class docstring.
+        self._line_end_is_noise = line_end_is_noise
         # Where a ``**ERROR:`` line goes. It is noise to this parser but it
         # is the device reporting something, so it is handed on rather than
         # dropped.
@@ -569,26 +593,7 @@ class ProtobufMessageParser:
         ``test_no_real_frame_body_can_begin_with_the_prompts_second_byte``
         derives the emittable tags from the compiled descriptor and fails
         on the day that happens. Do not delete it without reopening #231.
-
-        ⛔ A BARE CRLF IS NOISE IN EVERY MODE (#335). The firmware ends a
-        binary reply with CRLF, so the SYSInfoPB? status reply that
-        connect() reads leaves ``0d 0a`` in this buffer. It reads as a
-        plausible partial frame (length 13, tag ``0x0a``), so it waited
-        until START's first frame arrived. That 13-byte reading then
-        failed to decode, the parser stepped one byte, and ``0a`` plus the
-        first 10 bytes of the real frame sometimes decoded as a message
-        with timestamp 0, which the protocol handler drops: the stream's
-        first sample was lost. Taking the CRLF here is safe for the same
-        kind of reason as above: a real frame starting ``0d 0a`` needs
-        length 13 and a first tag ``0x0a``, which is field 1 with wire
-        type 2, and field 1 is ``msg_time_stamp``, a varint, encoded as
-        ``0x08``.
-        ``test_no_real_frame_body_can_begin_with_a_line_feed`` pins that.
-        A bare ``\\n`` is NOT taken: ``0x0a`` alone is a length of 10, and
-        a real 10-byte frame can begin with it.
         """
-        if remaining.startswith(self._BARE_LINE_END):
-            return len(self._BARE_LINE_END)
         if self._console_is_quiet():
             # Known-off: the device emits neither, so skip neither. An
             # error line can still arrive and is still handled below.
@@ -650,6 +655,14 @@ class ProtobufMessageParser:
             # It now runs only where the frame reading has been REFUTED or
             # found incomplete -- see _take_console_noise for why the frame
             # wins and what residual that leaves.
+            # The one exception: a CRLF on the DAQiFi wire format, which no
+            # real frame can start with -- see _BARE_LINE_END (#335).
+            if self._line_end_is_noise and remaining.startswith(
+                self._BARE_LINE_END
+            ):
+                current_index += len(self._BARE_LINE_END)
+                consumed_bytes = current_index
+                continue
             message_length, prefix_bytes, is_malformed = _try_read_length_prefix(
                 remaining
             )
