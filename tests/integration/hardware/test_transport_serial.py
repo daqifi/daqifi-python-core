@@ -21,6 +21,7 @@ from daqifi._internal.comm import (
     ConnectionRetryOptions,
     TransportStatusEventArgs,
 )
+from daqifi._internal.serial_read import port_read_timeout
 from daqifi.discovery import DeviceInfo
 from daqifi.transport import SerialStreamTransport
 
@@ -94,8 +95,9 @@ def test_connect_then_disconnect_round_trip(device_info: DeviceInfo) -> None:
         assert isinstance(s, serial.Serial)
         assert s.is_open is True
         # Post-open read timeout should drop to 500ms (matches upstream
-        # behaviour for prompt consumer-thread shutdown).
-        assert s.timeout == pytest.approx(0.5)
+        # behaviour for prompt consumer-thread shutdown); 50 ms on Windows
+        # (#326).
+        assert s.timeout == pytest.approx(port_read_timeout(0.5))
     finally:
         t.close()
     assert t.is_connected is False

@@ -30,16 +30,17 @@ def port_read_timeout(default: Optional[float],
 def uses_blocking_read(port: Any, windows: Optional[bool] = None) -> bool:
     """Does :func:`read_backlog` read ``port`` with the Windows blocking read?
     Only a pyserial port (its class lives in the ``serial`` package) whose
-    read ``timeout`` is a positive number, on Windows: with ``None`` a read
-    would wait for all WIN_READ_SIZE bytes, and with 0 it is the
-    in_waiting read again. ``windows`` overrides the platform check, for
-    tests."""
+    read ``timeout`` is above 0 and at most WIN_PORT_READ_TIMEOUT_S, on
+    Windows: with ``None`` a read would wait for all WIN_READ_SIZE bytes,
+    and a longer timeout would hold a caller's deadline that long. Any
+    other port gets the in_waiting read. ``windows`` overrides the platform
+    check, for tests."""
     windows = sys.platform == "win32" if windows is None else windows
     if not windows or type(port).__module__.split(".")[0] != "serial":
         return False
     timeout = getattr(port, "timeout", None)
     return (isinstance(timeout, (int, float)) and not isinstance(timeout, bool)
-            and timeout > 0)
+            and 0 < timeout <= WIN_PORT_READ_TIMEOUT_S)
 
 
 def read_backlog(port: Any, cap: Optional[int] = None,

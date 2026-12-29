@@ -1322,7 +1322,9 @@ class NyquistDevice:
                 prefix AND whose name begins with ``__END_OF_FILE__``. See
                 ``_read_sd_response`` and python-core #260.
                 On Windows the port is read in reads of up to 50 ms, so a
-                timeout is honoured to within about 50 ms (#326).
+                timeout can be exceeded by up to about 100 ms (calculated,
+                not measured: one read ends after the data it brought, and
+                one more can cross the deadline) (#326).
 
         Returns:
             File contents as string

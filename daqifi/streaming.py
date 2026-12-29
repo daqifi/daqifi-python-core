@@ -434,6 +434,7 @@ class StreamManager:
         # ERROR, or the board keeps streaming.
         self._device_streaming = False
         self._read_buffer = ""  # Buffer for partial data (JSON/CSV)
+        self._port_reads_off = False  # #326 r7: parse buffered data only
         self._tick_rate_hz = None  # Tick rate from metadata header (for timestamp conversion)
         # The device's tick counter is 32 bits and rolls over (about every
         # 102 s at 42 MHz). Ticks are unwrapped per session; see
@@ -907,6 +908,10 @@ class StreamManager:
 
         while len(samples) < num_samples:
             if time.monotonic() > deadline:
+                self._take_buffered(lambda s: (samples.append(s), self._keep(s)),
+                                    lambda: num_samples - len(samples))
+                if len(samples) >= num_samples:
+                    return samples
                 raise TimeoutError(
                     f"Timeout reading {num_samples} samples: {len(samples)} "
                     f"arrived in {timeout:.3g} s"
@@ -963,6 +968,8 @@ class StreamManager:
                 self._dispatch_per_channel(sample)
             else:
                 time.sleep(0.001)
+        self._take_buffered(lambda s: (collected.add_sample(s), self._keep(s)),
+                            lambda: 1)
         # Channels as known now: a CSV stream names its channels in a header
         # that arrives with the data. Without any, those the samples carry.
         collected.channels = list(self._channels) or sorted(
@@ -1003,10 +1010,33 @@ class StreamManager:
         else:
             raise ValueError(f"Unknown streaming format: {self._format}")
 
+    def _keep(self, sample: Sample) -> None:
+        """A read sample also goes to the stream buffer and the per-channel
+        handlers, as in read() / read_all()."""
+        self._buffer.add_sample(sample)
+        self._dispatch_per_channel(sample)
+
+    def _take_buffered(self, add, room) -> None:
+        """At a deadline (#326 r7): hand ``add`` the records already in the
+        buffers, with no port read, while ``room()`` is above 0. A 50 ms
+        read that crossed the deadline then loses none of what it brought."""
+        self._port_reads_off = True
+        try:
+            while room() > 0:
+                sample = self._poll_sample()
+                if sample is None:
+                    return
+                if sample is not _SKIPPED:
+                    add(sample)
+        finally:
+            self._port_reads_off = False
+
     def _read_port(self) -> bytes:
         """The legacy readers' port read (#326): read_backlog's one large
         read, except in callback mode, which reads as before (in_waiting):
         stop() would drop the rest of a large read's records there."""
+        if self._port_reads_off:
+            return b""
         port = self._comm._serial
         if self._callback is not None:
             waiting = port.in_waiting
@@ -1286,6 +1316,16 @@ class StreamManager:
         """
         if self._pending_pb_samples:
             return self._pending_pb_samples.popleft()
+        # #326 r7: frames already buffered (START's reply) are parsed before
+        # a port read, which is made only when they gave nothing.
+        if self._callback is None and self._pb_buffer and not self._port_reads_off:
+            self._port_reads_off = True
+            try:
+                sample = self._read_sample_protobuf()
+            finally:
+                self._port_reads_off = False
+            if sample is not None or self._consumed_record:
+                return sample
 
         # Wrap the entire read+parse pipeline so any transport hiccup
         # (in_waiting probe, serial.read I/O error) or parser failure

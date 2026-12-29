@@ -118,8 +118,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
   a precaution, taken from a test-suite reader that lost whole 512-byte USB
   packets with `read(in_waiting)` (daqifi-nyquist-firmware#1470). If your
   code reads the port itself, a `read(n)` there now returns after at most
-  50 ms with what has arrived, possibly fewer bytes or none. SD timeouts
-  hold to within about 50 ms. Other platforms and TCP are unchanged.
+  50 ms with what has arrived, possibly fewer bytes or none. An SD
+  timeout can be exceeded by up to about 100 ms (calculated from two 50 ms
+  reads, not measured). Other platforms and TCP are unchanged.
 - **`NyquistDevice.connect()` never stops a session on its own** (#299).
   This reverses the default of an earlier, never-released revision of this
   change, where `stop_running=None` stopped a stream left pouring into the

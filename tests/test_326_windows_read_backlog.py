@@ -104,7 +104,7 @@ def test_only_a_pyserial_port_with_a_positive_timeout_on_windows_blocks():
     assert uses_blocking_read(_Port(), windows=True)
     assert not uses_blocking_read(_Port(), windows=False)
     assert not uses_blocking_read(Other(), windows=True)
-    for t in (0, None, True, -1):
+    for t in (0, None, True, -1, 0.2):   # 0.2: above WIN_PORT_READ_TIMEOUT_S
         assert not uses_blocking_read(_Port(timeout=t), windows=True), t
 
 
@@ -304,6 +304,116 @@ def test_callback_stream_reads_as_before_on_windows(windows, fmt, data):
     reads = fake.site_reads("_read_port")
     assert reads and all(r[2] == "_read_port" for r in reads)   # no read_backlog
     assert all(r[0] == r[1] for r in reads)                    # n == in_waiting
+
+
+class _WinBlockingSerial(_WinFakeSerial):
+    """A Windows read waits the whole port timeout when fewer bytes than
+    asked for are there (pyserial's serialwin32 read), then returns them."""
+    __module__ = "serial.serialwin32"   # not inherited: uses_blocking_read checks it
+
+    def read(self, n):              # same frame depth as _WinFakeSerial's
+        time.sleep(WIN_PORT_READ_TIMEOUT_S)
+        self._record(n, len(self.rx))
+        return _st._FakeSerial.read(self, n)
+
+
+_TWO = {
+    1: _JSON,
+    2: _CSV_HEAD + b"1000,2048\n1100,2049\n",
+    0: _st._frame(msg_time_stamp=1000, analog_in_data=[2048])
+       + _st._frame(msg_time_stamp=1100, analog_in_data=[2049]),
+}
+
+
+@pytest.mark.parametrize("fmt", [1, 2, 0], ids=["json", "csv", "protobuf"])
+@pytest.mark.parametrize("call", ["read", "read_all"])
+def test_a_read_that_crosses_the_deadline_loses_no_buffered_record(
+        windows, fmt, call):
+    """pc#328 audit r7 #0: both records come in one 50 ms read that ends past
+    a 15 ms deadline. The second is already buffered, so read(2) returns it
+    and read_all() includes it, instead of leaving it for start() to drop."""
+    fake = _WinBlockingSerial(on_start=_TWO[fmt], start_delay_s=_AFTER_START_S)
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=fmt)
+    sm.start()
+    try:
+        time.sleep(_AFTER_START_S + 0.3)        # both records are waiting
+        before = len(fake.site_reads("_read_port"))
+        if call == "read":
+            got = sm.read(num_samples=2, timeout=0.015)
+        else:
+            got = list(sm.read_all(duration=0.015))
+        reads = fake.site_reads("_read_port")[before:]
+    finally:
+        sm.stop()
+    assert [x.channels[0] for x in got] == [2048, 2049], got
+    assert len(reads) == 1, reads               # no second port read for them
+
+
+def test_protobuf_frames_from_start_are_parsed_before_a_port_read(windows):
+    """pc#328 audit r7 #1: frames that came with START's reply sit in the
+    buffer; read() parses them first and makes no 50 ms port read."""
+    fake = _WinBlockingSerial(on_start=_TWO[0])     # arrives with START
+    sm = _st._manager(fake, channels=[0], sample_rate=10, format=0)
+    sm.start()
+    try:
+        assert sm._pb_buffer, "the test needs START's reply buffered"
+        before = len(fake.site_reads("_read_port"))
+        got = sm.read(num_samples=2, timeout=5.0)
+        reads = fake.site_reads("_read_port")[before:]
+    finally:
+        sm.stop()
+    assert len(got) == 2
+    assert reads == [], reads
+
+
+class _Clock:
+    """devices.py's clock: a read on the Windows path takes 50 ms."""
+
+    def __init__(self):
+        self.t = 1000.0
+
+    def monotonic(self):
+        return self.t
+
+    def sleep(self, dt):
+        self.t += dt
+
+    def time(self):
+        return self.t
+
+
+def test_sd_download_measures_quiet_after_the_read(windows, monkeypatch):
+    """pc#328 audit r7 #4: the 250 ms of quiet that ends a sized download is
+    measured after each empty read (which takes 50 ms on Windows), so a
+    download whose quiet completes just inside the total cap returns."""
+    import daqifi.devices as devices_mod
+    content = b"z" * 512
+    transport = _sd._ScriptedTransport()
+    win = _WinScripted(
+        {b"SD:GET": b"DAQIFI> " + content + END_OF_FILE_MARKER + b"\r\nDAQIFI> "})
+    transport.stream = win
+    device = _sd._UsbLikeStreamingDevice(name="sd-326-q", transport=transport)
+    device.connect()
+    clock = _Clock()
+    real_read = win.read
+
+    def timed_read(n):
+        clock.t += WIN_PORT_READ_TIMEOUT_S
+        return real_read(n)
+
+    try:
+        monkeypatch.setattr(win, "read", timed_read)
+        monkeypatch.setattr(devices_mod, "time", clock)
+        # Quiet completes after the read at +0.34 s (pre-read +0.29 s); a
+        # pre-read clock would see it only at +0.35 s, past this cap.
+        device._SD_DOWNLOAD_TIMEOUT_S = 0.32
+        sink = io.BytesIO()
+        result = device.download_sd_card_file("log.bin", sink,
+                                              expected_size=len(content))
+    finally:
+        monkeypatch.undo()
+        device.disconnect()
+    assert sink.getvalue() == content and result.size_verified
 
 
 # ------------------------------------------------------- the open-time timeout

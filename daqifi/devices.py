@@ -4532,6 +4532,7 @@ class DaqifiStreamingDevice(DaqifiDevice):
             # elsewhere read what is waiting, as before. A Windows read can
             # wait 50 ms, so the deadlines here hold to within about that.
             chunk = read_backlog(raw_stream, self._SD_DOWNLOAD_BUFFER_BYTES)
+            now = time.monotonic()  # the read can take 50 ms (#326 r7)
             if not chunk:
                 quiet = now - last_data >= settle_s or now >= idle_deadline
                 # No size: the device's read-error marker ending what came,
