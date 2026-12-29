@@ -103,6 +103,13 @@ aims to follow [Semantic Versioning](https://semver.org/).
   query lets the START go ahead as before.
 
 ### Behaviour changes
+- **Windows: the newer API's serial transport uses a 50 ms read timeout
+  after open, instead of 500 ms** (#326). On Windows a read for more bytes
+  than have arrived returns only when its timeout runs out, so a slow
+  `DaqifiStreamingDevice` stream could arrive in lumps of up to that long.
+  If your code reads `SerialStreamTransport.stream` itself, a read there
+  now returns after at most 50 ms with what has arrived, possibly fewer
+  bytes or none. `NyquistDevice`, other platforms and TCP are unchanged.
 - **`NyquistDevice.connect()` never stops a session on its own** (#299).
   This reverses the default of an earlier, never-released revision of this
   change, where `stop_running=None` stopped a stream left pouring into the
