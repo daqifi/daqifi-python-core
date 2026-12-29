@@ -26,6 +26,51 @@ aims to follow [Semantic Versioning](https://semver.org/).
   the SD log reader left out because their channels cannot be told, counted
   as `samples` is iterated (#308).
 
+- `NyquistDevice.probe_errors_cleared`: the board errors this connection's
+  own probes popped from the error queue, oldest first, as
+  `SYSTem:ERRor?` replies (each also logged at WARNING). `connect()` clears
+  the queue after a probe or a `verify` callback that may have queued an
+  error; an older error it clears with it is reported here. That covers
+  the pops `connect()` makes (the probe's own, a late-matched probe reply,
+  and its final queue-clear), except a pop whose reply arrives with an
+  unexpected line ahead of it, so it cannot be told apart, one in the final
+  queue-clear (which does not wait) whose reply is more than about 1 s
+  late, and one whose reply arrives only after `connect()` has returned.
+  Such an error is not recorded or logged: it goes unseen, as before. Each pop is
+  recorded where its reply is recognised, so a stray byte after it, or a
+  failure later in the same queue-clear, does not lose it, and the
+  queue-clear's replies are recorded in the same shape as the probe's. A
+  probe pop whose reply misses its 1 s window and then lands while the echo
+  setter runs is recorded whole, not discarded, even when it arrives in two
+  pieces either side of the window or the setter's read, so it no longer stays owed and
+  stalls every later command; one that lands after that is read and
+  recorded by the next plain command's or SD download's wait for it (up
+  to about 6 s), but a metadata refresh discards it unrecorded. Before, a
+  late reply could land inside a file `sd_get_file()` or
+  `sd_get_file_binary()` downloaded, for example right after a
+  `stop_session()` that could not confirm its stop. A plain write waits for an owed
+  pop reply only once: after one 6 s wait has timed out, later writes
+  don't wait for the same reply again, and it stays owed so a later reader
+  that sees it (such as `stop_session()`) still records it. Each later
+  write, and each SD download, still reads once what has already arrived
+  (and up to 0.25 s more while the start of a reply waits for its line
+  end), so a reply that came in the meantime is recorded there, not read
+  into that command's reply or the downloaded file. A port that fails
+  during an SD download's wait raises `RuntimeError`, as `send_command()`
+  does. A pop whose
+  reply never comes therefore costs, measured on a test double, about 9 s
+  in `connect()` after a `verify` callback (before: about 2 s, with no pop,
+  and the next setter's error check read the refusal) and about 10 s after
+  a leftover prompt (before: about 16 s, and every later command about
+  14 s). A reply that comes 7.5 s or more late and arrives while a later
+  command is already reading its own reply is consumed unrecorded by that
+  command, and inside an SD download it ends up in the file. After that,
+  or when a reply never comes, `stop_session()` raises
+  after about 14.5 s although the board stopped, until the device is
+  disconnected and connected again. A port that never answers at all (a wrong port) fails after
+  about 33 s (before: about 27 s), because the identity read's own pop
+  waits for its reply first.
+
 ### Fixed
 - **A stream's first sample is no longer lost to the line end after the
   status reply (#335).** The firmware ends the `SYSInfoPB?` reply with CRLF,
@@ -172,10 +217,16 @@ aims to follow [Semantic Versioning](https://semver.org/).
   reply window, and the echo setter and the metadata query wait for
   `stop_session()`. Any error a probe query, a refusal (`**ERROR`,
   `-113,"..."` or unquoted `-113,...`, matched or late), a refused first
-  `*IDN?` or bytes heard unasked may have queued is popped before
-  `connect()` returns. A `stop_session()` that cannot confirm its stop, or
+  `*IDN?` (matched late, or its reply lost entirely, also when the session
+  defers the setup), bytes heard unasked or a `verify` callback's own
+  query (whether or not the callback read the reply) may have queued is
+  popped before `connect()` returns. An older error the pop clears with it (one no
+  probe caused) is kept, oldest first, in the new
+  `NyquistDevice.probe_errors_cleared` and logged at WARNING, except in the
+  cases named above. A `stop_session()` that cannot confirm its stop, or
   fails or is interrupted while sending it, leaves `session_active`
-  `None`. The identity is always a whole
+  `None`; it forgets the cached SD file sizes on every exit, a raise
+  included. The identity is always a whole
   `DAQiFi,<model>,<serial>,<version>` line whose terminator was received.
   Residuals: a reply to `verify` more than 1.2 s late can be read as the
   interface, so a stream to another transport is taken for one to this
@@ -191,6 +242,23 @@ aims to follow [Semantic Versioning](https://semver.org/).
   serial it is held to.
   `DaqifiStreamingDevice` sends `SYSTem:STReam:STOP` before the echo setter
   instead of after it. Discovery probes are unchanged.
+  Known limitations (accepted), each only under its precondition:
+  - A query of the state's shape (`*IDN?;:...`) that the caller sends
+    itself, through `verify` or `send_query`, and that is answered late
+    can be taken as the state: a recording then reads as idle, or an
+    ignored STOP as confirmed.
+  - An I/O error (EIO) while a stop's confirmation is read, then that
+    reply arriving late and a session restarted elsewhere, can make a
+    retried `stop_session()` confirm a stop that did not happen.
+  - A state reply more than about 18 s late can be read as the identity
+    (`firmware_version` then ends in `;<condition>`).
+  - `SYSTem:ERRor?` replies more than about 1.1 s late, during the pop at
+    the end of `connect()`, can make the next setter the board refused
+    read as a success.
+  - A `verify` refusal that arrives after `connect()` has returned
+    (measured: 3.0 s after `verify` returned, on an idle board) is not
+    popped, and the next setter's error check reads it. `connect()`
+    cannot pop an error whose reply has not arrived.
 - `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
   refuses the start, instead of returning as if logging had begun. It clears
   the error queue first with `*CLS` (which also clears the event status
