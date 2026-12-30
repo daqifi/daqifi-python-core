@@ -42,6 +42,7 @@ of the values divided by the difference of the voltages.
 | | `port` | `auto`, or a serial port when there is more than one board |
 | | `id` | The board in the topics. Without it, that is the serial number |
 | | `every` | Seconds between two analog values, 2 or more. It is 10 |
+| | `take_over` | `yes` ends a stream that looks like an old one of this program, see below. It is `no` |
 | `[AI0]` to `[AI15]` | `name`, `unit`, `scale`, `offset` | An analog input |
 | | `class` | The [kind of value](https://www.home-assistant.io/integrations/sensor/#device-class), such as `humidity`. The usual units of voltage, current, power, temperature and pressure need none |
 | `[DIO0]` to `[DIO15]` | `name` | A digital input |
@@ -61,9 +62,13 @@ together. The log of Home Assistant says so.
 - When the cable is out or the program stops, the values become unavailable. The
   program looks for the board again every 5 seconds.
 - A board that is recording to its SD card, or streaming for another program, is left alone until it is done.
-- After a replug, or when the program was killed, it finds its own old stream and starts again.
-  It knows that stream by its rate of 110 samples a second. So it can also stop a USB
-  stream that another program runs at 105 to 115 samples a second. Use another rate there.
+- A board with a battery goes on with its stream after a replug, or when the program was
+  killed. The program can't be sure that this stream is its own, so it leaves the board
+  alone until you restart it. If no other program uses the board, set `take_over = yes`.
+  Then the program ends a stream to USB alone at 105 to 115 samples a second, which is how
+  its own looks, and goes on without you. A recording on the SD card is never ended.
+- The program stays with the board that it found first. Another one in its place is left
+  alone until you start the program again.
 - Other programs can't use the board while this one runs.
 
 **Outputs.** A line that was an input becomes an output at low. An output keeps its

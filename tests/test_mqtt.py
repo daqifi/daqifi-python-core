@@ -77,7 +77,7 @@ def wait_for(condition, seconds=15):
 class FakeBoard:
     model, firmware, serial_number = "Nq1", "3.10.0", "1234567890123456"
 
-    def __init__(self, settings=None):
+    def __init__(self, settings=None, serial_number=None):
         self.problem = None
         self.switched = []
         self.is_closed = False
@@ -215,26 +215,72 @@ def leave_a_stream(port, rate):
         time.sleep(0.3)
 
 
-def test_its_own_old_stream_does_not_keep_it_out(start, simulated):
+TAKE_OVER = SETTINGS.replace("[AI0]", "take_over = yes\n[AI0]", 1)
+
+
+def test_with_take_over_its_own_old_stream_does_not_keep_it_out(start, simulated):
     leave_a_stream(simulated.port, mqtt.SAMPLE_RATE)
 
-    bridge, broker = start(SETTINGS.format(port=simulated.port), mqtt.Board)
+    bridge, broker = start(TAKE_OVER.format(port=simulated.port), mqtt.Board)
 
     wait_for(lambda: broker.values("ai0"), 25)
     assert broker.values("status")[-1] == "online"
 
 
-@pytest.mark.parametrize("rate, interface", [
-    (100, 0),  # another program
-    (mqtt.SAMPLE_RATE, 3),  # a recording on the SD card, with a stream beside it
+@pytest.mark.parametrize("text, rate, interface", [
+    (SETTINGS, mqtt.SAMPLE_RATE, 0),  # it can be its own, or that of another program
+    (TAKE_OVER, 100, 0),  # another program
+    (TAKE_OVER, mqtt.SAMPLE_RATE, 3),  # a recording on the SD card, with a stream beside it
 ])
-def test_the_stream_of_someone_else_goes_on(simulated, rate, interface):
+def test_the_stream_of_someone_else_goes_on(simulated, text, rate, interface):
     leave_a_stream(simulated.port, rate)
     simulated.interface = interface
 
     with pytest.raises(BoardNotReady, match="another program"):
-        mqtt.Board(read_settings(SETTINGS.format(port=simulated.port), {}))
+        mqtt.Board(read_settings(text.format(port=simulated.port), {}))
     assert simulated.is_streaming
+
+
+@pytest.mark.parametrize("board_id", ["id = greenhouse", ""])
+@pytest.mark.parametrize("streams", [False, True])
+def test_another_board_in_its_place_is_left_alone(start, simulated, monkeypatch, caplog, board_id, streams):
+    from simulated_board import SimulatedBoard
+
+    monkeypatch.setattr(mqtt, "RETRY_EVERY", 0.2)
+    ports = [simulated.port]
+    monkeypatch.setattr(mqtt.Board, "_find", staticmethod(lambda: ports[0]))
+    opened = []
+
+    def open_board(*args):
+        opened.append(mqtt.Board(*args))
+        return opened[-1]
+
+    base = f"daqifi/{'greenhouse' if board_id else simulated._serial}"
+    text = TAKE_OVER.replace("id = greenhouse", board_id).format(port="auto")
+    with SimulatedBoard(serial=0xABCDEF) as other:
+        bridge, broker = start(text, open_board)
+        wait_for(lambda: f"{base}/ai0" in [t for t, _, _ in broker.sent])
+        if streams:
+            leave_a_stream(other.port, mqtt.SAMPLE_RATE)
+        ports[0] = other.port
+
+        def gone():
+            raise BoardNotReady("The board sends nothing any more.")
+
+        opened[0].check = gone
+        wait_for(lambda: "not the board" in caplog.text, 60)
+        sent = len(broker.sent)
+        broker.deliver(f"{base}/dio5/set", b"ON")
+        time.sleep(1)
+
+        assert len(opened) == 1
+        assert (other._directions, other._outputs) == (0, 0)
+        assert other.is_streaming == streams
+        assert broker.sent[sent - 1:] == [(f"{base}/status", "offline", True)]
+
+        # The first board comes back, and it goes on.
+        ports[0] = simulated.port
+        wait_for(lambda: broker.sent[-1][0] != f"{base}/status" and len(opened) == 2, 60)
 
 
 def test_a_stream_that_hides_the_identity_is_also_someone_elses(monkeypatch):
@@ -245,11 +291,10 @@ def test_a_stream_that_hides_the_identity_is_also_someone_elses(monkeypatch):
     error.session_stream_pouring = True
 
     def connect(port, **options):
-        assert not options, "this stops the stream"
+        assert not options, "this can stop the stream"
         raise error
 
     monkeypatch.setattr(mqtt.NyquistDevice, "connect", connect)
-    monkeypatch.setattr(mqtt, "_is_left_over", lambda port: False)
     settings = read_settings(SETTINGS.format(port="x"), {})
     with pytest.raises(BoardNotReady, match="another program"):
         mqtt.Board(settings)
@@ -289,7 +334,7 @@ def test_home_assistant_learns_what_there_is_and_what_left(start):
 
 def test_only_a_new_command_switches_an_output(start, caplog):
     boards = []
-    bridge, broker = start(SETTINGS.format(port="x"), lambda s: boards.append(FakeBoard()) or boards[-1])
+    bridge, broker = start(SETTINGS.format(port="x"), lambda *_: boards.append(FakeBoard()) or boards[-1])
     wait_for(lambda: f"{BASE}/dio5/set" in broker.topics)
 
     broker.deliver(f"{BASE}/status", b"offline", retain=True)  # its own, and no command
@@ -309,7 +354,7 @@ def test_a_board_that_is_gone_is_unavailable_and_comes_back(start, monkeypatch, 
     monkeypatch.setattr(mqtt, "RETRY_EVERY", 0.05)
     boards = []
 
-    def open_board(settings):
+    def open_board(settings, serial_number):
         if len(boards) == 1 and len(caplog.records) < 1:
             raise BoardNotReady("No board found.")
         boards.append(FakeBoard())

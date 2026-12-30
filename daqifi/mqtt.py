@@ -23,7 +23,6 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-import serial
 from google.protobuf.message import DecodeError
 
 from ._internal import scpi_commands
@@ -33,7 +32,7 @@ from .device import NyquistDevice
 from .devices import AnalogChannel, DaqifiDeviceFactory
 from .discovery import DeviceFinder
 from .exceptions import ConnectionError as DAQiFiConnectionError
-from .exceptions import DAQiFiError
+from .exceptions import DAQiFiError, DeviceVerificationError
 from .version import __version__
 
 log = logging.getLogger("daqifi.mqtt")
@@ -51,8 +50,13 @@ RETRY_EVERY = 5.0
 
 BUSY = (
     "The board is recording or sending samples for another program, and that goes first. When it is done, this "
-    "program starts by itself. If no other program uses the board, restart it: pull the USB cable and hold the "
-    "button until the light goes out.")
+    "program starts by itself. If no other program uses the board, it can be an old stream of this one. Then "
+    "restart the board: pull the USB cable and hold the button until the light goes out. Or set take_over = yes in "
+    "[board].")
+
+OTHER_BOARD = (
+    "This is not the board that this program started with, so it is left alone. Plug the first one in again, or "
+    "start this program again to use this one.")
 
 #: What Home Assistant calls a quantity, for the units that leave no doubt.
 CLASSES = {
@@ -80,6 +84,9 @@ port = auto
 id = greenhouse
 # Seconds between two readings of the analog inputs.
 every = 10
+# yes only when no other program uses this board. Then a stream that a killed run of
+# this program left behind is ended, and it goes on without you.
+take_over = no
 
 # One section for each input. An LM35 gives 10 mV for each degree.
 [AI0]
@@ -144,11 +151,12 @@ class Settings:
     board_port: str = "auto"
     board_id: Optional[str] = None
     every: float = 10.0
+    take_over: bool = False
 
 
 _KEYS = {
     "mqtt": {"host", "port", "username", "password", "tls", "discovery_prefix"},
-    "board": {"name", "port", "id", "every"},
+    "board": {"name", "port", "id", "every", "take_over"},
     "ai": {"name", "unit", "scale", "offset", "class"},
     "di": {"name", "class", "inverted", "output"},
     "do": {"name", "output"},
@@ -202,6 +210,7 @@ def read_settings(text: str, environment: Mapping[str, str] = os.environ) -> Set
         board_port=board.get("port") or "auto",
         board_id=board_id,
         every=_number(board, "every", 10.0, 2.0),
+        take_over=_yes(board, "take_over"),
         channels=tuple(sorted(channels, key=lambda c: (c.kind, c.index))),
     )
 
@@ -254,31 +263,44 @@ def _decimals(scale: float) -> int:
     return min(6, max(0, math.ceil(-math.log10(step) - 1e-9))) if step else 0
 
 
-def _is_left_over(port: str) -> bool:
-    """Whether the stream that pours into this port is one that this program started.
+def _can_be_left_over(link: Any, serial_number: Optional[str]) -> bool:
+    """Whether the stream that pours into this open port can be one that this program started.
 
     A board with a battery goes on with its stream when the cable is out or the
-    program is killed. It then looks like the stream of another program, except for
-    two things: the rate, which hardly anyone else uses, and that it goes to USB
-    alone. One that also goes to the SD card is a recording. The query is one that
-    the firmware answers during a stream.
-    """
-    with serial.Serial(port, 115200, timeout=0.05, write_timeout=1, exclusive=True) as link:
-        def listen(seconds: float) -> bytes:
-            end = time.monotonic() + seconds
-            data = b""
-            while time.monotonic() < end:
-                data += link.read(link.in_waiting or 1)
-            return data
+    program is killed. That stream has the rate of this program, and it goes to USB
+    alone: one that also goes to the SD card is a recording. This is no proof,
+    because another program can use the same rate. So it is asked only with
+    ``take_over``. The firmware answers both queries during a stream.
 
-        listen(0.5)  # what waited in the buffers would count as faster
-        started = time.monotonic()
-        rate = _split(listen(2.0))[0] / (time.monotonic() - started)
-        if abs(rate - SAMPLE_RATE) > SAMPLE_RATE * 0.05:
-            return False
-        link.write(b"SYSTem:STReam:INTerface?\r\n")
-        answer = _split(listen(1.0))[1]
-    return re.findall(rb"(?<![0-9])([0-9])\r\n", answer) == [b"0"]
+    Args:
+        link: the port, before anything else is written to it.
+        serial_number: the board that it must be, or None for any.
+    """
+    def listen(seconds: float) -> bytes:
+        end = time.monotonic() + seconds
+        data = b""
+        while time.monotonic() < end:
+            data += link.read(link.in_waiting or 1)
+        return data
+
+    listen(0.5)  # what waited in the buffers would count as faster
+    started = time.monotonic()
+    rate = _split(listen(2.0))[0] / (time.monotonic() - started)
+    if abs(rate - SAMPLE_RATE) > SAMPLE_RATE * 0.05:
+        return False
+    link.write(b"SYSTem:STReam:INTerface?\r\n")
+    if re.findall(rb"(?<![0-9])([0-9])\r\n", _split(listen(1.0))[1]) != [b"0"]:
+        return False
+    if serial_number is None:
+        return True
+    link.write(b"*IDN?\r\n")
+    # In hex there, and decimal in the metadata.
+    found = re.findall(rb"DAQiFi,[^,\r\n]*,([0-9A-Fa-f]+),[^\r\n]*\r\n", _split(listen(1.0))[1])
+    if len(found) != 1:
+        return False
+    if int(found[0], 16) != int(serial_number):
+        raise BoardNotReady(OTHER_BOARD)
+    return True
 
 
 def _split(data: bytes) -> Tuple[int, bytes]:
@@ -302,9 +324,16 @@ def _split(data: bytes) -> Tuple[int, bytes]:
 
 
 class Board:
-    """The board on USB, with its channels set up as the settings say, and a stream that runs."""
+    """The board on USB, with its channels set up as the settings say, and a stream that runs.
 
-    def __init__(self, settings: Settings) -> None:
+    Args:
+        settings: the settings file.
+        serial_number: the only board that may be used, or None for any. Another
+            one is left as it is.
+    """
+
+    def __init__(self, settings: Settings, serial_number: Optional[str] = None) -> None:
+        self._take_over = settings.take_over
         self._analog = [c for c in settings.channels if c.kind == "ai"]
         self._digital = [c for c in settings.channels if c.kind != "ai"]
         self._lock = threading.Lock()
@@ -312,11 +341,12 @@ class Board:
         self._lines: Optional[int] = None
         self._last_sample = time.monotonic()
         port = settings.board_port if settings.board_port != "auto" else self._find()
-        self._prepare(port)
+        self.serial_number = self._prepare(port, serial_number)
         self._device = DaqifiDeviceFactory.connect_serial(port)
         try:
             metadata = self._device.metadata
-            self.serial_number = str(metadata.serial_number)
+            if str(metadata.serial_number) != self.serial_number:
+                raise BoardNotReady(OTHER_BOARD)
             self.firmware = str(metadata.firmware_version)
             self._inputs = [c for c in self._device.channels if isinstance(c, AnalogChannel)]
             highest = max((c.index for c in self._analog), default=0)
@@ -342,8 +372,10 @@ class Board:
                 f"There are {len(found)} boards. Set port in [board] to one of: {', '.join(b.port for b in found)}.")
         return found[0].port
 
-    def _prepare(self, port: str) -> None:
+    def _prepare(self, port: str, serial_number: Optional[str]) -> str:
         """What must happen before a stream runs, with commands that the board confirms.
+
+        Returns the serial number of the board.
 
         DaqifiDeviceFactory stops whatever the board is doing. This looks first,
         because a recording on the SD card must not end for a dashboard.
@@ -355,14 +387,24 @@ class Board:
             # with another error than StreamRunningError. Both have this mark.
             if not getattr(exc, "session_stream_pouring", False):
                 raise
-            if not _is_left_over(port):
+            if not self._take_over:
                 raise BoardNotReady(BUSY) from None
-            log.info("The board still sends for an earlier run of this program. Starting again.")
-            device = NyquistDevice.connect(port, stop_running=True)
+            try:
+                # On the same open port, so that it is still this stream and this board.
+                device = NyquistDevice.connect(
+                    port, stop_running=True, verify=lambda link: _can_be_left_over(link, serial_number))
+            except DeviceVerificationError:
+                raise BoardNotReady(BUSY) from None
+            log.info("Ended a stream that an earlier run of this program left behind.")
         with device:
             # Not False: when the state can't be read, something may be running.
             if device.session_active is not False:
                 raise BoardNotReady(BUSY)
+            found = str(device.metadata.serial_number or device.refresh_metadata().serial_number)
+            if not found:
+                raise BoardNotReady("The board did not give its serial number.")
+            if serial_number is not None and found != serial_number:
+                raise BoardNotReady(OTHER_BOARD)
             self.model = device.model
             for channel in self._digital:
                 line = device.digital_io[channel.index]
@@ -373,6 +415,7 @@ class Board:
                 if output:
                     # The line may have a level from before that nobody knows here.
                     line.state = False
+        return found
 
     def _on_frame(self, frame: Any) -> None:
         """One tick of the stream, on the thread that reads the port."""
@@ -440,12 +483,14 @@ class Bridge:
     ``publish``, ``subscribe`` and ``will_set``.
     """
 
-    def __init__(self, settings: Settings, client: Any, open_board: Callable[[Settings], Any] = Board) -> None:
+    def __init__(self, settings: Settings, client: Any, open_board: Callable[[Settings, Optional[str]], Any] = Board) -> None:
         self._settings = settings
         self._client = client
         self._open_board = open_board
         self._board: Optional[Any] = None
         self._id = settings.board_id
+        # The board that the topics and the switches are for, whatever its name in them.
+        self._serial_number: Optional[str] = None
         # From the thread of the client to the one that owns the board.
         self._commands: "queue.Queue[Tuple[Channel, bool]]" = queue.Queue()
         self._stopping = threading.Event()
@@ -554,7 +599,8 @@ class Bridge:
         try:
             while not self._stopping.is_set():
                 try:
-                    self._board = self._open_board(self._settings)
+                    self._board = self._open_board(self._settings, self._serial_number)
+                    self._serial_number = self._board.serial_number
                     if self._id is None:
                         self._id = self._board.serial_number
                     if not connected:
