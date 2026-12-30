@@ -521,17 +521,17 @@ class Bridge:
             if message.payload == b"online":
                 self._greet.set()
             return
-        # A stored command can be from last week. Only a new one may switch an output.
-        if message.retain:
-            log.warning("Ignored a stored command on %s", message.topic)
-            return
         for channel in self._settings.channels:
-            if channel.kind == "do" and message.topic == f"{self.base}/{channel.key}/set":
-                if message.payload in (b"ON", b"OFF"):
-                    self._commands.put((channel, message.payload == b"ON"))
-                    self._wake.set()
-                else:
-                    log.warning("Ignored a command that is not ON or OFF on %s", message.topic)
+            if channel.kind != "do" or message.topic != f"{self.base}/{channel.key}/set":
+                continue
+            # A stored command can be from last week. Only a new one may switch an output.
+            if message.retain:
+                log.warning("Ignored a stored command on %s", message.topic)
+            elif message.payload in (b"ON", b"OFF"):
+                self._commands.put((channel, message.payload == b"ON"))
+                self._wake.set()
+            else:
+                log.warning("Ignored a command that is not ON or OFF on %s", message.topic)
 
     # ---- the thread that owns the board ----
 

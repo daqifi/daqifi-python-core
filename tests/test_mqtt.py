@@ -287,12 +287,15 @@ def test_home_assistant_learns_what_there_is_and_what_left(start):
     wait_for(lambda: broker.values("ai0") and any(t == topic for t, _, _ in broker.sent), 2)
 
 
-def test_only_a_new_command_switches_an_output(start):
+def test_only_a_new_command_switches_an_output(start, caplog):
     boards = []
     bridge, broker = start(SETTINGS.format(port="x"), lambda s: boards.append(FakeBoard()) or boards[-1])
     wait_for(lambda: f"{BASE}/dio5/set" in broker.topics)
 
+    broker.deliver(f"{BASE}/status", b"offline", retain=True)  # its own, and no command
+    assert not caplog.records
     broker.deliver(f"{BASE}/dio5/set", b"ON", retain=True)
+    assert "stored command" in caplog.text
     broker.deliver(f"{BASE}/dio5/set", b"on")
     broker.deliver(f"{BASE}/dio3/set", b"ON")  # an input
     broker.deliver(f"{BASE}/dio5/set", b"ON")
