@@ -7,6 +7,9 @@ aims to follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `daqifi-mqtt` sends the values of a board on USB to an MQTT broker, for Home
+  Assistant, Node-RED and other programs ([docs/mqtt.md](docs/mqtt.md)). It needs
+  `pip install "daqifi[mqtt]"`.
 - Three notebooks in `examples/notebooks` (read a voltage, record to a CSV
   file, plot a signal), and `examples/simulated_board.py`, a simulated
   Nyquist 1 to try them without a board on Linux and macOS.
@@ -17,6 +20,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `DeviceFinder` found are the version of the firmware (`3.10.0`). They were the
   last field of `*IDN?`, which is `01-02` in every version. That field is still
   returned when the device does not answer `SYSInfoPB?`.
+- `DaqifiDeviceFactory.connect_serial` opens a virtual serial port (a pty, socat),
+  which has no DTR and RTS lines.
 
 ## [0.3.0] - 2026-12-30
 

@@ -16,6 +16,7 @@ in ``_internal/comm.py``).
 
 from __future__ import annotations
 
+import errno
 import io
 import logging
 import selectors
@@ -733,24 +734,16 @@ class SerialStreamTransport:
                     except Exception:
                         pass
                     self._serial = None
-                self._serial = serial.Serial(
-                    port=self._port_name,
-                    baudrate=self._baud_rate,
-                    parity=self._parity,
-                    bytesize=self._data_bits,
-                    stopbits=self._stop_bits,
-                    timeout=options.connection_timeout,
-                    write_timeout=options.connection_timeout,
-                    dsrdtr=False,
-                    # Never share the port with another python-core session
-                    # (an advisory flock on POSIX; Windows is exclusive
-                    # anyway): a second open fails instead of taking a share
-                    # of this session's data.
-                    exclusive=True,
-                )
+                self._serial = self._open_port(options.connection_timeout)
                 # pyserial 3.5 supports setting these after open().
-                self._serial.dtr = self._enable_dtr
-                self._serial.rts = self._enable_rts
+                try:
+                    self._serial.dtr = self._enable_dtr
+                    self._serial.rts = self._enable_rts
+                except OSError as exc:
+                    # A virtual port (a pty, socat) has no such lines. pyserial
+                    # ignores the same two errors when it opens a port.
+                    if exc.errno not in (errno.ENOTTY, errno.EINVAL):
+                        raise
 
                 # Bump the OS-level USB CDC driver buffers (Windows
                 # SetupComm, no-op on Linux/macOS where the kernel
@@ -826,6 +819,23 @@ class SerialStreamTransport:
         self._notify_status(False, last_exc)
         raise RuntimeError("Connection failed after all retry attempts.")
 
+    def _open_port(self, timeout: float) -> serial.Serial:
+        return serial.Serial(
+            port=self._port_name,
+            baudrate=self._baud_rate,
+            parity=self._parity,
+            bytesize=self._data_bits,
+            stopbits=self._stop_bits,
+            timeout=timeout,
+            write_timeout=timeout,
+            dsrdtr=False,
+            # Never share the port with another python-core session
+            # (an advisory flock on POSIX; Windows is exclusive
+            # anyway): a second open fails instead of taking a share
+            # of this session's data.
+            exclusive=True,
+        )
+
     def disconnect(self) -> None:
         # Idempotent disconnect: don't early-return on
         # `not is_connected`. Match the TcpStreamTransport behavior
@@ -891,6 +901,30 @@ class SerialStreamTransport:
     def _raise_if_disposed(self) -> None:
         if self._disposed:
             raise RuntimeError("SerialStreamTransport has been closed.")
+
+
+class OpenSerialTransport(SerialStreamTransport):
+    """A serial port that is open already, with a board that was checked on it.
+
+    A port that is closed and opened again by its name can lead to another board
+    by then. This transport goes on with the same handle and never opens one.
+    """
+
+    def __init__(self, port: serial.Serial) -> None:
+        super().__init__(port.port, port.baudrate)
+        self._open: Optional[serial.Serial] = port
+
+    def _open_port(self, timeout: float) -> serial.Serial:
+        port, self._open = self._open, None
+        if port is None:
+            raise RuntimeError("This transport can connect only once.")
+        try:
+            port.timeout = port.write_timeout = timeout
+            port.reset_input_buffer()
+        except BaseException:
+            port.close()
+            raise
+        return port
 
 
 # ---- UdpTransport ------------------------------------------------------------

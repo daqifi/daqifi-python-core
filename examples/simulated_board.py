@@ -8,7 +8,7 @@ It prints the name of its port. Give that name to an example, or to a notebook
 through the DAQIFI_PORT environment variable. Linux and macOS only: Windows has
 no virtual serial ports of its own.
 
-It knows only the commands that the notebooks need. The values are made up: a
+It knows only the commands that the notebooks and daqifi-mqtt need. The values are made up: a
 sine wave on each input, with another period on each. It says nothing about how a
 real board behaves under load or after a fault.
 """
@@ -25,18 +25,23 @@ import time
 TICK_HZ = 50_000_000
 INPUTS = 16
 LINES = 16
+RESOLUTION = 4096
+RANGE = 5.0
+SERIAL = 1234567890123456
 #: The last field is the same in every firmware release. The version is in the reply to SYSInfoPB?.
-IDENTITY = "DAQiFi,Nq1,1234567890123456,01-02"
+IDENTITY = "DAQiFi,Nq1,{serial:X},01-02"
 FIRMWARE = "3.10.0"
 
 
 class SimulatedBoard:
     """Answers on a virtual serial port until ``close()``."""
 
-    def __init__(self) -> None:
+    def __init__(self, serial: int = SERIAL) -> None:
         import pty
         import tty
 
+        self._serial = serial
+        self._identity = IDENTITY.format(serial=serial)
         self._board, self._client = pty.openpty()
         tty.setraw(self._client)
         os.set_blocking(self._board, False)
@@ -44,6 +49,11 @@ class SimulatedBoard:
         self.port = os.ttyname(self._client)
         self._enabled = set()
         self._outputs = 0
+        #: What is connected to the digital lines, one bit for each.
+        self.inputs = 0
+        self._sends_lines = False
+        #: Where a stream goes: 0 is USB, 1 WiFi, 2 the SD card, 3 USB and the SD card.
+        self.interface = 0
         self._directions = 0
         self._errors = []
         self._format = 0
@@ -66,6 +76,10 @@ class SimulatedBoard:
 
     def __exit__(self, *_) -> None:
         self.close()
+
+    @property
+    def is_streaming(self) -> bool:
+        return self._rate > 0
 
     def volts(self, channel: int, seconds: float) -> float:
         """What an input measures at a moment."""
@@ -116,25 +130,31 @@ class SimulatedBoard:
         name, _, value = line.partition(" ")
         name = name.upper()
         if name == "*IDN?":
-            self._send(IDENTITY)
+            self._send(self._identity)
         elif name == "*IDN?;:STATUS:OPERATION:CONDITION?":
-            self._send(f"{IDENTITY};{16 if self._rate else 0}")
+            self._send(f"{self._identity};{16 if self._rate else 0}")
         elif name == "SYSTEM:STREAM:STOP":
             self._rate = 0
         elif name == "SYSTEM:STREAM:INTERFACE?":
-            self._send("0")
+            self._send(str(self.interface))
         elif name == "SYSTEM:SYSINFOPB?":
             self._send_info()
         elif name == "SYSTEM:ERROR?":
             self._send(self._errors.pop(0) if self._errors else '0,"No error"')
+        elif name == "DIO:PORT:STATE":
+            self._outputs = self._port_value(value, self._outputs)
         elif self._rate:
             self._refuse(-221, "Settings conflict")
-        elif name == "SYSTEM:ECHO":
+        elif name in ("SYSTEM:ECHO", "SYSTEM:STREAM:INTERFACE"):
             pass
         elif name == "SYSTEM:STREAM:FORMAT":
             self._format = int(value)
         elif name == "SYSTEM:STREAM:START":
             self._start_stream(int(value))
+        elif name == "SYSTEM:POWER:STATE":
+            pass
+        elif name == "ENABLE:VOLTAGE:DC":
+            self._enabled = {i for i in range(INPUTS) if int(value) >> i & 1}
         elif name == "ENABLE:VOLTAGE:DC?":
             self._send(str(sum(1 << i for i in self._enabled)))
         elif name == "CONFIGURE:ADC:CHANNEL?":
@@ -147,21 +167,31 @@ class SimulatedBoard:
         elif name == "DIO:PORT:DIRECTION":
             self._directions = self._port_value(value, self._directions)
         elif name == "DIO:PORT:STATE?":
-            self._send(str(self._outputs & self._directions))
-        elif name == "DIO:PORT:STATE":
-            self._outputs = self._port_value(value, self._outputs)
+            self._send(str(self._levels()))
+        elif name == "DIO:PORT:ENABLE":
+            self._sends_lines = value == "1"
         else:
             self._refuse(-113, "Undefined header")
 
+    def _levels(self) -> int:
+        return self._outputs & self._directions | self.inputs & ~self._directions
+
     def _send_info(self) -> None:
+        self._send_message(
+            device_pn="Nq1", device_sn=self._serial, device_fw_rev=FIRMWARE, timestamp_freq=TICK_HZ,
+            analog_in_port_num=INPUTS, analog_in_res=RESOLUTION, analog_in_port_range=[RANGE] * INPUTS,
+            digital_port_num=LINES,
+        )
+
+    def _send_message(self, **fields) -> None:
         from daqifi._internal.proto.DaqifiOutMessage_pb2 import DaqifiOutMessage
 
-        info = DaqifiOutMessage(
-            device_pn="Nq1", device_fw_rev=FIRMWARE, timestamp_freq=TICK_HZ,
-            analog_in_port_num=INPUTS, digital_port_num=LINES,
-        ).SerializeToString()
-        assert len(info) < 128  # so its length fits into the one byte before it
-        self._write(bytes([len(info)]) + info)
+        message = DaqifiOutMessage(**fields).SerializeToString()
+        length, size = b"", len(message)
+        while size > 127:
+            length += bytes([size & 127 | 128])
+            size >>= 7
+        self._write(length + bytes([size]) + message)
 
     @staticmethod
     def _port_value(value: str, old: int) -> int:
@@ -173,16 +203,24 @@ class SimulatedBoard:
         return old | 1 << line if state else old & ~(1 << line)
 
     def _start_stream(self, rate: int) -> None:
-        if self._format != 1:
-            self._refuse(-221, "Settings conflict")  # Only JSON is simulated.
+        if self._format not in (0, 1):
+            self._refuse(-221, "Settings conflict")  # CSV is not simulated.
             return
-        self._send(json.dumps({"meta": {"dev": "Nyquist NQ1", "tick_hz": TICK_HZ}}))
+        if self._format == 1:
+            self._send(json.dumps({"meta": {"dev": "Nyquist NQ1", "tick_hz": TICK_HZ}}))
         self._rate = rate
         self._due = time.monotonic()
 
     def _send_record(self) -> None:
         seconds = self._due - self._start
         self._due += 1 / self._rate
+        if self._format == 0:
+            self._send_message(
+                msg_time_stamp=int(seconds * TICK_HZ) % 2**32,
+                analog_in_data=[round(self.volts(c, seconds) / RANGE * RESOLUTION) for c in sorted(self._enabled)],
+                digital_data=self._levels().to_bytes(2, "little") if self._sends_lines else b"",
+            )
+            return
         self._send(json.dumps({
             "ts": int(seconds * TICK_HZ) % 2**32,
             "ai": [{"ch": c, "val": round(self.volts(c, seconds), 4)} for c in sorted(self._enabled)],

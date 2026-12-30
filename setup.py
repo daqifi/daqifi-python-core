@@ -146,11 +146,14 @@ setup(
         "hid": [
             "hidapi>=0.14",
         ],
+        # daqifi-mqtt: Home Assistant, Node-RED and other MQTT programs.
+        "mqtt": [
+            "paho-mqtt>=2.0,<3",
+        ],
     },
     entry_points={
         "console_scripts": [
-            # Future CLI tools can be added here
-            # "daqifi-discover=daqifi.cli:discover",
+            "daqifi-mqtt=daqifi.mqtt:main",
         ],
     },
     include_package_data=True,
