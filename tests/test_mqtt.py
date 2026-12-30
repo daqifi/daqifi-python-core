@@ -190,7 +190,8 @@ def test_a_board_that_records_is_left_alone(monkeypatch):
 
     connection = Connection()
     monkeypatch.setattr(mqtt.NyquistDevice, "connect", lambda port: connection)
-    monkeypatch.setattr(mqtt.DaqifiDeviceFactory, "connect_serial", lambda port: pytest.fail("this stops the recording"))
+    monkeypatch.setattr(
+        mqtt.DaqifiDeviceFactory, "_connect_with_transport", lambda *_: pytest.fail("this stops the recording"))
 
     with pytest.raises(BoardNotReady, match="recording"):
         mqtt.Board(read_settings(SETTINGS.format(port="x"), {}))
@@ -281,6 +282,37 @@ def test_another_board_in_its_place_is_left_alone(start, simulated, monkeypatch,
         # The first board comes back, and it goes on.
         ports[0] = simulated.port
         wait_for(lambda: broker.sent[-1][0] != f"{base}/status" and len(opened) == 2, 60)
+
+
+def test_a_board_that_takes_the_port_after_the_check_is_left_alone(simulated, monkeypatch):
+    """The name of the port leads to another board from the second time on that it is opened."""
+    import serial
+    from simulated_board import SimulatedBoard
+
+    opened = []
+    real = serial.Serial
+
+    def open_port(*args, **options):
+        opened.append(options["port"])
+        if len(opened) > 1:
+            options["port"] = other.port
+        return real(*args, **options)
+
+    with SimulatedBoard(serial=0xABCDEF) as other:
+        leave_a_stream(other.port, mqtt.SAMPLE_RATE)
+        other.interface = 3  # it records to its SD card too
+        monkeypatch.setattr(serial, "Serial", open_port)
+
+        board = mqtt.Board(read_settings(SETTINGS.format(port=simulated.port), {}))
+        try:
+            wait_for(board.read_analog)
+        finally:
+            board.close()
+
+        assert board.serial_number == str(simulated._serial)
+        assert other.is_streaming
+        assert opened == [simulated.port]
+        wait_for(lambda: not simulated.is_streaming)
 
 
 def test_a_stream_that_hides_the_identity_is_also_someone_elses(monkeypatch):

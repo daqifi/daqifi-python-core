@@ -633,6 +633,15 @@ class NyquistDevice:
         dio_channels = [DigitalIOChannel(i, self._comm) for i in range(16)]
         self._digital_io = DigitalIO(dio_channels)
 
+    def _detach_port(self) -> Any:
+        """Gives the open port to the caller, who closes it. This device is then disconnected.
+
+        Nothing is written, so the echo of the board stays off.
+        """
+        port = self._comm.detach()
+        self.disconnect()
+        return port
+
     def disconnect(self):
         """Disconnect from device"""
         # A listing from this session is not a safe download length for

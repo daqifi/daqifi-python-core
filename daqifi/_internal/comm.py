@@ -1827,6 +1827,13 @@ class SerialInterface:
         except (serial.SerialException, OSError):
             pass
 
+    def detach(self) -> serial.Serial:
+        """Give the open port away, and WRITE NOTHING. The caller closes it."""
+        if not self.is_open():
+            raise RuntimeError("Serial port not open")
+        port, self._serial = self._serial, None
+        return port
+
     def open(self) -> bool:
         """
         Open serial connection.

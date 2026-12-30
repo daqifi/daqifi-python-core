@@ -33,6 +33,7 @@ from .devices import AnalogChannel, DaqifiDeviceFactory
 from .discovery import DeviceFinder
 from .exceptions import ConnectionError as DAQiFiConnectionError
 from .exceptions import DAQiFiError, DeviceVerificationError
+from .transport import OpenSerialTransport
 from .version import __version__
 
 log = logging.getLogger("daqifi.mqtt")
@@ -341,12 +342,14 @@ class Board:
         self._lines: Optional[int] = None
         self._last_sample = time.monotonic()
         port = settings.board_port if settings.board_port != "auto" else self._find()
-        self.serial_number = self._prepare(port, serial_number)
-        self._device = DaqifiDeviceFactory.connect_serial(port)
+        self.serial_number, link = self._prepare(port, serial_number)
+        # On the port that is open, because the factory stops whatever runs on the
+        # board. Opened again by its name, the port could lead to another board.
+        self._device = DaqifiDeviceFactory._connect_with_transport(OpenSerialTransport(link), "DaqifiDevice", None, True)
         try:
             metadata = self._device.metadata
             if str(metadata.serial_number) != self.serial_number:
-                raise BoardNotReady(OTHER_BOARD)
+                raise BoardNotReady("The board did not describe itself.")
             self.firmware = str(metadata.firmware_version)
             self._inputs = [c for c in self._device.channels if isinstance(c, AnalogChannel)]
             highest = max((c.index for c in self._analog), default=0)
@@ -372,10 +375,10 @@ class Board:
                 f"There are {len(found)} boards. Set port in [board] to one of: {', '.join(b.port for b in found)}.")
         return found[0].port
 
-    def _prepare(self, port: str, serial_number: Optional[str]) -> str:
+    def _prepare(self, port: str, serial_number: Optional[str]) -> Tuple[str, Any]:
         """What must happen before a stream runs, with commands that the board confirms.
 
-        Returns the serial number of the board.
+        Returns the serial number of the board, and its port, which is still open.
 
         DaqifiDeviceFactory stops whatever the board is doing. This looks first,
         because a recording on the SD card must not end for a dashboard.
@@ -415,7 +418,7 @@ class Board:
                 if output:
                     # The line may have a level from before that nobody knows here.
                     line.state = False
-        return found
+            return found, device._detach_port()
 
     def _on_frame(self, frame: Any) -> None:
         """One tick of the stream, on the thread that reads the port."""
