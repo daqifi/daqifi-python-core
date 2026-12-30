@@ -6,6 +6,12 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- `NyquistDevice.firmware_version` and the `firmware_version` of a device that
+  `DeviceFinder` found are the version of the firmware (`3.10.0`). They were the
+  last field of `*IDN?`, which is `01-02` in every version. That field is still
+  returned when the device does not answer `SYSInfoPB?`.
+
 ## [0.3.0] - 2026-12-30
 
 Upgrade before Nyquist firmware v3.10.0. With 0.2.0, a device that refuses an
