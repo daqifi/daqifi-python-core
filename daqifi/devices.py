@@ -727,6 +727,9 @@ class DaqifiDevice:
                     # for another. Logged with the device's name so it is
                     # attributable.
                     console_error_sink=self._on_console_error,
+                    # The DEVICE's wire format, whatever object the factory
+                    # builds from it, so a custom factory keeps this (#335).
+                    line_end_is_noise=True,
                 ),
                 health_sink=self._transport_health_sink(session),
             )
