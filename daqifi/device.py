@@ -945,8 +945,15 @@ class NyquistDevice:
 
     @property
     def firmware_version(self) -> str:
-        """Get firmware version"""
-        return self._device_info.get("firmware_version", "Unknown")
+        """The firmware version, for example ``"3.10.0"``.
+
+        It comes from :attr:`metadata`. The last field of ``*IDN?`` is a fixed
+        ``01-02`` in the Nyquist firmware, whatever its version, so that field
+        is returned only while the metadata has not been read (see
+        :attr:`last_metadata_refresh_error`).
+        """
+        return self._metadata.firmware_version or self._device_info.get(
+            "firmware_version", "Unknown")
 
     @property
     def analog_outputs(self) -> AnalogOutputs:
