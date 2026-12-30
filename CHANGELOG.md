@@ -14,6 +14,8 @@ aims to follow [Semantic Versioning](https://semver.org/).
   file, plot a signal), and `examples/simulated_board.py`, a simulated
   Nyquist 1 to try them without a board on Linux and macOS.
 - The package tells type checkers about its type hints (`py.typed`).
+
+### Fixed
 - `NyquistDevice.firmware_version` and the `firmware_version` of a device that
   `DeviceFinder` found are the version of the firmware (`3.10.0`). They were the
   last field of `*IDN?`, which is `01-02` in every version. That field is still
