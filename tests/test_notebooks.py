@@ -68,6 +68,19 @@ def test_record(run, tmp_path):
     assert len((tmp_path / "recording.csv").read_text().splitlines()) == 501
 
 
+def test_a_second_recording_leaves_the_first_one(run, tmp_path):
+    (tmp_path / "recording.csv").write_text("an earlier recording")
+    (tmp_path / "recording-2.csv").write_text("another one")
+
+    output = run("2-record.ipynb")
+
+    assert (tmp_path / "recording.csv").read_text() == "an earlier recording"
+    assert (tmp_path / "recording-2.csv").read_text() == "another one"
+    new = (tmp_path / "recording-3.csv").read_text().splitlines()
+    assert len(new) == 501
+    assert "Saved as recording-3.csv\n" + "\n".join(new[:4]) in output
+
+
 def test_plot(run):
     output = run("3-plot.ipynb", check='print("found", *main.values())')
 
