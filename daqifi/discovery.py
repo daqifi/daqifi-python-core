@@ -70,7 +70,8 @@ def _query_firmware_version(comm) -> str:
             scpi_commands.get_device_info().data,
             timeout=_IDENTIFY_INFO_TIMEOUT_S)
         messages, _ = ProtobufMessageParser(
-            message_factory=DaqifiOutMessage.FromString).parse_messages(raw)
+            message_factory=DaqifiOutMessage.FromString,
+            line_end_is_noise=True).parse_messages(raw)
     except Exception:
         # The board is identified; only its version is missing.
         return ""
