@@ -102,6 +102,27 @@ for the callback's own thread. The refusal is raised and logged with the
 command name — on a callback path the log is what reaches you, since the
 dispatch loop isolates handler exceptions.
 
+### Notebooks
+
+[examples/notebooks](examples/notebooks) has three Jupyter notebooks:
+[read a voltage](examples/notebooks/1-read.ipynb),
+[record to a CSV file](examples/notebooks/2-record.ipynb) and
+[plot a signal and find its frequency](examples/notebooks/3-plot.ipynb).
+
+They also run without a board, on Linux and macOS. Start the simulated board from
+a clone of this repository, and leave it running:
+
+```bash
+python examples/simulated_board.py
+```
+
+It prints the name of its port. In a second terminal, give that name to Jupyter:
+
+```bash
+pip install jupyterlab pandas matplotlib
+DAQIFI_PORT=/dev/pts/3 jupyter lab examples/notebooks
+```
+
 ## Usage Examples
 
 ### Device Discovery

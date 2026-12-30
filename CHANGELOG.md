@@ -6,6 +6,12 @@ aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Three notebooks in `examples/notebooks` (read a voltage, record to a CSV
+  file, plot a signal), and `examples/simulated_board.py`, a simulated
+  Nyquist 1 to try them without a board on Linux and macOS.
+- The package tells type checkers about its type hints (`py.typed`).
+
 ### Fixed
 - `NyquistDevice.firmware_version` and the `firmware_version` of a device that
   `DeviceFinder` found are the version of the firmware (`3.10.0`). They were the
