@@ -20,8 +20,6 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `DeviceFinder` found are the version of the firmware (`3.10.0`). They were the
   last field of `*IDN?`, which is `01-02` in every version. That field is still
   returned when the device does not answer `SYSInfoPB?`.
-
-### Fixed
 - `DaqifiDeviceFactory.connect_serial` opens a virtual serial port (a pty, socat),
   which has no DTR and RTS lines.
 
