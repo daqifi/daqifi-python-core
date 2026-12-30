@@ -21,6 +21,7 @@ import io
 import logging
 import selectors
 import socket
+import sys
 import threading
 import time
 from datetime import timedelta
@@ -38,6 +39,22 @@ from ._internal.comm import (
 from ._internal.hid_enumerator import HidApiPlatform, HidPlatform
 
 _log = logging.getLogger(__name__)
+
+#: The serial read timeout set after open on Windows (#326).
+WIN_PORT_READ_TIMEOUT_S = 0.05
+
+
+def port_read_timeout(default: Optional[float],
+                      windows: Optional[bool] = None) -> Optional[float]:
+    """The read timeout for a serial port after it opens:
+    WIN_PORT_READ_TIMEOUT_S on Windows, ``default`` elsewhere. On Windows a
+    read for more bytes than have arrived waits out the whole timeout, so a
+    stream read in large reads arrives in lumps of that length. Set it with
+    the open-time settings, never per read: on Windows pyserial's timeout
+    setter re-runs the port configuration (daqifi-python-test-suite#918).
+    ``windows`` overrides the platform check, for tests."""
+    windows = sys.platform == "win32" if windows is None else windows
+    return WIN_PORT_READ_TIMEOUT_S if windows else default
 
 
 __all__ = [
@@ -776,8 +793,10 @@ class SerialStreamTransport:
                         )
 
                 # Mirror upstream: drop ReadTimeout to 500ms post-open
-                # so consumer threads can be stopped promptly.
-                self._serial.timeout = 0.5
+                # so consumer threads can be stopped promptly; 50 ms on
+                # Windows (#326), so a slow stream is not delivered in
+                # half-second lumps.
+                self._serial.timeout = port_read_timeout(0.5)
 
                 with self._io_lock:
                     self._session += 1

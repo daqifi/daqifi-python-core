@@ -14,8 +14,176 @@ aims to follow [Semantic Versioning](https://semver.org/).
   file, plot a signal), and `examples/simulated_board.py`, a simulated
   Nyquist 1 to try them without a board on Linux and macOS.
 - The package tells type checkers about its type hints (`py.typed`).
+
+### Fixed
+- `DaqifiDeviceFactory.connect_serial` opens a virtual serial port (a pty, socat),
+  which has no DTR and RTS lines.
+
+## [0.3.0] - 2026-12-30
+
+Upgrade before Nyquist firmware v3.10.0. With 0.2.0, a device that refuses an
+SD log start still looks as if it is recording, and `format_sd_card` leaves SD
+storage on, so v3.10.0 then refuses the next stream over WiFi. Both are fixed
+here (#303). `NyquistDevice.connect()` also handles a board that a previous
+client left running: it no longer writes its setup into a running stream, and
+it stops a session only when told to (#299, #311). Over WiFi on v3.10.0,
+`start_streaming()` raises when SD storage is on instead of reporting a stream
+the firmware refused (#300). Short stream frames no longer put readings on the
+wrong channel (#308), a stream no longer loses its first sample to the status
+reply's line end (#335), and a network apply can no longer switch WiFi off
+(#321).
+
+### Behaviour changes
+- **Windows: the newer API's serial transport uses a 50 ms read timeout
+  after open, instead of 500 ms** (#326). On Windows a read for more bytes
+  than have arrived returns only when its timeout runs out, so a slow
+  `DaqifiStreamingDevice` stream could arrive in lumps of up to that long.
+  If your code reads `SerialStreamTransport.stream` itself, a read there
+  now returns after at most 50 ms with what has arrived, possibly fewer
+  bytes or none. `NyquistDevice`, other platforms and TCP are unchanged.
+- **`NyquistDevice.connect()` never stops a session on its own** (#299).
+  This reverses the default of an earlier, never-released revision of this
+  change, where `stop_running=None` stopped a stream left pouring into the
+  port (and with it any SD recording on USB+SD). (0.2.0 did not stop one
+  either, but it did not look: it wrote its setup commands into the
+  stream.) Now, with the default (`None`) or `False`, a stream pouring
+  into the port makes `connect()` raise the new `StreamRunningError` ("a
+  stream is running on <port>; pass stop_running=True to stop it (this
+  library wrote nothing to the port)") before it writes a single byte; the
+  port is released and the stream left
+  running. A quiet port connects and reports what runs: an SD-only
+  recording or a stream to another transport gives `session_active`
+  `True`, and `stop_session()` ends it when the caller decides to. Only
+  `stop_running=True` stops: it sends `SYSTem:STReam:STOP`, needs 2.5 s of
+  silence after it (within 8.5 s, the firmware's 5 s SD close plus margin)
+  and a read of the state showing no session, and
+  raises `ConnectionError` if any of the three fails.
+  How the port is read. A query is written only to a port proven silent
+  for longer than one stream frame period, so no reply is read out of bytes
+  a stream may share, and nothing heard unasked is parsed. Timing contract:
+  the firmware writes nothing to USB unasked and its slowest stream is 1 Hz
+  (firmware source); from that it is inferred, not measured on hardware,
+  that a port silent for longer than a second carries no stream.
+  `connect()` first listens 1.2 s without writing (`SESSION_QUIET_S` 0.3 s
+  + `VERIFY_GUARD_S` 0.9 s; the guard also catches replies to a `verify`
+  callback still in flight). If anything is heard, it listens on until
+  2.5 s of silence (`SESSION_PROVE_S`: a leftover) or until the bytes come
+  back after a 0.3 s gap or never pause for 1.5 s (a stream to this port, a
+  1 Hz one included). On a proven port the state is read with one
+  stream-safe compound query, `*IDN?;:STATus:OPERation:CONDition?`, and,
+  while measuring, `SYSTem:STReam:INTerface?`, both before
+  `SYSTem:ECHO -1`. The state's reply must be one CRLF-terminated line
+  `DAQiFi,<model>,<serial>,<rev>;<condition>` carrying the serial the
+  connection's first such reply gave (case ignored), after at most one
+  echo of the query and prompts, and followed by nothing but a bare
+  prompt (the shape read on hardware). A late reply to any other query, a
+  split tail or an echo cannot have that shape, so it is never read as the
+  condition. Any other byte in a reply window (or in the 0.1 s after the
+  reply line) makes the read unknown: `session_condition` and
+  `session_active` are then `None`, not idle; so does a receive error
+  while the port is listened to. A query whose reply does not come stays
+  owed; no other query is written until a whole line answering it arrives, and then the
+  port must be silent 2.5 s again. Added latency: 1.2 s on every connect (0.9 s more than
+  before); up to 4 s more when bytes were heard; 2.5 s per stop and per
+  reply that times out. With a stream to this port named by the state (or
+  measuring with its interface unknown), only `*IDN?` is read, from a clean
+  reply window, and the echo setter and the metadata query wait for
+  `stop_session()`. Any error a probe query, a refusal (`**ERROR`,
+  `-113,"..."` or unquoted `-113,...`, matched or late), a refused first
+  `*IDN?` (matched late, or its reply lost entirely, also when the session
+  defers the setup), bytes heard unasked or a `verify` callback's own
+  query (whether or not the callback read the reply) may have queued is
+  popped before `connect()` returns. Any error the pop clears is kept,
+  oldest first, in the new `NyquistDevice.probe_errors_cleared` and logged
+  at WARNING, except in the cases listed under Added. A `stop_session()`
+  that cannot confirm its stop, or
+  fails or is interrupted while sending it, leaves `session_active`
+  `None`; it forgets the cached SD file sizes on every exit, a raise
+  included. The identity is always a whole
+  `DAQiFi,<model>,<serial>,<version>` line whose terminator was received.
+  Residuals: a reply to `verify` more than 1.2 s late can be read as the
+  interface, so a stream to another transport is taken for one to this
+  port and the setup waits for `stop_session()` (it is never read as the
+  condition), and two parts of one such reply more than 0.3 s
+  apart read as a stream (`connect()` raises `StreamRunningError`, nothing
+  is stopped); after an anomaly while a reply is owed, or a probe reply
+  that never comes, that connection reads the state, the identity and a
+  stop's confirmation as unknown until it is connected again; a plain
+  query's reply landing in the state's reply window makes a stop that
+  worked read as unconfirmed (it never confirms one); with
+  `stop_running=True` on a pouring port, the confirm's own reply gives the
+  serial it is held to.
+  `DaqifiStreamingDevice` sends `SYSTem:STReam:STOP` before the echo setter
+  instead of after it. Discovery probes are unchanged.
+  Known limitations (accepted), each only under its precondition:
+  - A query of the state's shape (`*IDN?;:...`) that the caller sends
+    itself, through `verify` or `send_query`, and that is answered late
+    can be taken as the state: a recording then reads as idle, or an
+    ignored STOP as confirmed.
+  - An I/O error (EIO) while a stop's confirmation is read, then that
+    reply arriving late and a session restarted elsewhere, can make a
+    retried `stop_session()` confirm a stop that did not happen.
+  - A state reply more than about 18 s late can be read as the identity
+    (`firmware_version` then ends in `;<condition>`).
+  - `SYSTem:ERRor?` replies more than about 1.1 s late, during the pop at
+    the end of `connect()`, can make the next setter the board refused
+    read as a success.
+  - A `verify` refusal that arrives after `connect()` has returned
+    (measured: 3.0 s after `verify` returned, on an idle board) is not
+    popped, and the next setter's error check reads it. `connect()`
+    cannot pop an error whose reply has not arrived.
+- `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
+  refuses the start, instead of returning as if logging had begun. It clears
+  the error queue first with `*CLS` (which also clears the event status
+  registers), then reads `SYSTem:ERRor?` after `SD:FILE` and after
+  `START` (a 10 s wait, `_SD_START_ERROR_REPLY_TIMEOUT_MS`, which outlasts the
+  manifest scan firmware daqifi/daqifi-nyquist-firmware#1124 runs before it
+  answers START). A queued error raises `SdCardLoggingRefusedException` naming
+  the step; a refused `SD:FILE` never reaches `START`. No answer at all raises
+  `SdCardOperationException` (start unconfirmed). Either way LAN is restored
+  and the session is not marked as logging. It also checks the queue after
+  the remaining configuration (before `START`), so an error read after
+  `START` is `START`'s own. After `START` has gone out, a failure other than
+  a device refusal sends `STOP` before the rollback (the recording may be
+  running). On any failure the stream interface and protobuf format are put
+  back, as `stop_sd_card_logging` does, and cached SD file sizes are dropped
+  once `START` is sent. If this session is streaming when it is called, the
+  stream is stopped first. An idle start's commands are otherwise unchanged
+  (#286).
+- `DaqifiStreamingDevice.format_sd_card` now waits until the device has
+  finished formatting, then turns SD storage off and checks that the device
+  did it (#237, #293). It used to return at once; the device refuses
+  `SD:ENAble 0` during a format, so SD storage stayed on and the refusal went
+  unnoticed.
+  Firmware with daqifi/daqifi-nyquist-firmware#1529 refuses a stream over
+  WiFi while SD storage is on. The wait grows with the card (about 13 s for
+  32 GB, 94 s for 256 GB) and ends after 10 minutes at most, or after 60 s
+  without an answer. A refused, failed, unfinished or
+  unanswered format, or one whose result was lost, now raises
+  `SdCardOperationException`, and a missing card `SdCardNotPresentException`.
+  It still stops a running stream and doesn't
+  resume it. The call takes the device's exchange lock for the whole wait, so
+  other queries on the same device wait too. Not changed:
+  `NyquistDevice.sd_format()`, where the caller turns SD on and off.
+- `NyquistDevice.connect()` releases its port on ANY exception, interrupts
+  included (`KeyboardInterrupt`, `SystemExit`), and re-raises it unchanged
+  (#289, #291). An interrupt in the echo-disable, the `*IDN?`, channel setup or
+  the metadata query used to leave the port open and exclusively held, with no
+  device returned to close it. On an interrupt the port is closed without
+  writing `SYSTem:ECHO 1`. `SerialInterface.open()` releases the same way.
+  Ordinary failures are unchanged: `close()`, then `ConnectionError`.
+
+### Added
+- `NyquistDevice.connect(..., stop_running=None)`: `True` stops a session the
+  board is already running and confirms the stop; the default and `False`
+  never stop one (#299).
+- `StreamRunningError` (a `ConnectionError`): `connect()` found a stream
+  pouring into the port and wrote nothing to it (#299).
+- `NyquistDevice.session_active`, `session_condition` and
+  `session_stopped_at_connect` report what was running at connect, and
+  `NyquistDevice.stop_session()` ends it and confirms the stop (#299).
 - `SdCardFileInfo.path` is the file as the device lists it, with its folders
-  (#287). On `DaqifiStreamingDevice`, `download_sd_card_file` and
+  (#287, #297). On `DaqifiStreamingDevice`, `download_sd_card_file` and
   `download_sd_card_file_to_temp` accept it, so files in the numbered folders
   (`P001`, ...) of a full SD directory can be downloaded. It has to be exactly a
   path from the last listing on this connection, and the device must have
@@ -32,16 +200,92 @@ aims to follow [Semantic Versioning](https://semver.org/).
 - `SdCardLogSession.rows_skipped`: the protobuf samples whose analog values
   the SD log reader left out because their channels cannot be told, counted
   as `samples` is iterated (#308).
+- `NyquistDevice.probe_errors_cleared` (#311): the board errors this
+  connection's own probes popped from the error queue, oldest first, as
+  `SYSTem:ERRor?` replies (each also logged at WARNING). `connect()` clears
+  the queue after a probe or a `verify` callback that may have queued an
+  error; an older error it clears with it is reported here. That covers
+  the pops `connect()` makes (the probe's own, a late-matched probe reply,
+  and its final queue-clear), except a pop whose reply arrives with an
+  unexpected line ahead of it, so it cannot be told apart, one in the final
+  queue-clear (which does not wait) whose reply is more than about 1.1 s
+  late, and one whose reply arrives only after `connect()` has returned.
+  Such an error is not recorded or logged: it goes unseen, as before. Each pop is
+  recorded where its reply is recognised, so a stray byte after it, or a
+  failure later in the same queue-clear, does not lose it, and the
+  queue-clear's replies are recorded in the same shape as the probe's. A
+  probe pop whose reply misses its 1 s window and then lands while the echo
+  setter runs is recorded whole, not discarded, even when it arrives in two
+  pieces either side of the window or the setter's read, so it no longer
+  stays owed and stalls every later command. The exception is a reply landing
+  in the about 20 ms between the setter's last read and its input reset: it
+  is discarded unrecorded and stays owed. One that lands after that is read and
+  recorded by the next plain command's or SD download's wait for it (up
+  to about 6 s). A metadata refresh does not wait for it: from about
+  1.3 s late, the reply can land in the refresh, which can fail; the error
+  is then not recorded and the reply stays owed (see Known issues, #337).
+  Before, a late reply could land inside a file `sd_get_file()` or
+  `sd_get_file_binary()` downloaded, for example right after a
+  `stop_session()` that could not confirm its stop. A plain write waits for an owed
+  pop reply only once: after one 6 s wait has timed out, later writes
+  don't wait for the same reply again, and it stays owed so a later reader
+  that sees it (such as `stop_session()`) still records it. Each later
+  write, and each SD download, still reads once what has already arrived
+  (and up to 0.25 s more while the start of a reply waits for its line
+  end), so a reply that came in the meantime is recorded there, not read
+  into that command's reply or the downloaded file. A port that fails
+  during an SD download's wait raises `RuntimeError`, as `send_command()`
+  does. A pop whose
+  reply never comes therefore costs, measured on a test double, about 9 s
+  in `connect()` after a `verify` callback (before: about 2 s, with no pop,
+  and the next setter's error check read the refusal) and about 10 s after
+  a leftover prompt (before: about 16 s, and every later command about
+  14 s). A reply that comes 7.5 s or more late and arrives while a later
+  command is already reading its own reply is consumed unrecorded by that
+  command, and inside an SD download it ends up in the file (#320). After
+  that, after a reply discarded in the echo setter's input reset, or when a
+  reply never comes, `stop_session()` raises
+  after about 14.5 s although the board stopped, until the device is
+  disconnected and connected again. A port that never answers at all (a wrong port) fails after
+  about 33 s (before: about 27 s), because the identity read's own pop
+  waits for its reply first.
+- `SerialInterface.release()`: close the port without writing to it (#291).
+- `overwrite=False` on `start_sd_card_logging`, `set_sd_logging_file_name`
+  and `NyquistDevice.sd_set_logging`. `True` sends
+  `SYSTem:STORage:SD:FILE "<name>",1`, the overwrite grant that firmware #1124
+  requires before a log may replace a file already on the card. Firmware
+  without #1124 answers the grant with -108, which `start_sd_card_logging`
+  and `NyquistDevice.sd_set_logging` raise at `SD:FILE`;
+  `set_sd_logging_file_name` only sends it, so the -108 stays in the error
+  queue.
+  The .NET counterpart is daqifi/daqifi-core#1086 (#286).
+- `SdCardLoggingRefusedException` (a `SdCardOperationException`), with `step`
+  (`"SD:FILE"`, `"configuration"` or `"START"`) (#286).
+- `execute_text_command(..., *, until=None)`: when given, the capture returns
+  as soon as `until(lines)` is true, otherwise when `response_timeout_ms` runs
+  out, regardless of quiet gaps. The default is unchanged (#286).
 
 ### Fixed
-- `DaqifiDeviceFactory.connect_serial` opens a virtual serial port (a pty, socat),
-  which has no DTR and RTS lines.
+- **A stream's first sample is no longer lost to the line end after the
+  status reply (#335).** The firmware ends the `SYSInfoPB?` reply with CRLF,
+  and that CRLF stayed in the protobuf parser's buffer after connect. When
+  the stream started, the parser could read the CRLF plus the start of the
+  first frame as a timestamp-0 message, which is dropped: on a board, about
+  1 stream in 10 lost its first sample. A CRLF at a frame boundary is now
+  noise, taken before the frame length is read, so it makes no difference
+  whether it arrives alone or in the same read as the first frame. No real
+  DAQiFi frame can start with those two bytes; a test derived from the
+  message schema pins that.
+- **`ProtobufMessageParser` takes `line_end_is_noise` (default `False`)**,
+  the option behind the fix above. Every parser the library builds turns it
+  on. It is off by default because it depends on the DAQiFi message schema:
+  a parser built for another schema behaves exactly as before.
 - **`apply_network_configuration()` sends `SYSTem:COMMunicate:LAN:ENAbled 1`
   right before `LAN:APPLY` (#321)**, as `update_network_configuration()` and
   daqifi-core already do. Over USB an SD operation sends `ENAbled 0` and
   restores it only afterwards (not at all if the connection drops first),
   and a recording leaves it at 0 until `stop_sd_card_logging()`. On firmware
-  that honours the flag (daqifi-nyquist-firmware#945), an apply at
+  after v3.10.0 that honours the flag (daqifi-nyquist-firmware#945), an apply at
   `ENAbled 0` would switch the WiFi radio off instead of applying the
   settings. The setter is accepted by every firmware since v3.0.0b0. A
   `LAN:ENAbled 0` staged by hand is therefore overridden: to apply one,
@@ -111,126 +355,51 @@ aims to follow [Semantic Versioning](https://semver.org/).
   checked; a START from an earlier connection does not count. An unanswered
   query lets the START go ahead as before.
 
-### Behaviour changes
-- **`NyquistDevice.connect()` never stops a session on its own** (#299).
-  This reverses the default of an earlier, never-released revision of this
-  change, where `stop_running=None` stopped a stream left pouring into the
-  port (and with it any SD recording on USB+SD). (0.2.0 did not stop one
-  either, but it did not look: it wrote its setup commands into the
-  stream.) Now, with the default (`None`) or `False`, a stream pouring
-  into the port makes `connect()` raise the new `StreamRunningError` ("a
-  stream is running on this port; pass stop_running=True to stop it")
-  before it writes a single byte; the port is released and the stream left
-  running. A quiet port connects and reports what runs: an SD-only
-  recording or a stream to another transport gives `session_active`
-  `True`, and `stop_session()` ends it when the caller decides to. Only
-  `stop_running=True` stops: it sends `SYSTem:STReam:STOP`, needs 2.5 s of
-  silence after it (within 8.5 s, the firmware's 5 s SD close plus margin)
-  and a read of the state showing no session, and
-  raises `ConnectionError` if any of the three fails.
-  How the port is read. A query is written only to a port proven silent
-  for longer than one stream frame period, so no reply is read out of bytes
-  a stream may share, and nothing heard unasked is parsed. Timing contract:
-  the firmware writes nothing to USB unasked and its slowest stream is 1 Hz
-  (firmware source); from that it is inferred, not measured on hardware,
-  that a port silent for longer than a second carries no stream.
-  `connect()` first listens 1.2 s without writing (`SESSION_QUIET_S` 0.3 s
-  + `VERIFY_GUARD_S` 0.9 s; the guard also catches replies to a `verify`
-  callback still in flight). If anything is heard, it listens on until
-  2.5 s of silence (`SESSION_PROVE_S`: a leftover) or until the bytes come
-  back after a 0.3 s gap or never pause for 1.5 s (a stream to this port, a
-  1 Hz one included). On a proven port the state is read with one
-  stream-safe compound query, `*IDN?;:STATus:OPERation:CONDition?`, and,
-  while measuring, `SYSTem:STReam:INTerface?`, both before
-  `SYSTem:ECHO -1`. The state's reply must be one CRLF-terminated line
-  `DAQiFi,<model>,<serial>,<rev>;<condition>` carrying the serial the
-  connection's first such reply gave (case ignored), after at most one
-  echo of the query and prompts, and followed by nothing but a bare
-  prompt (the shape read on hardware). A late reply to any other query, a
-  split tail or an echo cannot have that shape, so it is never read as the
-  condition. Any other byte in a reply window (or in the 0.1 s after the
-  reply line) makes the read unknown: `session_condition` and
-  `session_active` are then `None`, not idle; so does a receive error
-  while the port is listened to. A query whose reply does not come stays
-  owed; no other query is written until a whole line answering it arrives, and then the
-  port must be silent 2.5 s again. Added latency: 1.2 s on every connect (0.9 s more than
-  before); up to 4 s more when bytes were heard; 2.5 s per stop and per
-  reply that times out. With a stream to this port named by the state (or
-  measuring with its interface unknown), only `*IDN?` is read, from a clean
-  reply window, and the echo setter and the metadata query wait for
-  `stop_session()`. Any error a probe query, a refusal (`**ERROR`,
-  `-113,"..."` or unquoted `-113,...`, matched or late), a refused first
-  `*IDN?` or bytes heard unasked may have queued is popped before
-  `connect()` returns. A `stop_session()` that cannot confirm its stop, or
-  fails or is interrupted while sending it, leaves `session_active`
-  `None`. The identity is always a whole
-  `DAQiFi,<model>,<serial>,<version>` line whose terminator was received.
-  Residuals: a reply to `verify` more than 1.2 s late can be read as the
-  interface, so a stream to another transport is taken for one to this
-  port and the setup waits for `stop_session()` (it is never read as the
-  condition), and two parts of one such reply more than 0.3 s
-  apart read as a stream (`connect()` raises `StreamRunningError`, nothing
-  is stopped); after an anomaly while a reply is owed, or a probe reply
-  that never comes, that connection reads the state, the identity and a
-  stop's confirmation as unknown until it is connected again; a plain
-  query's reply landing in the state's reply window makes a stop that
-  worked read as unconfirmed (it never confirms one); with
-  `stop_running=True` on a pouring port, the confirm's own reply gives the
-  serial it is held to.
-  `DaqifiStreamingDevice` sends `SYSTem:STReam:STOP` before the echo setter
-  instead of after it. Discovery probes are unchanged.
-- `DaqifiStreamingDevice.start_sd_card_logging` now RAISES when the device
-  refuses the start, instead of returning as if logging had begun. It clears
-  the error queue first with `*CLS` (which also clears the event status
-  registers), then reads `SYSTem:ERRor?` after `SD:FILE` and after
-  `START` (a 10 s wait, `_SD_START_ERROR_REPLY_TIMEOUT_MS`, which outlasts the
-  manifest scan firmware daqifi/daqifi-nyquist-firmware#1124 runs before it
-  answers START). A queued error raises `SdCardLoggingRefusedException` naming
-  the step; a refused `SD:FILE` never reaches `START`. No answer at all raises
-  `SdCardOperationException` (start unconfirmed). Either way LAN is restored
-  and the session is not marked as logging. It also checks the queue after
-  the remaining configuration (before `START`), so an error read after
-  `START` is `START`'s own. After `START` has gone out, a failure other than
-  a device refusal sends `STOP` before the rollback (the recording may be
-  running). On any failure the stream interface and protobuf format are put
-  back, as `stop_sd_card_logging` does, and cached SD file sizes are dropped
-  once `START` is sent. If this session is streaming when it is called, the
-  stream is stopped first. An idle start's commands are otherwise unchanged.
-- `DaqifiStreamingDevice.format_sd_card` now waits until the device has
-  finished formatting, then turns SD storage off and checks that the device
-  did it (#237). It used to return at once; the device refuses `SD:ENAble 0`
-  during a format, so SD storage stayed on and the refusal went unnoticed.
-  Firmware with daqifi/daqifi-nyquist-firmware#1529 refuses a stream over
-  WiFi while SD storage is on. The wait grows with the card (about 13 s for
-  32 GB, 94 s for 256 GB) and ends after 10 minutes at most, or after 60 s
-  without an answer. A refused, failed, unfinished or
-  unanswered format, or one whose result was lost, now raises
-  `SdCardOperationException`, and a missing card `SdCardNotPresentException`.
-  It still stops a running stream and doesn't
-  resume it. The call takes the device's exchange lock for the whole wait, so
-  other queries on the same device wait too. Not changed:
-  `NyquistDevice.sd_format()`, where the caller turns SD on and off.
-- `NyquistDevice.connect()` releases its port on ANY exception, interrupts
-  included (`KeyboardInterrupt`, `SystemExit`), and re-raises it unchanged
-  (#289). An interrupt in the echo-disable, the `*IDN?`, channel setup or the
-  metadata query used to leave the port open and exclusively held, with no
-  device returned to close it. On an interrupt the port is closed without
-  writing `SYSTem:ECHO 1`. `SerialInterface.open()` releases the same way.
-  Ordinary failures are unchanged: `close()`, then `ConnectionError`.
+### Works with firmware
+Nyquist firmware v3.10.0. Older firmware still works, with gaps: SD file
+operations over WiFi need v3.7.0 or later, downloads by listed path need
+v3.8.0 or later, and `overwrite=True` needs v3.10.0
+(daqifi/daqifi-nyquist-firmware#1124). No minimum firmware is enforced.
 
-### Added
-- `SerialInterface.release()`: close the port without writing to it.
-- `overwrite=False` on `start_sd_card_logging`, `set_sd_logging_file_name`
-  and `NyquistDevice.sd_set_logging`. `True` sends
-  `SYSTem:STORage:SD:FILE "<name>",1`, the overwrite grant that firmware #1124
-  requires before a log may replace a file already on the card. Firmware
-  without #1124 answers the grant with -108, which raises at `SD:FILE`.
-  The .NET counterpart is daqifi/daqifi-core#1086.
-- `SdCardLoggingRefusedException` (a `SdCardOperationException`), with `step`
-  (`"SD:FILE"`, `"configuration"` or `"START"`).
-- `execute_text_command(..., *, until=None)`: when given, the capture returns
-  as soon as `until(lines)` is true, otherwise when `response_timeout_ms` runs
-  out, regardless of quiet gaps. The default is unchanged.
+### Known issues
+- The known issues listed under 0.2.0 still apply: the SD download
+  head-of-file framing loss (#260), a download after a timed-out one returning
+  the previous file's bytes (#268), and the settings erase on a firmware update
+  with an older bootloader.
+- A protobuf SD log from firmware before v3.10.0 carries neither the
+  short-frame mask nor the header's channel list, so its short frames can only
+  be caught when `SdCardParseOptions.analog_channels` is passed. Without it,
+  such a frame is read by position, as in 0.2.0 and daqifi-core (#308, see
+  Fixed).
+- `start_streaming()` over WiFi does not yet detect a START the firmware
+  refuses for a reason other than SD storage being on (that case raises now,
+  see Fixed): the call returns and `is_streaming` reads `True` (#300).
+- During `stop_session()`, the reply to its own `SYSTem:ERRor?` pop, if it
+  comes from about 1.3 s late, can land in the metadata refresh it runs
+  after the stop. The refresh can fail, the board error that reply carries
+  is not recorded, and the reply stays owed, so later `stop_session()` calls
+  raise until the device is connected again (#337).
+- A `SYSTem:ERRor?` reply 7.5 s or more late, arriving after the one wait
+  for it was given up, is read as a later command's reply, or ends up in an
+  SD download's file (#320).
+- Accepted timing limits of the #299 connect, each needing a reply later
+  than the firmware normally sends one, or a caller's own query shaped like
+  the state read:
+  - A `verify` callback that sends a compound query shaped like the state
+    read can make an SD recording read as idle.
+  - A caller's own `send_query` of such a query, answered more than about
+    3.7 s late, can make an immediate `stop_session()` confirm a STOP the
+    device ignored.
+  - A receive error on the stop's confirm read, then a reply about 2.7 s
+    late, then a session restarted elsewhere, can make a retried
+    `stop_session()` confirm falsely.
+  - A state reply more than 18 s late (the firmware holds one 5 s at most)
+    is read as the identity and garbles `firmware_version`.
+  - With `SYSTem:ERRor?` replies more than about 1.1 s late, `connect()`'s
+    error-queue drain can make a later refused setter read as success.
+  - A refusal of a `verify` callback's own query that arrives after
+    `connect()` has returned (about 3 s after `verify` returned) is read by
+    the next setter's error check as that setter's refusal (#311).
 
 ## [0.2.0] - 2026-11-19
 
