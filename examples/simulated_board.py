@@ -39,6 +39,7 @@ class SimulatedBoard:
 
         self._board, self._client = pty.openpty()
         tty.setraw(self._client)
+        os.set_blocking(self._board, False)
         #: The name that a program connects to, for example /dev/pts/3.
         self.port = os.ttyname(self._client)
         self._enabled = set()
@@ -49,6 +50,7 @@ class SimulatedBoard:
         self._rate = 0  # 0: no stream runs
         self._due = 0.0
         self._start = time.monotonic()
+        self._received = b""
         self._stopping = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -70,22 +72,41 @@ class SimulatedBoard:
         return 2.5 + 2 * math.sin(2 * math.pi * seconds / (1 + channel))
 
     def _run(self) -> None:
-        import select
-
-        received = b""
         while not self._stopping.is_set():
-            readable, _, _ = select.select([self._board], [], [], 0.002)
-            if readable:
-                received += os.read(self._board, 4096)
-                *lines, received = re.split(rb"[\r\n]", received)
-                for line in lines:
-                    if line.strip():
-                        self._answer(line.decode("ascii", "replace").strip())
-            while self._rate and time.monotonic() >= self._due:
+            self._wait_and_read([], 0.002)
+            *lines, self._received = re.split(rb"[\r\n]", self._received)
+            for line in lines:
+                if line.strip():
+                    self._answer(line.decode("ascii", "replace").strip())
+            # A command that came in while the port was full goes first.
+            while (self._rate and time.monotonic() >= self._due
+                    and not re.search(rb"[\r\n]", self._received) and not self._stopping.is_set()):
                 self._send_record()
 
+    def _wait_and_read(self, writers: list, seconds: float) -> bool:
+        """Takes what came in. True when one of ``writers`` has room."""
+        import select
+
+        readable, writable, _ = select.select([self._board], writers, [], seconds)
+        if readable:
+            self._received += os.read(self._board, 4096)
+        return bool(writable)
+
+    def _write(self, data: bytes) -> None:
+        """Waits while the port is full, but not after ``close()``.
+
+        Commands are taken in meanwhile: a program can wait for them to leave
+        its side before it reads on.
+        """
+        while data and not self._stopping.is_set():
+            if self._wait_and_read([self._board], 0.05):
+                try:
+                    data = data[os.write(self._board, data):]
+                except BlockingIOError:
+                    pass
+
     def _send(self, text: str) -> None:
-        os.write(self._board, (text + "\r\n").encode("ascii"))
+        self._write((text + "\r\n").encode("ascii"))
 
     def _refuse(self, code: int, reason: str) -> None:
         self._errors.append(f'{code},"{reason}"')
@@ -140,7 +161,7 @@ class SimulatedBoard:
             analog_in_port_num=INPUTS, digital_port_num=LINES,
         ).SerializeToString()
         assert len(info) < 128  # so its length fits into the one byte before it
-        os.write(self._board, bytes([len(info)]) + info)
+        self._write(bytes([len(info)]) + info)
 
     @staticmethod
     def _port_value(value: str, old: int) -> int:
