@@ -257,6 +257,12 @@ def _classify_window(raw: Any, query: str, kind: str):
 
 
 #: What may follow a REPLY_STATE line: nothing, or an unterminated prompt.
+#: A whole ``SYSTem:ERRor?`` reply line. The ``**ERROR`` line that a refused
+#: command prints, the echo and the prompt are not one.
+_ERROR_REPLY = re.compile(
+    rb'(?:^|[\r\n])[ \t]*(?:DAQIFI>[ \t]*)*([+-]?\d+[ \t]*,[ \t]*"[^\r\n]*)\r?\n',
+    re.IGNORECASE)
+
 _BARE_PROMPT = re.compile(rb"[ \t]*(?:DAQIFI>[ \t]*)?", re.IGNORECASE)
 
 
@@ -2854,13 +2860,24 @@ class SerialInterface:
         """Check if serial connection is open"""
         return self._serial is not None and self._serial.is_open
 
-    def send_command(self, command: str, delay: float = 0.1) -> str:
+    def send_command(self, command: str, delay: float = 0.1,
+                     expect_reply: bool = True,
+                     until: Optional["re.Pattern[bytes]"] = None) -> str:
         """
         Send SCPI command and read response.
 
         Args:
             command: SCPI command string (without terminator)
             delay: Delay in seconds before reading response
+            expect_reply: False for a setting, which the device does not
+                answer. Then nothing is read and the response is empty.
+                A ``**ERROR`` line of a refusal is left for the next read,
+                so follow it with a query that passes ``until``.
+            until: The reply that ends the read. Its first group is the
+                response, and what came before it is dropped. It may take
+                twice the timeout, because the device can still be busy
+                with a setting that was not waited for. Without a match in
+                that time, the response is what did arrive.
 
         Returns:
             Response string (stripped of whitespace)
@@ -2876,6 +2893,10 @@ class SerialInterface:
             # probe. A probe reply still owed is read first, so this read
             # cannot swallow it.
             self._settle_owed_before_plain_write()
+            if not expect_reply and self._serial.in_waiting:
+                # Bytes of an earlier exchange. The read below would have
+                # taken them; the next query must not.
+                self._serial.read(self._serial.in_waiting)
             # Send command with CR terminator
             cmd_bytes = (command + "\r").encode('ascii')
             self._serial.write(cmd_bytes)
@@ -2890,14 +2911,25 @@ class SerialInterface:
             # Wait for device to process
             time.sleep(delay)
 
+            if not expect_reply:
+                self.last_reply_raw = b""
+                return ""
+
             # Read all available data
             response = b""
             start_time = time.time()
+            timeout = self.timeout if until is None else 2 * self.timeout
 
-            while (time.time() - start_time) < self.timeout:
+            while (time.time() - start_time) < timeout:
                 if self._serial.in_waiting > 0:
                     chunk = self._serial.read(self._serial.in_waiting)
                     response += chunk
+                    if until is not None:
+                        match = until.search(response)
+                        if match:
+                            self.last_reply_raw = response
+                            return match.group(1).decode('ascii', errors='ignore').strip()
+                        continue
                     # Give a bit more time for any trailing data
                     time.sleep(0.05)
                     # If nothing more comes, we're done
@@ -2974,7 +3006,8 @@ class SerialInterface:
         except _ReceiveFailed as e:
             raise RuntimeError(f"Serial communication error: {e}") from e
 
-    def send_query(self, query: str, delay: float = 0.1) -> str:
+    def send_query(self, query: str, delay: float = 0.1,
+                   until: Optional["re.Pattern[bytes]"] = None) -> str:
         """
         Send SCPI query (command ending with '?') and return response.
 
@@ -2985,7 +3018,7 @@ class SerialInterface:
         Returns:
             Response value (stripped of whitespace and quotes)
         """
-        response = self.send_command(query, delay)
+        response = self.send_command(query, delay, until=until)
         # Remove any surrounding quotes from response
         response = response.strip('"').strip("'")
         return response
@@ -3153,10 +3186,10 @@ class SerialInterface:
         else:
             cmd = f"{command} {str(value)}"
 
-        return self.send_command_with_error(cmd, delay)
+        return self.send_command_with_error(cmd, delay, expect_reply=False)
 
     def send_command_with_error(
-        self, command: str, delay: float = 0.1
+        self, command: str, delay: float = 0.1, expect_reply: bool = True,
     ) -> tuple[bool, str]:
         """Send a fully-formed SCPI command and return (success, raw_error).
 
@@ -3171,9 +3204,18 @@ class SerialInterface:
         as success because the substring matched the descriptive text
         even though the numeric code was non-zero. Surfaced by Qodo
         /agentic_review pass 1 on PR #105.
+
+        ``expect_reply=False`` is for a setting that takes effect at once:
+        it does not wait out the timeout for a reply that never comes
+        (#343). Leave it True for a command that needs that time before the
+        next one, such as a power change or a card operation.
         """
-        self.send_command(command, delay)
-        error = self.send_query("SYSTem:ERRor?", 0.1)
+        if expect_reply:
+            self.send_command(command, delay)
+            error = self.send_query("SYSTem:ERRor?", 0.1)
+        else:
+            self.send_command(command, delay, expect_reply=False)
+            error = self.send_query("SYSTem:ERRor?", 0, until=_ERROR_REPLY)
         # Parse the leading numeric code; only code==0 is success. A
         # missing / unparseable code is NOT success — the caller should
         # see the raw response in error_response and decide.
