@@ -12,9 +12,12 @@ on the computer that the board is plugged into, for example a Raspberry Pi.
 2. Install the program and write a settings file:
 
    ```bash
-   pip install "daqifi[mqtt]"
+   pip install "daqifi[mqtt] @ git+https://github.com/daqifi/daqifi-python-core"
    daqifi-mqtt --example > daqifi.ini
    ```
+
+   This installs it from GitHub, because `daqifi` 0.3.0 on PyPI does not have
+   `daqifi-mqtt` yet.
 
 3. Change `daqifi.ini`: the address of the broker, its user name and password, and a
    section for each input that you use.
