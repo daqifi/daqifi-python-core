@@ -39,7 +39,11 @@ from daqifi.sdcard import SdCardFileInfo
 from daqifi.streaming import Sample
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-README = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+# The README has the first steps; the rest of its examples moved to the two guides.
+README = "\n".join(
+    (REPO_ROOT / name).read_text(encoding="utf-8")
+    for name in ("docs/guide.md", "docs/firmware-update.md", "README.md")
+)
 PYTHON_BLOCKS = re.findall(r"```python\n(.*?)```", README, re.S)
 
 
