@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 
 from daqifi._internal.comm import SerialInterface
+from daqifi._internal.scpi import check_setter_response
+from daqifi.exceptions import CommandError
 
 
 class _Port:
@@ -72,6 +74,16 @@ def test_no_reply_is_not_a_success():
     success, error, seconds = _set(_interface({}, timeout=0.2))
     assert (success, error) == (False, "")
     assert seconds >= 0.4       # as long as the two reads before
+
+
+@pytest.mark.parametrize("part", [b"0", b'0,"No er', b'0,"No error"', b'0,"No er\r\n'])
+def test_a_part_of_a_reply_is_not_a_success(part, caplog):
+    interface = _interface({"SYSTem:ERRor?": [part]}, timeout=0.1)
+    success, error = interface.send_set_with_error("CONF:X", "0,1")
+    assert (success, error) == (False, "")
+    assert interface.last_reply_raw == part and repr(part) in caplog.text
+    with pytest.raises(CommandError):
+        check_setter_response(success, error, "set X")
 
 
 def test_other_commands_still_wait():

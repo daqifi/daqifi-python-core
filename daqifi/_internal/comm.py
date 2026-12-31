@@ -260,7 +260,7 @@ def _classify_window(raw: Any, query: str, kind: str):
 #: A whole ``SYSTem:ERRor?`` reply line. The ``**ERROR`` line that a refused
 #: command prints, the echo and the prompt are not one.
 _ERROR_REPLY = re.compile(
-    rb'(?:^|[\r\n])[ \t]*(?:DAQIFI>[ \t]*)*([+-]?\d+[ \t]*,[ \t]*"[^\r\n]*)\r?\n',
+    rb'(?:^|[\r\n])[ \t]*(?:DAQIFI>[ \t]*)*([+-]?\d+[ \t]*,[ \t]*"[^\r\n]*")[ \t]*\r?\n',
     re.IGNORECASE)
 
 _BARE_PROMPT = re.compile(rb"[ \t]*(?:DAQIFI>[ \t]*)?", re.IGNORECASE)
@@ -2877,7 +2877,8 @@ class SerialInterface:
                 response, and what came before it is dropped. It may take
                 twice the timeout, because the device can still be busy
                 with a setting that was not waited for. Without a match in
-                that time, the response is what did arrive.
+                that time the response is empty, because a part of a reply
+                is not an answer. ``last_reply_raw`` has what did arrive.
 
         Returns:
             Response string (stripped of whitespace)
@@ -2942,6 +2943,8 @@ class SerialInterface:
             # The bytes as read, terminators included (#299 r6 #5: an
             # identity needs its own terminator).
             self.last_reply_raw = response
+            if until is not None:
+                return ""
             # Decode and clean response
             response_str = response.decode('ascii', errors='ignore')
 
@@ -3216,6 +3219,11 @@ class SerialInterface:
         else:
             self.send_command(command, delay, expect_reply=False)
             error = self.send_query("SYSTem:ERRor?", 0, until=_ERROR_REPLY)
+            if not error and self.last_reply_raw:
+                # Not in the error text: check_setter_response() would find
+                # "No error" in a reply that lost only its line end.
+                _log.warning("%s: the reply to SYSTem:ERRor? is not whole: %r",
+                             command, self.last_reply_raw)
         # Parse the leading numeric code; only code==0 is success. A
         # missing / unparseable code is NOT success — the caller should
         # see the raw response in error_response and decide.
