@@ -16,6 +16,10 @@ aims to follow [Semantic Versioning](https://semver.org/).
 - The package tells type checkers about its type hints (`py.typed`).
 
 ### Fixed
+- A setting of a channel (`enabled`, `range`, `direction`, `state`, `voltage`) no
+  longer waits out the timeout for a reply that the device never sends. Switching
+  on 16 inputs took about 20 s and takes about 2 s (#343). Power and SD card
+  commands keep their pause.
 - `NyquistDevice.firmware_version` and the `firmware_version` of a device that
   `DeviceFinder` found are the version of the firmware (`3.10.0`). They were the
   last field of `*IDN?`, which is `01-02` in every version. That field is still
