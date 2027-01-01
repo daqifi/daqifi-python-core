@@ -8,7 +8,7 @@ It prints the name of its port. Give that name to an example, or to a notebook
 through the DAQIFI_PORT environment variable. Linux and macOS only: Windows has
 no virtual serial ports of its own.
 
-It knows only the commands that the notebooks and daqifi-mqtt need. The values are made up: a
+It knows only the commands that the notebooks, the examples and daqifi-mqtt need. The values are made up: a
 sine wave on each input, with another period on each. It says nothing about how a
 real board behaves under load or after a fault.
 """
@@ -55,6 +55,7 @@ class SimulatedBoard:
         #: Where a stream goes: 0 is USB, 1 WiFi, 2 the SD card, 3 USB and the SD card.
         self.interface = 0
         self._directions = 0
+        self._power = 0  # standby
         self._errors = []
         self._format = 0
         self._rate = 0  # 0: no stream runs
@@ -141,6 +142,8 @@ class SimulatedBoard:
             self._send_info()
         elif name == "SYSTEM:ERROR?":
             self._send(self._errors.pop(0) if self._errors else '0,"No error"')
+        elif name == "SYSTEM:POWER:STATE?":
+            self._send(str(self._power))
         elif name == "DIO:PORT:STATE":
             self._outputs = self._port_value(value, self._outputs)
         elif self._rate:
@@ -152,7 +155,7 @@ class SimulatedBoard:
         elif name == "SYSTEM:STREAM:START":
             self._start_stream(int(value))
         elif name == "SYSTEM:POWER:STATE":
-            pass
+            self._power = int(value)
         elif name == "ENABLE:VOLTAGE:DC":
             self._enabled = {i for i in range(INPUTS) if int(value) >> i & 1}
         elif name == "ENABLE:VOLTAGE:DC?":
