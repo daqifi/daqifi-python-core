@@ -20,6 +20,10 @@ aims to follow [Semantic Versioning](https://semver.org/).
   `DeviceFinder` found are the version of the firmware (`3.10.0`). They were the
   last field of `*IDN?`, which is `01-02` in every version. That field is still
   returned when the device does not answer `SYSInfoPB?`.
+- A ProtoBuf stream (`create_stream(..., format=0)`) has the device's own sample
+  times, as JSON and CSV streams do. The time was the one at which the computer
+  read the sample, so several samples had the same time. `Sample.units` is now
+  set for these samples too: `"raw"`, or `"volts"` when the device sent volts.
 - `DaqifiDeviceFactory.connect_serial` opens a virtual serial port (a pty, socat),
   which has no DTR and RTS lines.
 

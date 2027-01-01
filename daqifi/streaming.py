@@ -61,8 +61,8 @@ class Sample:
     paths — the JSON / CSV parsers compute it as ``ts / tick_hz`` from
     the firmware's tick counter. It is NOT UNIX epoch seconds; feeding
     it directly to ``datetime.fromtimestamp`` yields 1970-era values.
-    Only the fallback paths (no ``tick_hz`` known yet, or the protobuf
-    decoder) populate it with ``time.time()``. The per-channel dispatch
+    Protobuf samples use the rate the device reported when it was connected.
+    Only when no rate is known is it ``time.time()``. The per-channel dispatch
     pipeline anchors it against wall-clock at first sample to recover a
     real epoch — see :meth:`StreamManager._dispatch_per_channel`. If
     you need a wall-clock time from a Sample directly, use the per-
@@ -75,7 +75,8 @@ class Sample:
     # "millivolts" or "raw" (integers, as integer_units said), or
     # "raw-assumed" (integers read as raw ADC codes because nobody said;
     # that case warns). Raw codes are unscaled: the live stream carries no
-    # calibration. None for protobuf samples.
+    # calibration. A protobuf sample is "raw", or "volts" when the device
+    # sent scaled values.
     units: Optional[str] = None
 
     def __getitem__(self, channel: int) -> float:
@@ -328,6 +329,7 @@ class StreamManager:
         buffer_size: Optional[int] = DEFAULT_BUFFER_SIZE,
         integer_units: Optional[str] = None,
         on_recording_change: Optional[Callable[[], None]] = None,
+        tick_rate_hz: Optional[int] = None,
     ):
         """
         Initialize stream manager.
@@ -372,6 +374,10 @@ class StreamManager:
 
                 Set by :meth:`NyquistDevice.create_stream`; default None,
                 so every other construction is unchanged.
+            tick_rate_hz: Ticks per second of the device's sample times,
+                which a protobuf stream does not name itself. Without it, a
+                protobuf sample's timestamp is the time at which this
+                computer read it. Set by :meth:`NyquistDevice.create_stream`.
         """
         if buffer_size is not None and buffer_size <= 0:
             raise ValueError("buffer_size must be positive (or None for unbounded).")
@@ -417,7 +423,9 @@ class StreamManager:
         # ERROR, or the board keeps streaming.
         self._device_streaming = False
         self._read_buffer = ""  # Buffer for partial data (JSON/CSV)
-        self._tick_rate_hz = None  # Tick rate from metadata header (for timestamp conversion)
+        # Ticks per second of the device's sample times. JSON and CSV streams
+        # name it again in their header.
+        self._tick_rate_hz = tick_rate_hz
         # The device's tick counter is 32 bits and rolls over (about every
         # 102 s at 42 MHz). Ticks are unwrapped per session; see
         # _unwrap_tick.
@@ -1384,11 +1392,11 @@ class StreamManager:
           ``analog_in_data_float[0]``, etc.
         - Computes ``Sample.timestamp`` from ``msg_time_stamp /
           tick_rate_hz`` when the tick rate is known, falling back
-          to ``time.time()`` otherwise. The CSV path establishes
-          ``_tick_rate_hz`` from the header line; the protobuf
-          stream has no equivalent header, so callers needing
-          precise device-relative timestamps should set it
-          out-of-band (typically via the device's status message).
+          to ``time.time()`` otherwise. The JSON and CSV paths take
+          ``_tick_rate_hz`` from their header; the protobuf stream has
+          no header, so the rate comes from the ``tick_rate_hz``
+          argument, which ``NyquistDevice`` fills from the device's
+          ``SYSInfoPB?`` reply.
         - Handles batched frames where ``len(analog_in_data_float)``
           is a multiple of ``len(self._channels)`` greater than one:
           each block of ``len(channels)`` values becomes its own
@@ -1401,7 +1409,9 @@ class StreamManager:
           :attr:`short_frames_dropped`.
         """
         values = list(getattr(message, "analog_in_data_float", None) or [])
+        units = "volts"
         if not values:
+            units = "raw"
             values = [float(v) for v in (
                 getattr(message, "analog_in_data", None) or []
             )]
@@ -1441,7 +1451,7 @@ class StreamManager:
             raw_ts = msg_ts + (per_sample_ts[0] if per_sample_ts else 0)
             if not channels:
                 return []
-            return [Sample(timestamp=_convert_ts(raw_ts), channels=channels)]
+            return [Sample(timestamp=_convert_ts(raw_ts), channels=channels, units=units)]
 
         if len(values) % num_channels != 0:
             # A short frame with no mask: which channel is missing cannot be
@@ -1464,7 +1474,7 @@ class StreamManager:
                 if ch in wanted
             }
             if channels:
-                samples.append(Sample(timestamp=_convert_ts(raw_ts), channels=channels))
+                samples.append(Sample(timestamp=_convert_ts(raw_ts), channels=channels, units=units))
         return samples
 
     def _streaming_thread(self, stop_event: Optional[threading.Event] = None):
@@ -1585,6 +1595,7 @@ class AsyncStreamManager:
         buffer_size: Optional[int] = DEFAULT_BUFFER_SIZE,
         integer_units: Optional[str] = None,
         on_recording_change: Optional[Callable[[], None]] = None,
+        tick_rate_hz: Optional[int] = None,
     ):
         """
         Initialize async stream manager.
@@ -1599,6 +1610,7 @@ class AsyncStreamManager:
             buffer_size: See :class:`StreamManager`.
             integer_units: See :class:`StreamManager`.
             on_recording_change: See :class:`StreamManager`.
+            tick_rate_hz: See :class:`StreamManager`.
         """
         self._stream = StreamManager(
             comm,
@@ -1611,6 +1623,7 @@ class AsyncStreamManager:
             # Forwarded, not re-implemented: start()/stop() below delegate
             # to the wrapped manager, so the hook fires exactly once.
             on_recording_change=on_recording_change,
+            tick_rate_hz=tick_rate_hz,
         )
 
     @property
