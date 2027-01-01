@@ -39,7 +39,7 @@ def main():
 
     # Connect to device
     print("Connecting to device...")
-    device = NyquistDevice.connect("/dev/ttyACM0")
+    device = NyquistDevice.connect(sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyACM0")
 
     print(f"Connected to {device.variant.value}")
 

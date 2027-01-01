@@ -17,9 +17,9 @@ from daqifi import NyquistDevice, PowerState
 def main():
     """Basic DAC control example"""
 
-    # Connect to device (change port as needed)
+    # Connect to the device on the port named on the command line
     print("Connecting to device...")
-    device = NyquistDevice.connect("/dev/ttyACM0")
+    device = NyquistDevice.connect(sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyACM0")
 
     print(f"Connected to {device.variant.value}")
     print(f"Firmware: {device.firmware_version}")
