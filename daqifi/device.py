@@ -211,6 +211,8 @@ class NyquistDevice:
         # observe an otherwise-silent SYSInfoPB? failure without
         # changing the non-fatal behavior.
         self._last_metadata_refresh_error: Optional[Exception] = None
+        # Ticks per second of the sample times, from the same reply.
+        self._tick_rate_hz: Optional[int] = None
 
         # Channel collections (created on connection)
         self._analog_outputs: Optional[AnalogOutputs] = None
@@ -941,6 +943,7 @@ class NyquistDevice:
                 f"(received {len(raw)} bytes; metadata cache unchanged)"
             )
         self._metadata.update_from_protobuf(metadata_msg)
+        self._tick_rate_hz = metadata_msg.timestamp_freq or self._tick_rate_hz
         return self._metadata
 
     @property
@@ -1914,6 +1917,7 @@ class NyquistDevice:
                 self._comm, channels, sample_rate, format,
                 per_channel_dispatch=dispatch,
                 integer_units=integer_units,
+                tick_rate_hz=self._tick_rate_hz,
                 # ⛔ THE EIGHTH SD WRITER, and the one an enumeration of
                 # sd_-named methods could not see: streaming to the card
                 # changes what is on it. The manager holds the transport,
@@ -1925,6 +1929,7 @@ class NyquistDevice:
                 self._comm, channels, sample_rate, format,
                 per_channel_dispatch=dispatch,
                 integer_units=integer_units,
+                tick_rate_hz=self._tick_rate_hz,
                 on_recording_change=self._forget_sd_file_sizes,
             )
 

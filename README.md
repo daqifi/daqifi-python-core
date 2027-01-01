@@ -270,8 +270,8 @@ decimals by default (voltage precision 1 or more). The firmware writes
 integers only at voltage precision 0 (millivolts) or in raw mode (ADC
 codes), and the stream doesn't say which, so tell the stream:
 `create_stream(..., integer_units="millivolts")` or `"raw"`. Unset, integers
-are read as raw codes with a one-time warning. Each sample's `units` says
-how its values were read.
+are read as raw codes with a one-time warning. ProtoBuf values are raw ADC
+codes, not volts. Each sample's `units` says how its values were read.
 
 ```python
 import time
